@@ -29,8 +29,8 @@ const ARGV = process.argv.slice(2);
 const UNIVERSE = 'pipeline/stk_universe.json';
 const OUT_DIR = 'dist/stk/raw';
 const BARS = 520;              // 多抓 20 根给 MA60/RSI 预热，最终只留尾部 500 根
-const CONC = 6;
-const GAP = 100;               // 实测 0 间隔会有 4% 的 UND_ERR_SOCKET，100ms 归零
+const CONC = 8;
+const GAP = 60;                // 实测 0 间隔会有 4% 的 UND_ERR_SOCKET，60ms 后归零
 const SINA_UA = { 'User-Agent': 'Mozilla/5.0', Referer: 'https://finance.sina.com.cn/' };
 const TX_UA = { 'User-Agent': 'Mozilla/5.0', Referer: 'https://gu.qq.com/' };
 

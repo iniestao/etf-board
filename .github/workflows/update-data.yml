@@ -178,54 +178,6 @@ jobs:
         continue-on-error: true
         run: node pipeline/gen_etf_base.mjs
 
-      # ---------- 个股日线（成分穿透看个股 K 线用） ----------
-      # 5900 只 × 520 根，约 3~5 分钟。全量 bin（约 210MB）不进 data 分支：
-      # 每天 force push 两百多兆会把仓库和网络都拖死。改成「每周一次 Release 基线包
-      # + 每天一份 450KB 的增量」，沙箱首次下载一次，之后只补增量。
-      - name: 抓个股日线（约 5900 只）
-        continue-on-error: true
-        run: node pipeline/gen_stk_hist.mjs
-
-      - name: 个股日线增量（基线超 7 天时重打基线）
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -e
-          mkdir -p dist/stk/inc
-          PREV=''
-          if git fetch -q --depth 1 origin +data:refs/remotes/origin/data 2>/dev/null; then
-            PREV=origin/data
-          fi
-          if [ -n "$PREV" ]; then
-            git show "$PREV:stk/state.json" > dist/stk/state.json 2>/dev/null || true
-            git show "$PREV:stk/inc/index.json" > dist/stk/inc/index.json 2>/dev/null || true
-            git show "$PREV:stk/manifest.json" > /tmp/stk_man.json 2>/dev/null || true
-          fi
-          BASE=$(python3 -c "import json;print(json.load(open('/tmp/stk_man.json')).get('base',''))" 2>/dev/null || echo '')
-          CUT=$(TZ=Asia/Shanghai date -d '7 days ago' +%Y%m%d)
-          if [ -z "$BASE" ] || [ "$BASE" \< "$CUT" ]; then
-            echo "重打基线（上一次 $BASE）"
-            python3 alpha/compute_stk.py --base
-            # bin 单独推 stk-data 分支：5571 个共 187MB，塞进每天 force push 的
-            # data 分支会让每次发布都多传两百兆。这里一周推一次，force push 只留一版。
-            PUB=$(mktemp -d)
-            cp dist/stk/*.bin "$PUB/"
-            cp dist/stk/manifest.json "$PUB/"
-            cd "$PUB"
-            git init -q
-            git config user.name "etf-board-bot"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add -A
-            git commit -q -m "stk base $(date -u '+%Y-%m-%d')"
-            git branch -M stk-data
-            git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" stk-data
-            cd - >/dev/null
-            echo "stk-data 已推：$(ls "$PUB"/*.bin | wc -l) 个 bin，$(du -sh "$PUB" | cut -f1)"
-            rm -rf "$PUB"
-          fi
-          python3 alpha/compute_stk.py --inc "$(TZ=Asia/Shanghai date +%Y%m%d)"
-
       - name: 输出体积检查
         run: |
           du -sh dist dist/etf dist/hist
@@ -577,13 +529,15 @@ jobs:
           # 个股日线：bin 在 stk-data 分支（太大，不随 data 分支每天推），
           # 这里只发 manifest / state / 每日增量。manifest 必须发——同步端靠它
           # 判断「本地那批 bin 是不是同一版基线」。
-          mkdir -p "$PUB/stk/inc"
-          [ -f dist/stk/manifest.json ] && cp dist/stk/manifest.json "$PUB/stk/" || true
-          [ -f dist/stk/state.json ] && cp dist/stk/state.json "$PUB/stk/" || true
-          if [ -d dist/stk/inc ]; then
+          # 个股日线的 bin 在 stk-data 分支，清单/增量由 update-stk.yml 单独推。
+          # 这里只需要「别把它删掉」：data 分支每天 force push 重建，缺了这份
+          # 从上一版搬回来，否则一次发布会把个股日线整块抹掉。
+          if [ -d dist/stk ]; then
+            mkdir -p "$PUB/stk/inc"
+            cp dist/stk/manifest.json dist/stk/state.json "$PUB/stk/" 2>/dev/null || true
             cp dist/stk/inc/*.bin dist/stk/inc/index.json "$PUB/stk/inc/" 2>/dev/null || true
-            # index 里只留 30 天，磁盘上的旧分片一并清掉，免得越积越多
-            python3 -c "import json,os;d='$PUB/stk/inc';f=os.path.join(d,'index.json');k=set(json.load(open(f))['days']) if os.path.exists(f) else set();[os.remove(os.path.join(d,n)) for n in os.listdir(d) if n.endswith('.bin') and n.split('-')[0] not in k]"
+          elif [ -n "$PREV" ] && git cat-file -e "$PREV:stk/manifest.json" 2>/dev/null; then
+            git archive "$PREV" stk | tar -x -C "$PUB"
           fi
           # 估值曲线：一个指数一个 txt，483 个约 6MB。漏拷的后果是弹窗里的
           # 「估值」tab 直接空白，所以整目录拷，缺了就用上一版顶。

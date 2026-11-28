@@ -1,0 +1,106 @@
+name: 更新个股日线
+
+# 成分穿透点开个股看 K 线的数据源。单独一条流水线，不挂在 update-data.yml 里：
+# 那边已经跑 45~55 分钟，再塞 5580 只日线会直接把 60 分钟的 job 上限撞破
+# （2026-11-28 首次合并上线就是这么超时的，整轮发布被砍掉）。
+#
+# 产出分两处：
+#   stk-data 分支   5571 个 bin，共 187MB，约一周一次（基线）
+#   data 分支       stk/manifest.json、stk/state.json、stk/inc/（每天 457KB）
+#
+# 主流水线每天 force push 重建 data 分支，所以那边发布时会从上一版把 stk/ 搬回来。
+
+on:
+  schedule:
+    - cron: '20 9 * * 1-5'      # UTC 09:20 = 北京 17:20，主流水线（16:35）之后
+  workflow_dispatch:
+
+concurrency:
+  group: etf-stk
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: alpha/requirements.txt
+
+      - name: 安装依赖
+        run: pip install -r alpha/requirements.txt
+
+      - name: 取回上一版清单与增量
+        run: |
+          mkdir -p dist/stk/inc
+          if git fetch -q --depth 1 origin +data:refs/remotes/origin/data 2>/dev/null; then
+            git show origin/data:stk/state.json > dist/stk/state.json 2>/dev/null || true
+            git show origin/data:stk/inc/index.json > dist/stk/inc/index.json 2>/dev/null || true
+            git show origin/data:stk/manifest.json > /tmp/stk_man.json 2>/dev/null || true
+          fi
+          echo "上一版基线：$(python3 -c "import json;print(json.load(open('/tmp/stk_man.json')).get('base',''))" 2>/dev/null || echo 无)"
+
+      - name: 抓个股日线（约 5580 只）
+        run: node pipeline/gen_stk_hist.mjs
+
+      - name: 基线 / 增量
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          BASE=$(python3 -c "import json;print(json.load(open('/tmp/stk_man.json')).get('base',''))" 2>/dev/null || echo '')
+          CUT=$(TZ=Asia/Shanghai date -d '7 days ago' +%Y%m%d)
+          if [ -z "$BASE" ] || [ "$BASE" \< "$CUT" ]; then
+            echo "重打基线（上一次 $BASE）"
+            python3 alpha/compute_stk.py --base
+            PUB=$(mktemp -d)
+            cp dist/stk/*.bin "$PUB/"
+            cp dist/stk/manifest.json "$PUB/"
+            cd "$PUB"
+            git init -q
+            git config user.name "etf-board-bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -q -m "stk base $(date -u '+%Y-%m-%d')"
+            git branch -M stk-data
+            git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" stk-data
+            cd - > /dev/null
+            echo "stk-data 已推：$(ls "$PUB"/*.bin | wc -l) 个 bin，$(du -sh "$PUB" | cut -f1)"
+            rm -rf "$PUB"
+          fi
+          python3 alpha/compute_stk.py --inc "$(TZ=Asia/Shanghai date +%Y%m%d)"
+
+      - name: 发布清单与增量到 data 分支
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          git fetch -q --depth 1 origin data
+          git checkout -q -B data FETCH_HEAD
+          mkdir -p stk/inc
+          cp dist/stk/manifest.json dist/stk/state.json stk/
+          cp dist/stk/inc/*.bin dist/stk/inc/index.json stk/inc/ 2>/dev/null || true
+          # index 只留 30 天，磁盘上的旧分片一并清掉
+          python3 -c "import json,os;d='stk/inc';f=os.path.join(d,'index.json');k=set(json.load(open(f))['days']) if os.path.exists(f) else set();[os.remove(os.path.join(d,n)) for n in os.listdir(d) if n.endswith('.bin') and n.split('-')[0] not in k]"
+          git add -A stk
+          if git diff --cached --quiet; then
+            echo "个股日线没有变化"
+          else
+            git commit -q -m "stk $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')"
+            git push -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:data
+            echo "已发布：$(ls stk/inc/*.bin 2>/dev/null | wc -l) 个分片，$(du -sh stk | cut -f1)"
+          fi
