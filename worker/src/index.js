@@ -494,7 +494,7 @@ async function fetchQuote(codes) {
   const secids = codes.map((c) => (c[0] === '5' || c[0] === '6' ? '1.' : '0.') + c).join(',');
   const qs = new URLSearchParams({
     secids, ut: 'bd1d9ddb04089700cf9c27f6f7426281', fltt: '2', invt: '2',
-    fields: 'f2,f3,f6,f8,f12,f14,f15,f16,f18,f441',
+    fields: 'f2,f3,f6,f8,f12,f14,f15,f16,f17,f18,f441',
   });
   const r = await fetch('https://push2delay.eastmoney.com/api/qt/ulist.np/get?' + qs, {
     headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
@@ -652,6 +652,183 @@ async function serveHist(code, env, ctx) {
     } catch (e) { /* 写缓存失败不影响本次响应 */ }
   }
   return resp;
+}
+
+// ---------------------------------------------------------------- 个股日线（成分穿透）
+/*
+ * 成分面板里点一只票 → 看它的日 K。数据是提前算好的 ETH1 bin（与 ETF 同格式），
+ * 这里只做两件事：把 bin 原样透传（/api/stkhist）、把基座之后新增的那几根补上
+ * （/api/stkpatch）。合并放在前端——500×17 的数组在 Worker 里没有任何好处，
+ * 而免费版只有 10ms CPU。
+ *
+ * 分发是「历史包 + 每日增量」：全量 5900 只约 210MB，每天整包推 data 分支
+ * 会把仓库和网络都拖死；所以每周六重打一次 Release 基线包（沙箱首启下一次），
+ * 平时每天只产一份几百 KB 的增量。
+ */
+const STK_SYM_RE = /^(?:sh|sz|bj)\d{6}$|^hk\d{5}$|^gb_[a-z][a-z0-9]{0,7}$/;
+
+/** 与 alpha/compute_stk.py 的 shard_of 必须完全一致：同一套 FNV-1a + 16 分片 */
+function stkShard(sym) {
+  let h = 2166136261;
+  for (let i = 0; i < sym.length; i++) {
+    h ^= sym.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) % 16;
+}
+
+async function serveStkHist(code, env, ctx) {
+  const sym = String(code || '').toLowerCase();
+  if (!STK_SYM_RE.test(sym)) return json({ ok: false, code: 'BAD_SYM', error: '代码格式不对' });
+  if (!histSource(env)) {
+    return json({ ok: false, code: 'NO_HIST', error: '未配置历史数据源' });
+  }
+  const KEY = 'stk-hist-v1/' + sym;
+  const cache = await getCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(KEY);
+      if (hit) return hit;
+    } catch (e) { /* 无缓存继续回源 */ }
+  }
+
+  let obj;
+  try {
+    obj = await readStkAsset(env, 'stk/' + sym + '.bin');
+  } catch (e) {
+    return json({ ok: false, code: 'HIST_ERR', error: '读取个股日线失败: ' + (e.message || e) });
+  }
+  if (!obj) {
+    return json({
+      ok: false, code: 'NOT_FOUND',
+      error: '该股日线还没生成（新上市或未收录），次周随基线包补齐；分时不受影响',
+    });
+  }
+
+  const h = new Headers();
+  if (obj.etag) h.set('ETag', obj.etag);
+  h.set('Content-Type', 'application/octet-stream');
+  h.set('Cache-Control', 'public, max-age=21600');
+  h.set('Access-Control-Allow-Origin', '*');
+
+  const resp = new Response(obj.body, { headers: h });
+  if (cache) {
+    try {
+      const p = cache.put(KEY, resp.clone());
+      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+      else await p;
+    } catch (e) { /* 写缓存失败不影响本次响应 */ }
+  }
+  return resp;
+}
+
+/**
+ * 个股日线的文件单独放一个分支（stk-data）。
+ *
+ * 不能塞进 data 分支：那份是每天 force push 重建的，5571 个 bin 共 187MB，
+ * 天天整包上传会把 Actions 和仓库都拖死。所以 bin 每周推到 stk-data 一次，
+ * 每天的增量（457KB）仍走 data 分支——小文件不心疼。
+ * 绑了 R2 时照旧优先 R2（dist 目录结构一致，路径都是 stk/...）。
+ */
+async function readStkAsset(env, key) {
+  if (env && env.BUCKET) return readAsset(env, key);
+  if (!env || !env.STK_BASE) return null;
+  const base = String(env.STK_BASE).replace(/\/+$/, '');
+  try {
+    return await getFrom(base, key);
+  } catch (e) {
+    const mirror = mirrorOf(base);
+    if (!mirror) throw e;
+    return await getFrom(mirror, key);
+  }
+}
+
+/** 在 STK1 分片里找某只：一遍扫出各条的偏移（几百条），再二分 sym */
+function stkEntries(buf, sym) {
+  const dv = new DataView(buf);
+  if (buf.byteLength < 8 || dv.getUint32(0, false) !== 0x53544B31) return null;   // 'STK1'
+  const n = dv.getUint32(4, true);
+  const offs = [];
+  let off = 8;
+  for (let i = 0; i < n && off + 12 <= buf.byteLength; i++) {
+    const k = dv.getInt32(off + 8, true);
+    let s = '';
+    for (let j = 0; j < 8; j++) {
+      const b = dv.getUint8(off + j);
+      if (!b) break;
+      s += String.fromCharCode(b);
+    }
+    offs.push(s);
+    off += 12 + k * 72;
+  }
+  let lo = 0, hi = offs.length - 1, at = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (offs[mid] === sym) { at = mid; break; }
+    if (offs[mid] < sym) lo = mid + 1; else hi = mid - 1;
+  }
+  if (at < 0) return null;
+  let p = 8;
+  for (let i = 0; i < at; i++) p += 12 + dv.getInt32(p + 8, true) * 72;
+  return { n: dv.getInt32(p + 8, true), off: p + 12, dv };
+}
+
+async function serveStkPatch(code, from, env, ctx) {
+  const sym = String(code || '').toLowerCase();
+  if (!STK_SYM_RE.test(sym)) return json({ ok: false, code: 'BAD_SYM', error: '代码格式不对' });
+  if (!histSource(env)) return json({ ok: false, code: 'NO_HIST', error: '未配置历史数据源' });
+
+  const KEY = 'stk-patch-v1/' + sym + '/' + (from || '0');
+  const cache = await getCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(KEY);
+      if (hit) return hit;
+    } catch (e) { /* 忽略 */ }
+  }
+
+  let idx = null;
+  try {
+    const o = await readAsset(env, 'stk/inc/index.json');
+    if (o) idx = JSON.parse(await o.text());
+  } catch (e) { /* 没有增量就返回空 */ }
+  if (!idx || !Array.isArray(idx.days) || !idx.days.length) {
+    return json({ ok: true, code: sym, rows: [], full: false, n: 0 });
+  }
+
+  // 基线包最多一周重打一次，所以补丁最多 7~8 天；多取几个只是保险
+  const days = idx.days.filter((d) => !from || d > from).slice(-10);
+  const k = stkShard(sym);
+  const rows = [];
+  let full = false;
+  for (const d of days) {
+    let buf;
+    try {
+      const o = await readAsset(env, 'stk/inc/' + d + '-' + k + '.bin');
+      if (!o) continue;
+      buf = await new Response(o.body).arrayBuffer();
+    } catch (e) { continue; }
+    const hit = stkEntries(buf, sym);
+    if (!hit) continue;
+    if (hit.n >= 400) full = true;         // 整段替换（复权基座变了）
+    for (let i = 0; i < hit.n; i++) {
+      const p = hit.off + i * 72;
+      const row = [hit.dv.getInt32(p, true)];
+      for (let c = 0; c < 17; c++) row.push(hit.dv.getFloat32(p + 4 + c * 4, true));
+      rows.push(row);
+    }
+    if (full) break;
+  }
+
+  const res = json({ ok: true, code: sym, rows, full, n: rows.length, days: days.length }, 3600);
+  if (cache) {
+    try {
+      const p = cache.put(KEY, res.clone());
+      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+      else await p;
+    } catch (e) { /* 忽略 */ }
+  }
+  return res;
 }
 
 // ---------------------------------------------------------------- 自选同步（KV）
@@ -4599,6 +4776,8 @@ function rowsFromPcf(pcf, q) {
     return {
       c: it.c, n: it.n, w: +w.toFixed(2),
       p: +o.p.toFixed(3), chg: +o.chg.toFixed(2), ctr: +c.toFixed(3),
+      // 行情键原样带出去，前端点这一行要靠它去取分时/日K（sh600519/hk00700/gb_aapl）
+      sym: it.sym || null,
     };
   });
   return { rows, wsum: 100, hit, ctr: +ctr.toFixed(3) };
@@ -4738,7 +4917,7 @@ async function serveHoldReport(ctx, code, env, pcfErr) {
     if (c != null) { ctr += c; hit++; }
     return { c: it.c, n: it.n || it.c, w: +w.toFixed(2),
       p: o ? +o.p.toFixed(3) : null, chg: o ? +o.chg.toFixed(2) : null,
-      ctr: c == null ? null : +c.toFixed(3) };
+      ctr: c == null ? null : +c.toFixed(3), sym };
   });
 
   /* 行情一只都没拿到时不给缓存：新浪这条链路偶发一次空响应（实测港股那一批
@@ -7260,6 +7439,21 @@ export default {
       const code = (url.searchParams.get('code') || '').trim();
       if (!/^\d{6}$/.test(code)) return json({ ok: false, error: 'code 需为 6 位数字' });
       return serveHist(code, env, ctx);
+    }
+
+    /* 个股日线。和 /api/hist 分成两个接口不是洁癖：那边校验 6 位数字、
+       缓存键 hist-v1/<code>，个股带 sh/hk/gb_ 前缀会既过不了校验、又和 ETF
+       撞同一个键——撞了之后 600519 的图会画出 ETF 的走势，还查不出原因。 */
+    if (p === '/api/stkhist') {
+      return serveStkHist((url.searchParams.get('code') || '').trim(), env, ctx);
+    }
+
+    if (p === '/api/stkpatch') {
+      return serveStkPatch(
+        (url.searchParams.get('code') || '').trim(),
+        (url.searchParams.get('from') || '').replace(/\D/g, '').slice(0, 8),
+        env, ctx,
+      );
     }
 
     if (p === '/api/watch') {

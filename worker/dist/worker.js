@@ -493,7 +493,7 @@ async function fetchQuote(codes) {
   const secids = codes.map((c) => (c[0] === '5' || c[0] === '6' ? '1.' : '0.') + c).join(',');
   const qs = new URLSearchParams({
     secids, ut: 'bd1d9ddb04089700cf9c27f6f7426281', fltt: '2', invt: '2',
-    fields: 'f2,f3,f6,f8,f12,f14,f15,f16,f18,f441',
+    fields: 'f2,f3,f6,f8,f12,f14,f15,f16,f17,f18,f441',
   });
   const r = await fetch('https://push2delay.eastmoney.com/api/qt/ulist.np/get?' + qs, {
     headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
@@ -651,6 +651,183 @@ async function serveHist(code, env, ctx) {
     } catch (e) { /* 写缓存失败不影响本次响应 */ }
   }
   return resp;
+}
+
+// ---------------------------------------------------------------- 个股日线（成分穿透）
+/*
+ * 成分面板里点一只票 → 看它的日 K。数据是提前算好的 ETH1 bin（与 ETF 同格式），
+ * 这里只做两件事：把 bin 原样透传（/api/stkhist）、把基座之后新增的那几根补上
+ * （/api/stkpatch）。合并放在前端——500×17 的数组在 Worker 里没有任何好处，
+ * 而免费版只有 10ms CPU。
+ *
+ * 分发是「历史包 + 每日增量」：全量 5900 只约 210MB，每天整包推 data 分支
+ * 会把仓库和网络都拖死；所以每周六重打一次 Release 基线包（沙箱首启下一次），
+ * 平时每天只产一份几百 KB 的增量。
+ */
+const STK_SYM_RE = /^(?:sh|sz|bj)\d{6}$|^hk\d{5}$|^gb_[a-z][a-z0-9]{0,7}$/;
+
+/** 与 alpha/compute_stk.py 的 shard_of 必须完全一致：同一套 FNV-1a + 16 分片 */
+function stkShard(sym) {
+  let h = 2166136261;
+  for (let i = 0; i < sym.length; i++) {
+    h ^= sym.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) % 16;
+}
+
+async function serveStkHist(code, env, ctx) {
+  const sym = String(code || '').toLowerCase();
+  if (!STK_SYM_RE.test(sym)) return json({ ok: false, code: 'BAD_SYM', error: '代码格式不对' });
+  if (!histSource(env)) {
+    return json({ ok: false, code: 'NO_HIST', error: '未配置历史数据源' });
+  }
+  const KEY = 'stk-hist-v1/' + sym;
+  const cache = await getCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(KEY);
+      if (hit) return hit;
+    } catch (e) { /* 无缓存继续回源 */ }
+  }
+
+  let obj;
+  try {
+    obj = await readStkAsset(env, 'stk/' + sym + '.bin');
+  } catch (e) {
+    return json({ ok: false, code: 'HIST_ERR', error: '读取个股日线失败: ' + (e.message || e) });
+  }
+  if (!obj) {
+    return json({
+      ok: false, code: 'NOT_FOUND',
+      error: '该股日线还没生成（新上市或未收录），次周随基线包补齐；分时不受影响',
+    });
+  }
+
+  const h = new Headers();
+  if (obj.etag) h.set('ETag', obj.etag);
+  h.set('Content-Type', 'application/octet-stream');
+  h.set('Cache-Control', 'public, max-age=21600');
+  h.set('Access-Control-Allow-Origin', '*');
+
+  const resp = new Response(obj.body, { headers: h });
+  if (cache) {
+    try {
+      const p = cache.put(KEY, resp.clone());
+      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+      else await p;
+    } catch (e) { /* 写缓存失败不影响本次响应 */ }
+  }
+  return resp;
+}
+
+/**
+ * 个股日线的文件单独放一个分支（stk-data）。
+ *
+ * 不能塞进 data 分支：那份是每天 force push 重建的，5571 个 bin 共 187MB，
+ * 天天整包上传会把 Actions 和仓库都拖死。所以 bin 每周推到 stk-data 一次，
+ * 每天的增量（457KB）仍走 data 分支——小文件不心疼。
+ * 绑了 R2 时照旧优先 R2（dist 目录结构一致，路径都是 stk/...）。
+ */
+async function readStkAsset(env, key) {
+  if (env && env.BUCKET) return readAsset(env, key);
+  if (!env || !env.STK_BASE) return null;
+  const base = String(env.STK_BASE).replace(/\/+$/, '');
+  try {
+    return await getFrom(base, key);
+  } catch (e) {
+    const mirror = mirrorOf(base);
+    if (!mirror) throw e;
+    return await getFrom(mirror, key);
+  }
+}
+
+/** 在 STK1 分片里找某只：一遍扫出各条的偏移（几百条），再二分 sym */
+function stkEntries(buf, sym) {
+  const dv = new DataView(buf);
+  if (buf.byteLength < 8 || dv.getUint32(0, false) !== 0x53544B31) return null;   // 'STK1'
+  const n = dv.getUint32(4, true);
+  const offs = [];
+  let off = 8;
+  for (let i = 0; i < n && off + 12 <= buf.byteLength; i++) {
+    const k = dv.getInt32(off + 8, true);
+    let s = '';
+    for (let j = 0; j < 8; j++) {
+      const b = dv.getUint8(off + j);
+      if (!b) break;
+      s += String.fromCharCode(b);
+    }
+    offs.push(s);
+    off += 12 + k * 72;
+  }
+  let lo = 0, hi = offs.length - 1, at = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (offs[mid] === sym) { at = mid; break; }
+    if (offs[mid] < sym) lo = mid + 1; else hi = mid - 1;
+  }
+  if (at < 0) return null;
+  let p = 8;
+  for (let i = 0; i < at; i++) p += 12 + dv.getInt32(p + 8, true) * 72;
+  return { n: dv.getInt32(p + 8, true), off: p + 12, dv };
+}
+
+async function serveStkPatch(code, from, env, ctx) {
+  const sym = String(code || '').toLowerCase();
+  if (!STK_SYM_RE.test(sym)) return json({ ok: false, code: 'BAD_SYM', error: '代码格式不对' });
+  if (!histSource(env)) return json({ ok: false, code: 'NO_HIST', error: '未配置历史数据源' });
+
+  const KEY = 'stk-patch-v1/' + sym + '/' + (from || '0');
+  const cache = await getCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(KEY);
+      if (hit) return hit;
+    } catch (e) { /* 忽略 */ }
+  }
+
+  let idx = null;
+  try {
+    const o = await readAsset(env, 'stk/inc/index.json');
+    if (o) idx = JSON.parse(await o.text());
+  } catch (e) { /* 没有增量就返回空 */ }
+  if (!idx || !Array.isArray(idx.days) || !idx.days.length) {
+    return json({ ok: true, code: sym, rows: [], full: false, n: 0 });
+  }
+
+  // 基线包最多一周重打一次，所以补丁最多 7~8 天；多取几个只是保险
+  const days = idx.days.filter((d) => !from || d > from).slice(-10);
+  const k = stkShard(sym);
+  const rows = [];
+  let full = false;
+  for (const d of days) {
+    let buf;
+    try {
+      const o = await readAsset(env, 'stk/inc/' + d + '-' + k + '.bin');
+      if (!o) continue;
+      buf = await new Response(o.body).arrayBuffer();
+    } catch (e) { continue; }
+    const hit = stkEntries(buf, sym);
+    if (!hit) continue;
+    if (hit.n >= 400) full = true;         // 整段替换（复权基座变了）
+    for (let i = 0; i < hit.n; i++) {
+      const p = hit.off + i * 72;
+      const row = [hit.dv.getInt32(p, true)];
+      for (let c = 0; c < 17; c++) row.push(hit.dv.getFloat32(p + 4 + c * 4, true));
+      rows.push(row);
+    }
+    if (full) break;
+  }
+
+  const res = json({ ok: true, code: sym, rows, full, n: rows.length, days: days.length }, 3600);
+  if (cache) {
+    try {
+      const p = cache.put(KEY, res.clone());
+      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+      else await p;
+    } catch (e) { /* 忽略 */ }
+  }
+  return res;
 }
 
 // ---------------------------------------------------------------- 自选同步（KV）
@@ -4598,6 +4775,8 @@ function rowsFromPcf(pcf, q) {
     return {
       c: it.c, n: it.n, w: +w.toFixed(2),
       p: +o.p.toFixed(3), chg: +o.chg.toFixed(2), ctr: +c.toFixed(3),
+      // 行情键原样带出去，前端点这一行要靠它去取分时/日K（sh600519/hk00700/gb_aapl）
+      sym: it.sym || null,
     };
   });
   return { rows, wsum: 100, hit, ctr: +ctr.toFixed(3) };
@@ -4737,7 +4916,7 @@ async function serveHoldReport(ctx, code, env, pcfErr) {
     if (c != null) { ctr += c; hit++; }
     return { c: it.c, n: it.n || it.c, w: +w.toFixed(2),
       p: o ? +o.p.toFixed(3) : null, chg: o ? +o.chg.toFixed(2) : null,
-      ctr: c == null ? null : +c.toFixed(3) };
+      ctr: c == null ? null : +c.toFixed(3), sym };
   });
 
   /* 行情一只都没拿到时不给缓存：新浪这条链路偶发一次空响应（实测港股那一批
@@ -5505,7 +5684,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-11-28T14:37:18Z 3e30706c-dirty';
+const INLINE_BUILD = '2026-11-28T15:42:07Z 93866d01-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;
@@ -7261,6 +7440,21 @@ export default {
       return serveHist(code, env, ctx);
     }
 
+    /* 个股日线。和 /api/hist 分成两个接口不是洁癖：那边校验 6 位数字、
+       缓存键 hist-v1/<code>，个股带 sh/hk/gb_ 前缀会既过不了校验、又和 ETF
+       撞同一个键——撞了之后 600519 的图会画出 ETF 的走势，还查不出原因。 */
+    if (p === '/api/stkhist') {
+      return serveStkHist((url.searchParams.get('code') || '').trim(), env, ctx);
+    }
+
+    if (p === '/api/stkpatch') {
+      return serveStkPatch(
+        (url.searchParams.get('code') || '').trim(),
+        (url.searchParams.get('from') || '').replace(/\D/g, '').slice(0, 8),
+        env, ctx,
+      );
+    }
+
     if (p === '/api/watch') {
       if (request.method !== 'GET' && request.method !== 'POST') {
         return json({ ok: false, error: '只支持 GET/POST' });
@@ -8277,6 +8471,21 @@ font-family:var(--mono);font-weight:400;color:var(--txt2);cursor:pointer;user-se
 .hhrow{display:grid;grid-template-columns:minmax(0,220px) 62px 66px minmax(70px,1fr) 62px;
   gap:10px;align-items:center;padding:5px 0;border-bottom:1px dashed var(--line);font-size:var(--fs-sm)}
 .hhrow:hover{background:#f7f9fc}
+/* 能点开的成分行（A 股）：指针 + 轻微高亮，明确「这里可以钻进去」 */
+.hhrow.ptr{cursor:pointer}
+.hhrow.ptr:hover{background:#eef3fb}
+.hhrow.ptr .hhnm em{color:#2f6fd0}
+/* ---------- 个股视图（在同一个弹窗里同层替换） ---------- */
+#hBack{display:none;align-items:center;gap:4px;padding:2px 8px 2px 6px;margin-right:2px;
+  border:1px solid var(--line);border-radius:6px;color:var(--txt2);font-size:var(--fs-xs);cursor:pointer}
+#hBack:hover{background:var(--hover);color:var(--txt)}
+#histMask.stk #hBack{display:inline-flex}
+/* 个股视图只留「分时 / K线」两档：成分和估值都是 ETF 的事，留着点了会白屏 */
+#histMask.stk #hMode b[data-m="hold"],#histMask.stk #hMode b[data-m="val"]{display:none}
+#hStkCtx{display:none;padding:7px 14px;border-bottom:1px solid var(--line);
+  font-size:var(--fs-xs);color:var(--txt3);gap:12px;flex-wrap:wrap}
+#histMask.stk #hStkCtx{display:flex}
+#hStkCtx b{color:var(--txt);font-weight:600;font-family:var(--mono)}
 .hhrk{display:none}
 .hhnm{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
 .hhnm em{font-style:normal;font-size:var(--fs-2xs);color:var(--txt3);margin-left:5px;font-family:var(--mono)}
@@ -9545,6 +9754,7 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
 <div id="histMask">
   <div class="hpanel">
     <div class="hhd">
+      <span id="hBack" title="返回成分（Esc 也行）">‹ 返回</span>
       <span class="nm" id="hName">-</span>
       <span class="cd" id="hCode"></span>
       <span class="px" id="hPx">-</span>
@@ -9560,6 +9770,7 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
       </div>
       <button class="hx" id="hClose" title="关闭 (Esc)">×</button>
     </div>
+    <div id="hStkCtx"></div>
     <div class="hsbar" id="hSbar">
       <span class="lb">副图</span>
       <span class="sg" id="hSubs">
@@ -13757,7 +13968,10 @@ var H = {
   sub:'rsi', ov:{ ma:true, boll:false },
   cv:null, ctx:null, off:null, octx:null,
   W:0, Ht:0, dpr:1, geo:null,
-  mode:'min', m:null, mgeo:null, holdAll:false, hj:null
+  mode:'min', m:null, mgeo:null, holdAll:false, hj:null,
+  /* 视图层：'etf' 是常规弹窗；'stk' 是从成分行钻进去的个股视图，
+     back 里存着「从哪只 ETF、哪个 tab、滚到哪」——返回要一模一样地还原 */
+  view:'etf', stk:null, back:null
 };
 /* 默认分时：点开一只标的，第一反应是「今天怎么了」，而不是「过去一年怎么样」。
    用户手动切过就记住——K 线是深度分析时才会进的门。 */
@@ -13787,7 +14001,7 @@ function parseHist(buf){
     col[cols[i]] = hView(buf, base, n, Float32Array);
     base += 4 * n;
   }
-  return { code:hdr.code, n:n, dates:dates, col:col };
+  return { code:hdr.code, n:n, dates:dates, col:col, cols:cols };
 }
 
 function fnum(v, d){
@@ -14401,7 +14615,9 @@ function setHMode(m, force){
   m = (m === 'k' || m === 'hold' || m === 'val') ? m : 'min';
   if (!force && H.mode === m) return;
   H.mode = m;
-  try { localStorage.setItem('etf_hmode', m); } catch (e) {}
+  // 个股视图里的「分时/日K」不写 localStorage：那是 ETF 弹窗的默认档，
+  // 从个股退出来时不该把用户原来停的那一档改掉
+  if (H.view !== 'stk') { try { localStorage.setItem('etf_hmode', m); } catch (e) {} }
   Array.prototype.forEach.call(document.querySelectorAll('#hMode b'), function(b){
     b.classList.toggle('on', b.getAttribute('data-m') === m);
   });
@@ -14576,9 +14792,11 @@ function renderHold(j){
         ? '<u style="left:50%;width:' + wpc.toFixed(1) + '%;background:var(--up)"></u>'
         : '<u style="right:50%;width:' + wpc.toFixed(1) + '%;background:#0e9a61"></u>';
     }
-    buf.push('<div class="hhrow" data-s="' + esc(r.c) + '" title="' + esc(r.n) + ' ' + r.c
+    buf.push('<div class="hhrow' + (STK_A_RE.test(r.sym || '') ? ' ptr' : '') + '" data-s="' + esc(r.c)
+      + '" data-sym="' + esc(r.sym || '') + '" title="' + esc(r.n) + ' ' + r.c
       + '　权重 ' + r.w.toFixed(2) + '%，今日 ' + (r.chg == null ? '-' : fpc(r.chg))
-      + '，贡献 ' + fpt(r.ctr) + ' 个百分点">'
+      + '，贡献 ' + fpt(r.ctr) + ' 个百分点'
+      + (STK_A_RE.test(r.sym || '') ? '　点开看分时与日 K' : '') + '">'
       + '<span class="hhnm">' + esc(r.n) + '<em>' + esc(r.c) + '</em></span>'
       + '<span class="hhw">' + r.w.toFixed(2) + '%</span>'
       + '<span class="hhc ' + cc(r.chg) + '">' + (r.chg == null ? '-' : fpc(r.chg)) + '</span>'
@@ -14643,9 +14861,24 @@ function renderHold(j){
 
   // 脚注排在合计行之前：合计是 sticky 吸底的，放在最后才不会被脚注顶开
   box.innerHTML = buf.join('') + more + note + foot;
+
+  /* 从个股视图返回时把滚动位置放回去。放在这里（而不是 StkView.back 里）
+     是因为成分表要等 /api/hold 回来才有内容，在空容器上设 scrollTop 永远是 0。 */
+  if (H.pendScroll){
+    var hb = document.getElementById('hHold');
+    var y = H.pendScroll;
+    H.pendScroll = 0;
+    if (hb) hb.scrollTop = y;
+  }
 }
 
 function openHist(code, name, over){
+  // 从别处新打开一只 ETF：个股视图与返回栈作废，否则会带着上一只的上下文
+  if (H.view === 'stk'){
+    H.view = 'etf'; H.stk = null; H.back = null;
+    document.getElementById('histMask').classList.remove('stk');
+  }
+  H.pendScroll = 0;
   H.code = code; H.name = name || code;
   H.d = null; H.m = null; H.hover = -1; H.ok = false; H.ext = false;
   // 展开状态跟着标的走：换一只就回到 20 行，否则上一只的「展开」会让人以为
@@ -14681,6 +14914,8 @@ function openHist(code, name, over){
 }
 
 function loadK(code){
+  // 个股视图走另一条数据链路（/api/stkhist + /api/stkpatch），绘制完全复用
+  if (H.view === 'stk' && H.stk) return loadStkK(H.stk, code);
   document.getElementById('hLeg').innerHTML = '<span>加载中…</span>';
   document.getElementById('hInd').innerHTML = '';
   document.getElementById('hNote').textContent = '';
@@ -14748,10 +14983,202 @@ function loadK(code){
 function closeHist(){
   document.getElementById('histMask').classList.remove('on');
   document.getElementById('histMask').classList.remove('overEv');
+  document.getElementById('histMask').classList.remove('stk');
   clearInterval(minTimer); minTimer = null;
   clearInterval(holdTimer); holdTimer = null;
   H.code = ''; H.d = null; H.m = null;
+  H.view = 'etf'; H.stk = null; H.back = null;
 }
+
+/* ================= 个股视图 =================
+   从成分表点一只票钻进来：「它最近走得怎么样」。同层替换，不叠第二个弹窗——
+   手机上两层弹窗一寸屏都放不下，而且返回时要还原滚动位置和展开状态。
+
+   头部沿用 ETF 那套（名称/代码/现价/涨跌），只是在前面多一个返回键、
+   下面多一行上下文（「占 510300 3.21% · 贡献 +0.08pt」）。
+   分时和日 K 仍复用 loadMin / hDraw，K 线画布还是 #histCv ——
+   个股 bin 与 ETF bin 同为 ETH1、同 17 列，渲染这条路一行都不用改。
+*/
+var STK_FIELDS = ['open','high','low','close','volume','amount','adj_ratio','ma20','ma60',
+  'rsi14','macd_dif','macd_dea','boll_up','boll_low','atr14','hvol20','vol_ratio5'];
+/* 这一批只做 A 股：港股/美股成分暂不可点（第二批接入），点了会白等 */
+var STK_A_RE = /^(sh|sz|bj)\\\\d{6}$/;
+
+/* STK1 增量行（[日期, 17 列]）→ 与 parseHist 同构的对象 */
+function stkRowHist(code, rows){
+  var n = rows.length, dates = new Int32Array(n), col = {}, k;
+  for (k = 0; k < STK_FIELDS.length; k++) col[STK_FIELDS[k]] = new Float32Array(n);
+  for (var i = 0; i < n; i++){
+    var r = rows[i];
+    dates[i] = r[0];
+    for (k = 0; k < STK_FIELDS.length; k++) col[STK_FIELDS[k]][i] = r[1 + k];
+  }
+  return { code: code, n: n, dates: dates, col: col, cols: STK_FIELDS };
+}
+
+/* 基线 bin + 每日增量。整段替换（复权基座变了）优先，否则只追加基座之后的日期。 */
+function stkMerge(raw, j){
+  var rows = (j && j.rows) || [];
+  if (!rows.length) return raw;
+  if (j.full && rows.length >= 400) return stkRowHist(raw.code || (H.stk && H.stk.sym), rows);
+  var last = raw.dates[raw.n - 1], add = [], i;
+  for (i = 0; i < rows.length; i++) if (rows[i][0] > last) add.push(rows[i]);
+  if (!add.length) return raw;
+  var n = raw.n + add.length, dates = new Int32Array(n);
+  dates.set(raw.dates, 0);
+  var col = {}, k;
+  for (k in raw.col){ var a = new Float32Array(n); a.set(raw.col[k], 0); col[k] = a; }
+  var names = raw.cols || STK_FIELDS;
+  for (i = 0; i < add.length; i++){
+    dates[raw.n + i] = add[i][0];
+    for (k = 0; k < names.length; k++){
+      if (col[names[k]]) col[names[k]][raw.n + i] = add[i][1 + k];
+    }
+  }
+  return { code: raw.code, n: n, dates: dates, col: col, cols: names };
+}
+
+var StkView = {
+  /* o = { sym:'sh600519', code:'600519', name:'贵州茅台', px, chg, w, ctr, etf, ctx } */
+  open: function(o){
+    var mask = document.getElementById('histMask');
+    if (H.view !== 'stk'){
+      H.back = {
+        code: H.code, name: H.name, mode: H.mode, range: H.range,
+        holdAll: H.holdAll, scrollTop: document.getElementById('hHold').scrollTop,
+        from: o.from || 'hold',
+      };
+    }
+    H.view = 'stk'; H.stk = o;
+    H.code = o.code; H.name = o.name;
+    H.d = null; H.raw = null; H.m = null; H.ok = false; H.ext = false;
+    H.range = 0;                      // 个股默认看全部 500 根（约两年）
+    hSetRange(0);                     // 顺手把「全部」档点亮，别让上次的 3M 留在高亮上
+    document.getElementById('hName').textContent = o.name;
+    document.getElementById('hCode').textContent = o.code;
+    document.getElementById('hPx').textContent = (o.px > 0) ? fnum(o.px, 3) : '-';
+    var ch = document.getElementById('hChg');
+    if (o.chg == null || !isFinite(o.chg)){ ch.textContent = ''; ch.className = 'ch'; }
+    else { ch.textContent = fpc(o.chg); ch.className = 'ch ' + cc(o.chg); }
+    var ctx = document.getElementById('hStkCtx');
+    if (o.etf){
+      ctx.innerHTML = '<span>在 <b>' + esc(o.etf) + '</b> 里的权重 <b>'
+        + (o.w == null ? '-' : o.w.toFixed(2) + '%') + '</b></span>'
+        + '<span>今日贡献 <b>' + fpt(o.ctr) + '</b> 个百分点</span>'
+        + '<span style="color:var(--txt3)">日 K 为前复权，最后一根等于真实成交价</span>';
+    } else {
+      ctx.innerHTML = '<span>' + esc(o.ctx || '') + '</span>';
+    }
+    document.getElementById('hHoldBody').innerHTML = '';
+    document.getElementById('hHoldHd').innerHTML = '';
+    document.getElementById('hValBars').innerHTML = '';
+    mask.classList.add('on');
+    mask.classList.add('stk');
+    /* 从行业格子/情绪清单的个股卡钻进来时，底下还压着 #indMask(82)，
+       histMask 默认 60 会被它盖住——抬到抽屉那一层（overEv = 1001）。 */
+    if (o.from === 'ind') mask.classList.add('overEv');
+    hSize();
+    var md = (H.stk && H.stk.mode) ? H.stk.mode : 'k';
+    setHMode(md, true);
+    // K 线那条路自己会取一次报价（要拿今开/最高/最低接今天那根），别重复请求
+    if (md !== 'k') stkQuote(o.code);
+  },
+
+  back: function(){
+    if (H.view !== 'stk') return;
+    var b = H.back || { mode: 'hold', range: 0, scrollTop: 0 };
+    /* 从行业格子/情绪清单进来的：下面那层 #indMask 还开着，直接收掉弹窗就是「返回」 */
+    if (b.from === 'ind'){ closeHist(); return; }
+    H.view = 'etf'; H.stk = null;
+    document.getElementById('histMask').classList.remove('stk');
+    H.code = b.code; H.name = b.name;
+    document.getElementById('hName').textContent = b.name || b.code;
+    document.getElementById('hCode').textContent = b.code || '';
+    H.holdAll = !!b.holdAll;
+    H.range = b.range;
+    // 成分表重画完之后再回填滚动位置，否则会在空容器上滚 0
+    H.pendScroll = b.scrollTop || 0;
+    var m = (b.mode === 'hold' || b.mode === 'val') ? b.mode : 'hold';
+    setHMode(m, true);
+  }
+};
+
+/* 个股实时快照：头部现价/涨跌 + 分时卡里的成交额。拿不到不影响画图。
+   东财这个接口偶发一次空回复（实测三连里有一次 fetch failed），重试一次就稳。 */
+function stkQuote(code, cb, tryNo){
+  if (!code || !/^\\\\d{6}$/.test(code)) return;
+  var n = tryNo || 0;
+  fetch('/api/quote?codes=' + code).then(function(r){ return r.json(); }).then(function(j){
+    var x = (j && j.ok && j.raw && j.raw[0]) ? j.raw[0] : null;
+    if (!x){
+      if (n < 1) return setTimeout(function(){ stkQuote(code, cb, n + 1); }, 700);
+      return;
+    }
+    if (H.view === 'stk' && H.code === code && H.stk){
+      H.stk.amt = +x.f6 || 0;
+      var p = +x.f2, ch = +x.f3;
+      if (p > 0) document.getElementById('hPx').textContent = fnum(p, 3);
+      if (isFinite(ch)){
+        var el = document.getElementById('hChg');
+        el.textContent = fpc(ch);
+        el.className = 'ch ' + cc(ch);
+      }
+      // 分时卡里的成交额是算在 hLegendMin 里的，换完数据得重排一次
+      if (H.mode === 'min' && H.m) hLegendMin(-1);
+    }
+    if (cb) cb(x);
+  }).catch(function(){
+    if (n < 1) setTimeout(function(){ stkQuote(code, cb, n + 1); }, 700);
+  });
+}
+
+/* 个股日 K：基线 bin + 增量，接上今天那一根，然后走与 ETF 完全相同的绘制路径 */
+function loadStkK(o, code){
+  var sym = o.sym;
+  document.getElementById('hLeg').innerHTML = '<span>加载中…</span>';
+  document.getElementById('hInd').innerHTML = '';
+  document.getElementById('hNote').textContent = '';
+
+  fetch('/api/stkhist?code=' + encodeURIComponent(sym)).then(function(r){
+    var ct = r.headers.get('Content-Type') || '';
+    if (ct.indexOf('json') >= 0) return r.json().then(function(j){ throw new Error(j.error || '读取失败'); });
+    return r.arrayBuffer();
+  }).then(function(buf){
+    if (H.view !== 'stk' || H.code !== code) return;
+    var raw = parseHist(buf);
+    var last = raw.dates[raw.n - 1];
+    return fetch('/api/stkpatch?code=' + encodeURIComponent(sym) + '&from=' + last)
+      .then(function(r){ return r.json(); })
+      .catch(function(){ return null; })
+      .then(function(j){
+        if (H.view !== 'stk' || H.code !== code) return;
+        var d = stkMerge(raw, j);
+        H.raw = d; H.d = d; H.ok = true; H.ext = false;
+        hDraw(); hLegend(-1);
+        document.getElementById('hNote').textContent = HK_ZOOM_TIP;
+        stkQuote(code, function(x){
+          if (H.view !== 'stk' || H.code !== code) return;
+          var p = +x.f2;
+          if (!(p > 0)) return;
+          var it = { p: p, hi: +x.f15 || 0, lo: +x.f16 || 0, op: +x.f17 || 0, amt: +x.f6 || 0 };
+          var ext = hPatchToday(d, it);
+          if (ext){
+            H.d = ext; H.ext = true;
+            hDraw(); hLegend(-1);
+            document.getElementById('hNote').textContent = hExtNote() + ' ' + HK_ZOOM_TIP;
+          }
+        });
+      });
+  }).catch(function(e){
+    if (H.view !== 'stk' || H.code !== code) return;
+    var msg = e.message || String(e);
+    document.getElementById('hLeg').innerHTML = '<span>日 K 读不到</span>';
+    document.getElementById('hNote').textContent = /NOT_FOUND|还没生成/.test(msg)
+      ? '该股日 K 还没收录（新上市或不在本次范围内），分时照常可看。'
+      : '读取失败：' + msg;
+  });
+}
+
 
 function findItem(code){
   for (var i = 0; i < DATA.length; i++) if (DATA[i].c === code) return DATA[i];
@@ -15264,9 +15691,11 @@ function hLegendMin(idx){
     + card('振幅', pre > 0 ? fpc((hi - lo) / pre * 100) : '-', fnum(hi, 3) + ' / ' + fnum(lo, 3))
     + card('分钟点数', String(n), n >= 240 ? '已走完整日' : '盘中 ' + Math.round(n / 240 * 100) + '%')
     + card('成交额', (function(){
+        // 个股不在全市场 ETF 快照里，用它自己那次 /api/quote 的成交额
+        if (H.view === 'stk' && H.stk && H.stk.amt > 0) return famt(H.stk.amt);
         var it = findItem(H.code);
         return it && it.amt > 0 ? famt(it.amt) : '-';
-      })(), '全市场快照口径');
+      })(), H.view === 'stk' ? '当日累计' : '全市场快照口径');
 }
 
 function hDraw(){
@@ -16136,6 +16565,9 @@ document.addEventListener('keydown', function(e){
   if (document.getElementById('shMask').classList.contains('on')) { document.getElementById('shMask').classList.remove('on'); return; }
   if (document.getElementById('ovMask').classList.contains('on')) { ovClose(); return; }
   if (document.getElementById('rsMask').classList.contains('on')) { closeRs(); return; }
+  if (H.view === 'stk' && document.getElementById('histMask').classList.contains('on')){
+    StkView.back(); return;
+  }
   if (document.getElementById('histMask').classList.contains('on')) closeHist();
 });
 
@@ -16172,10 +16604,25 @@ Array.prototype.forEach.call(document.querySelectorAll('#hMode b'), function(b){
   b.onclick = function(){ setHMode(b.getAttribute('data-m'), false); };
 });
 
+document.getElementById('hBack').onclick = function(){ StkView.back(); };
+
 /* 展开/收起：用上一次的响应重画，不重新请求——PCF 盘中也变不了，
    为了一次折叠去等 300ms 甚至撞一次上游超时都不值得。
    监听挂在整块 #hHold 上：表头和底部按钮用的是同一个 data-holdm。 */
 document.getElementById('hHold').addEventListener('click', function(e){
+  /* 成分行点开个股：只认 A 股（港股/美股第二批再接），其余行保持不可点 */
+  var rw = e.target && e.target.closest ? e.target.closest('.hhrow.ptr') : null;
+  if (rw && H.hj && H.hj.rows){
+    var sc = rw.getAttribute('data-s'), sy = rw.getAttribute('data-sym'), row = null;
+    for (var i = 0; i < H.hj.rows.length; i++) if (H.hj.rows[i].c === sc){ row = H.hj.rows[i]; break; }
+    if (row && sy){
+      StkView.open({
+        sym: sy, code: sc, name: row.n, px: row.p, chg: row.chg,
+        w: row.w, ctr: row.ctr, etf: H.name || H.code,
+      });
+      return;
+    }
+  }
   var b = e.target && e.target.closest ? e.target.closest('[data-holdm]') : null;
   if (!b) return;
   H.holdAll = b.getAttribute('data-holdm') === '1';
@@ -18048,10 +18495,19 @@ function stkCardOpen(x, sub, back, extra){
     + (x.p == null ? '—' : fpc(x.p)) + '</b></span>'
     + '<span>成交<b>' + (x.a > 0 ? (x.a / 1e8).toFixed(2) + ' 亿' : '—') + '</b></span>'
     + (extra || '')
+    + (/^\\\\d{6}$/.test(x.c) ? '<button class="ovretry" id="indK" style="margin-left:auto">日 K ›</button>' : '')
     + '</div>'
     + '<div id="indMin"><div class="iotip">读取中…</div></div>';
   body.scrollTop = 0;
   document.getElementById('indBack').onclick = back;
+  var kb = document.getElementById('indK');
+  if (kb) kb.onclick = function(){
+    /* 6 开头是沪（含 688），0/3 是深，4/8/920 是北交所 */
+    var c0 = x.c.charAt(0);
+    var pre2 = (c0 === '6' || c0 === '9') ? 'sh' : ((c0 === '4' || c0 === '8') ? 'bj' : 'sz');
+    StkView.open({ sym: pre2 + x.c, code: x.c, name: x.n, px: x.px, chg: x.p,
+      ctx: sub, from: 'ind' });
+  };
 
   fetch('/api/min?code=' + x.c).then(function(r){ return r.json(); })
     .then(function(j){

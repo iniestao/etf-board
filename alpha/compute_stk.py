@@ -1,0 +1,221 @@
+"""
+个股日线 → ETH1 bin（与 ETF 完全同格式、同指标口径）
+=====================================================
+输入是 pipeline/gen_stk_hist.mjs 抓下来的 dist/stk/raw/<sym>.json，
+每行 [日期, 开, 高, 低, 收, 量(股), 额]。
+
+为什么不在这里重写指标：ETF 的 bin 是 alpha/compute.py 算的，前端补「今天」
+那根时又有一份 JS 实现（page.js 的 hPatchToday）。再加第三份 Node 版，迟早
+会出现「个股图和 ETF 图同名指标不同值」——这种错没有任何报错，只是线不一样，
+最难查。所以指标一律 import alpha/indicators.py，参数照抄 compute.py。
+
+复权：源给的就是前复权（东财 fqt=1 / 腾讯 qfq），最新一根等于真实成交价，
+历史按除权比例往前调。所以 adj_factor 不写，adj_ratio 自动全 1。
+
+用法：
+    python compute_stk.py --base              # 全量重写 dist/stk/*.bin + manifest
+    python compute_stk.py --inc 20261128      # 只产当天增量（dist/stk/inc）
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).parent))
+import indicators as ind
+from compute import HIST_FIELDS, HIST_ROWS, write_hist_bin
+
+RAW = Path('dist/stk/raw')
+OUT = Path('dist/stk')
+INC = OUT / 'inc'
+SHARDS = 16
+STATE = OUT / 'state.json'
+
+# 除权检测阈值：同一交易日、同一口径下重算出来的收盘价差超过这个比例，
+# 只有一种解释——复权基座变了（分红送转），整段 500 根都得换掉
+SHIFT_TOL = 0.003
+
+
+def fnv1a(s: str) -> int:
+    h = 2166136261
+    for b in s.encode('utf-8'):
+        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def shard_of(sym: str) -> int:
+    return fnv1a(sym) % SHARDS
+
+
+def load(sym: str) -> pd.DataFrame | None:
+    f = RAW / (sym + '.json')
+    if not f.exists():
+        return None
+    j = json.loads(f.read_text())
+    rows = j.get('r') or []
+    if len(rows) < 5:
+        return None
+    a = np.asarray(rows, dtype='float64')
+    idx = pd.to_datetime(a[:, 0].astype('int64').astype(str), format='%Y%m%d')
+    return pd.DataFrame({
+        'open': a[:, 1], 'high': a[:, 2], 'low': a[:, 3],
+        'close': a[:, 4], 'volume': a[:, 5], 'amount': a[:, 6],
+    }, index=idx)
+
+
+def with_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """与 compute.py:compute_indicators 同参数、同实现。"""
+    o, h, l, c = df['open'], df['high'], df['low'], df['close']
+    v = df['volume']
+    out = df.copy()
+    out['ma20'] = ind.sma(c, 20)
+    out['ma60'] = ind.sma(c, 60)
+    out['rsi14'] = ind.rsi(c, 14)
+    dif, dea, _ = ind.macd(c)
+    out['macd_dif'], out['macd_dea'] = dif, dea
+    bu, _, bl, _, _ = ind.boll(c)
+    out['boll_up'], out['boll_low'] = bu, bl
+    out['atr14'] = ind.atr(h, l, c)
+    out['hvol20'] = ind.hist_vol(c, 20)
+    out['vol_ratio5'] = ind.vol_ratio(v, 5)
+    return out
+
+
+def bin_bytes(df: pd.DataFrame, sym: str) -> bytes:
+    """复用 compute.write_hist_bin 落盘再读回：格式只有一份实现。"""
+    tmp = OUT / '_tmp.bin'
+    write_hist_bin(df, 1.0, sym, tmp)
+    b = tmp.read_bytes()
+    tmp.unlink()
+    return b
+
+
+def tail_rows(df: pd.DataFrame) -> list[list[float]]:
+    """尾部 500 根的 17 列，行序与 HIST_FIELDS 一致：日期单独存。"""
+    t = df.iloc[-HIST_ROWS:]
+    cols = [f for f in HIST_FIELDS if f != 'adj_ratio']
+    vals = t[cols].to_numpy(np.float32)
+    # adj_ratio 固定 1，插回它在 HIST_FIELDS 里的位置
+    j = HIST_FIELDS.index('adj_ratio')
+    vals = np.insert(vals, j, np.float32(1.0), axis=1)
+    dates = (t.index.year * 10000 + t.index.month * 100 + t.index.day).to_numpy(np.int32)
+    return dates, vals
+
+
+def read_state() -> dict:
+    if STATE.exists():
+        try:
+            return json.loads(STATE.read_text())
+        except Exception:
+            pass
+    return {'d': '', 's': {}}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--base', action='store_true', help='全量重写 bin + manifest')
+    ap.add_argument('--inc', default='', help='增量日期 YYYYMMDD')
+    args = ap.parse_args()
+
+    syms = sorted(p.stem for p in RAW.glob('*.json'))
+    if not syms:
+        print('没有原始数据，先跑 gen_stk_hist.mjs')
+        return
+
+    OUT.mkdir(parents=True, exist_ok=True)
+    state = read_state()
+
+    if args.inc:
+        day = args.inc
+        INC.mkdir(parents=True, exist_ok=True)
+        buckets: dict[int, list[tuple[str, int, np.ndarray, np.ndarray]]] = {}
+        new_state: dict[str, list] = {}
+        n_add = n_full = n_skip = 0
+        for sym in syms:
+            df = load(sym)
+            if df is None:
+                continue
+            df = with_indicators(df)
+            dates, vals = tail_rows(df)
+            new_state[sym] = [int(dates[-1]), round(float(vals[-1, HIST_FIELDS.index('close')]), 4)]
+            prev = state.get('s', {}).get(sym)
+            if not prev:
+                # 没有上一次的收盘就没有「补哪几根」的依据：整段塞进增量会让
+                # 一份补丁变成 187MB。新上市的等周六重打基线时自然进来。
+                n_skip += 1
+                continue
+            pdate, pclose = int(prev[0]), float(prev[1])
+            hit = np.where(dates == pdate)[0]
+            shifted = bool(len(hit)) and pclose > 0 and abs(
+                float(vals[hit[0], HIST_FIELDS.index('close')]) / pclose - 1) > SHIFT_TOL
+            if shifted:
+                # 基座变了（分红送转）：整段替换，否则补上去的一根会和历史接不上
+                keep = np.ones(len(dates), dtype=bool)
+                n_full += 1
+            else:
+                keep = dates > pdate
+                n_add += 1
+            if not keep.any():
+                n_skip += 1
+                continue
+            k = shard_of(sym)
+            buckets.setdefault(k, []).append((sym, int(keep.sum()), dates[keep], vals[keep]))
+
+        for k, items in buckets.items():
+            items.sort(key=lambda x: x[0])
+            buf = bytearray(b'STK1')
+            buf += len(items).to_bytes(4, 'little')
+            for sym, n, ds, vs in items:
+                buf += sym.encode('ascii').ljust(8, b'\0')[:8]
+                buf += int(n).to_bytes(4, 'little')
+                buf += ds.astype('<i4').tobytes()
+                buf += vs.astype('<f4').tobytes()
+            (INC / (day + '-' + str(k) + '.bin')).write_bytes(bytes(buf))
+
+        idxf = INC / 'index.json'
+        idx = {'days': [], 'base': '', 'shards': SHARDS}
+        if idxf.exists():
+            try:
+                idx = json.loads(idxf.read_text())
+            except Exception:
+                pass
+        if day not in idx['days']:
+            idx['days'] = (idx['days'] + [day])[-30:]
+        idx['n'] = len(syms)
+        idxf.write_text(json.dumps(idx, separators=(',', ':')))
+
+        STATE.write_text(json.dumps({'d': day, 's': new_state}, separators=(',', ':')))
+        print(f'增量 {day}: 新增 {n_add} 只 / 整段替换 {n_full} 只 / 无变化 {n_skip} 只 / '
+              f'{len(buckets)} 个分片 / {sum(p.stat().st_size for p in INC.glob(day + "-*.bin")) // 1024} KB')
+        return
+
+    # ---- 全量 ----
+    manifest = {'base': '', 'n': 0, 'rows': HIST_ROWS, 'cols': HIST_FIELDS,
+                'files': [], 'bars': {}}
+    for sym in syms:
+        df = load(sym)
+        if df is None:
+            continue
+        df = with_indicators(df)
+        p = OUT / (sym + '.bin')
+        p.write_bytes(bin_bytes(df, sym))
+        n = min(len(df), HIST_ROWS)
+        manifest['files'].append(sym)
+        manifest['bars'][sym] = n
+        last = df.index[-1]
+        if not manifest['base'] or last.strftime('%Y%m%d') > manifest['base']:
+            manifest['base'] = last.strftime('%Y%m%d')
+
+    manifest['n'] = len(manifest['files'])
+    (OUT / 'manifest.json').write_text(json.dumps(manifest, separators=(',', ':')))
+    print(f'全量: {manifest["n"]} 只 / base {manifest["base"]} / '
+          f'{sum((OUT / (s + ".bin")).stat().st_size for s in manifest["files"]) // 1024 // 1024} MB')
+
+
+if __name__ == '__main__':
+    main()

@@ -20,6 +20,10 @@ compatibility_date = "2024-11-01"
 
 [vars]
 HIST_BASE = "https://raw.githubusercontent.com/iniestao/etf-board/data"
+# 个股日线 bin（成分穿透看个股 K 线）。单独一个分支：5571 个 bin 共 187MB，
+# 塞进每天 force push 的 data 分支会把整条流水线拖死，所以每周推一次 stk-data。
+# 每日增量仍走 data 分支的 stk/inc（457KB/天）。
+STK_BASE = "https://raw.githubusercontent.com/iniestao/etf-board/stk-data"
 # 构建指纹的兜底值。部署命令会带 --var BUILD:<commit sha> 覆盖它，
 # 所以线上正常应该是 sha；看到 "dev" 就说明 --var 没进去（部署流水线会判红）。
 # 留这个默认值而不是留空：wrangler 的 --var 是逐个合并的，配置里先有一个键，

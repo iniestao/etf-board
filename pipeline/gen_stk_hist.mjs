@@ -1,0 +1,258 @@
+/**
+ * 抓个股日线 → dist/stk/raw/<sym>.json（喂给 alpha/compute_stk.py 算指标并落 bin）
+ * ============================================================================
+ * 为什么要有这条链路：ETF 弹窗的「成分」面板点开一只票，想看它的日 K，但
+ * /api/hist 只认 ETF（1744 个 bin 全是 6 位 ETF 代码）。个股的日线从来没存过。
+ *
+ * 数据源：东财 push2his 为主（三地统一、带成交额），腾讯兜底（A/港/美都有，
+ * 但 A 股那列没有成交额），A 股最后退新浪（只有 OHLCV）。
+ * 选东财是因为它是**唯一一个 A 股日线带成交额**的接口，而 bin 的 amount 列
+ * 页面要显示；腾讯的 A 股日线只有量。实测 6 并发 + 100ms 间隔跑 995 只
+ * 零失败（见 README「个股日线」一节）。
+ *
+ * 量的单位必须跟 ETF 对齐：ETF bin 里 volume 是**股**（3028034560），
+ * 东财 A 股给的是**手**（30280345），差 100 倍。港股/美股那边两家的量都是股，
+ * 只有 A 股要乘 100。这件事搞错的话，量比、均量、副图柱子会整体差两个量级
+ * 而价格完全正常——最难发现的那类错。
+ *
+ * 用法：
+ *   node pipeline/gen_stk_hist.mjs --universe        # 重建 pipeline/stk_universe.json
+ *   node pipeline/gen_stk_hist.mjs --universe --hk-us
+ *   node pipeline/gen_stk_hist.mjs                   # 全量抓（约 3~5 分钟）
+ *   node pipeline/gen_stk_hist.mjs --only sh600519,sz000001
+ *   node pipeline/gen_stk_hist.mjs --limit 300
+ */
+import { writeFileSync, readFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+
+const ARGV = process.argv.slice(2);
+const UNIVERSE = 'pipeline/stk_universe.json';
+const OUT_DIR = 'dist/stk/raw';
+const BARS = 520;              // 多抓 20 根给 MA60/RSI 预热，最终只留尾部 500 根
+const CONC = 6;
+const GAP = 100;               // 实测 0 间隔会有 4% 的 UND_ERR_SOCKET，100ms 归零
+const SINA_UA = { 'User-Agent': 'Mozilla/5.0', Referer: 'https://finance.sina.com.cn/' };
+const TX_UA = { 'User-Agent': 'Mozilla/5.0', Referer: 'https://gu.qq.com/' };
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* ---------------------------------------------------------------- 清单 */
+async function sinaList(node) {
+  const cnt = JSON.parse((await (await fetch(
+    'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/'
+    + 'Market_Center.getHQNodeStockCount?node=' + node, { headers: SINA_UA })).text()).trim());
+  const pages = Math.ceil(+cnt / 100);
+  const out = [];
+  for (let p = 1; p <= pages; p++) {
+    const u = 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/'
+      + 'Market_Center.getHQNodeData?page=' + p + '&num=100&sort=amount&asc=0'
+      + '&node=' + node + '&symbol=&_s_r_a=page';
+    let arr = null;
+    for (let k = 0; k < 3 && !arr; k++) {
+      try {
+        const t = (await (await fetch(u, { headers: SINA_UA, signal: AbortSignal.timeout(15000) })).text()).trim();
+        if (t && t !== 'null') arr = JSON.parse(t);
+      } catch (e) { await sleep(400 * (k + 1)); }
+    }
+    if (!arr) { console.warn('  第 ' + p + ' 页取不到，跳过'); continue; }
+    for (const x of arr) {
+      const sym = String(x.symbol || '').trim();
+      if (!/^(sh|sz|bj)\d{6}$/.test(sym)) continue;
+      out.push({ s: sym, n: String(x.name || sym).trim() });
+    }
+  }
+  return out;
+}
+
+/* 跨境 ETF 的成分并集（港股/美股）。不在这边重写 PCF 解析：线上 /api/hold
+   拿到的就是界面真实显示的那一份，重写一份必然漂移。 */
+async function holdSyms(base) {
+  const pass = process.env.ACCESS_PASS || '';
+  const baseJson = JSON.parse(readFileSync('dist/etf_base.json', 'utf8'));
+  const items = baseJson.items || baseJson.list || [];
+  const CROSS = /恒生|港股|中概|纳指|标普|日经|德国|法国|东南亚|亚太|海外|全球|美国|纳\s*指|道琼斯/;
+  const codes = items.filter((x) => CROSS.test(x.n || '')).map((x) => x.c || x.code);
+  const uniq = [...new Set(codes)];
+  console.log('  跨境 ETF', uniq.length, '只，逐个取成分…');
+  const hk = new Map(), us = new Map();
+  for (const c of uniq) {
+    try {
+      const r = await fetch(base + '/api/hold?code=' + c, {
+        headers: pass ? { Cookie: 'etfb=' + pass } : {},
+        signal: AbortSignal.timeout(15000),
+      });
+      const j = await r.json();
+      for (const row of (j.rows || [])) {
+        const s = row.sym;
+        if (!s) continue;
+        if (/^hk\d{5}$/.test(s)) hk.set(s, row.n || s);
+        else if (/^gb_[a-z]/.test(s)) us.set(s, row.n || s.toUpperCase().slice(3));
+      }
+    } catch (e) { console.warn('   ', c, '成分取不到', e.message); }
+    await sleep(GAP);
+  }
+  return {
+    hk: [...hk].map(([s, n]) => ({ s, n })),
+    us: [...us].map(([s, n]) => ({ s, n })),
+  };
+}
+
+/* ---------------------------------------------------------------- 行情 */
+function secids(sym) {
+  if (sym.startsWith('sh')) return ['1.' + sym.slice(2)];
+  if (sym.startsWith('sz')) return ['0.' + sym.slice(2)];
+  if (sym.startsWith('bj')) return ['0.' + sym.slice(2)];
+  if (sym.startsWith('hk')) return ['116.' + sym.slice(2)];
+  const c = sym.slice(3).toUpperCase();
+  return ['105.' + c, '106.' + c, '107.' + c];   // 纳斯达克 / 纽交所 / 美交所
+}
+
+/* 东财：日期,开,收,高,低,量,额,振幅,涨跌幅,涨跌额,换手 */
+async function fromEastmoney(sym) {
+  for (const sid of secids(sym)) {
+    const u = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + sid
+      + '&klt=101&fqt=1&lmt=' + BARS + '&end=20500101'
+      + '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61';
+    const r = await fetch(u, { headers: SINA_UA, signal: AbortSignal.timeout(12000) });
+    if (!r.ok) continue;
+    const j = JSON.parse(await r.text());
+    const k = j && j.data && j.data.klines;
+    if (!Array.isArray(k) || k.length < 5) continue;
+    return k.map((s) => {
+      const a = s.split(',');
+      return [+a[0].replace(/-/g, ''), +a[1], +a[3], +a[4], +a[2], +a[5], +a[6]];
+    }).filter((b) => b[1] > 0 && b[4] > 0);
+  }
+  return null;
+}
+
+/* 腾讯日线兜底（无成交额）。列序：日期,开,收,高,低,量 → 与东财重排后一致。 */
+async function fromTencent(sym) {
+  let code = sym;
+  let path = 'fqkline';
+  if (sym.startsWith('hk')) path = 'hkfqkline';
+  else if (sym.startsWith('gb_')) { path = 'usfqkline'; code = 'us' + sym.slice(3).toUpperCase(); }
+  const u = 'https://ifzq.gtimg.cn/appstock/app/' + path + '/get?param='
+    + code + ',day,,,' + BARS + ',qfq';
+  const r = await fetch(u, { headers: TX_UA, signal: AbortSignal.timeout(12000) });
+  if (!r.ok) return null;
+  const j = JSON.parse(await r.text());
+  const node = j && j.data && j.data[code];
+  const rows = node && (node.qfqday || node.day);
+  if (!Array.isArray(rows) || rows.length < 5) return null;
+  return rows.map((a) => [+String(a[0]).replace(/-/g, ''), +a[1], +a[3], +a[4], +a[2], +a[5], NaN])
+    .filter((b) => b[1] > 0 && b[4] > 0);
+}
+
+/* 新浪兜底：只有 A 股，只有 OHLCV */
+async function fromSina(sym) {
+  if (!/^(sh|sz)\d{6}$/.test(sym)) return null;
+  const u = 'https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData'
+    + '?symbol=' + sym + '&scale=240&ma=no&datalen=' + BARS;
+  const r = await fetch(u, { headers: SINA_UA, signal: AbortSignal.timeout(12000) });
+  if (!r.ok) return null;
+  const arr = JSON.parse((await r.text()).trim());
+  if (!Array.isArray(arr) || arr.length < 5) return null;
+  return arr.map((x) => [+String(x.day).replace(/-/g, ''), +x.open, +x.high, +x.low, +x.close, +x.volume, NaN])
+    .filter((b) => b[1] > 0 && b[4] > 0);
+}
+
+/** A 股的量从「手」换成「股」，与 ETF bin 口径一致 */
+function toShares(sym, bars) {
+  if (!/^(sh|sz|bj)/.test(sym)) return bars;
+  return bars.map((b) => [b[0], b[1], b[2], b[3], b[4], b[5] * 100, b[6]]);
+}
+
+async function grab(sym) {
+  const tries = [
+    () => fromEastmoney(sym),
+    () => fromTencent(sym),
+    () => fromSina(sym),
+  ];
+  for (let i = 0; i < tries.length; i++) {
+    for (let k = 0; k < 2; k++) {
+      try {
+        const bars = await tries[i]();
+        if (bars && bars.length) return toShares(sym, bars);
+      } catch (e) { /* 换下一个源 */ }
+      if (k === 0) await sleep(150);
+    }
+  }
+  return null;
+}
+
+/* ---------------------------------------------------------------- 主流程 */
+async function main() {
+  mkdirSync(OUT_DIR, { recursive: true });
+
+  if (ARGV.includes('--universe')) {
+    console.log('重建清单…');
+    /* hs_a 本身已经含北交所（5580 里 357 只是 bj），再并 hs_bjs 会重复一遍，
+       5937 里白白多重抓 357 只。按 symbol 去重，顺带兜住两边都收的极端情况。 */
+    const seen = new Set();
+    const a = [];
+    for (const x of [...await sinaList('hs_a'), ...await sinaList('hs_bjs')]) {
+      if (seen.has(x.s)) continue;
+      seen.add(x.s);
+      a.push(x);
+    }
+    const u = { a, gen: new Date().toISOString().slice(0, 10) };
+    if (ARGV.includes('--hk-us')) {
+      const base = process.env.STK_BASE || 'https://etf-board.iniestao.workers.dev';
+      const { hk, us } = await holdSyms(base);
+      u.hk = hk; u.us = us;
+      console.log('  港股', hk.length, '只 / 美股', us.length, '只');
+    }
+    writeFileSync(UNIVERSE, JSON.stringify(u));
+    console.log('写入', UNIVERSE, 'A股', a.length);
+    return;
+  }
+
+  let list;
+  if (ARGV.includes('--only')) {
+    const i = ARGV.indexOf('--only');
+    const raw = (ARGV[i + 1] && !ARGV[i + 1].startsWith('--')) ? ARGV[i + 1]
+      : (process.env.STK_ONLY || '');
+    list = raw.split(',').filter(Boolean).map((s) => ({ s: s.trim(), n: s.trim() }));
+  } else {
+    if (!existsSync(UNIVERSE)) throw new Error('缺 ' + UNIVERSE + '，先跑 --universe');
+    const u = JSON.parse(readFileSync(UNIVERSE, 'utf8'));
+    list = [...(u.a || []), ...(u.hk || []), ...(u.us || [])];
+  }
+  const limAt = ARGV.indexOf('--limit');
+  if (limAt >= 0) list = list.slice(0, +ARGV[limAt + 1] || 300);
+
+  console.log('抓', list.length, '只的日线…');
+  const t0 = Date.now();
+  let i = 0, ok = 0, bad = 0, lastReport = 0;
+  const fails = [];
+
+  await Promise.all(Array.from({ length: CONC }, async () => {
+    while (i < list.length) {
+      const it = list[i++];
+      const bars = await grab(it.s);
+      if (bars && bars.length) {
+        writeFileSync(join(OUT_DIR, it.s + '.json'),
+          JSON.stringify({ s: it.s, n: it.n, r: bars }));
+        ok++;
+      } else { bad++; fails.push(it.s); }
+      if (ok % 500 === 0 && ok !== lastReport) {
+        lastReport = ok;
+        console.log('  ' + ok + '/' + list.length + '  ' + ((Date.now() - t0) / 1000).toFixed(0) + 's');
+      }
+      await sleep(GAP);
+    }
+  }));
+
+  const cover = ok / list.length;
+  console.log('完成：成功', ok, '失败', bad, '覆盖率', (cover * 100).toFixed(1) + '%',
+    '耗时', ((Date.now() - t0) / 1000).toFixed(0) + 's');
+  if (fails.length) console.log('  失败样本', fails.slice(0, 12).join(' '));
+  // 覆盖率低于 98% 视为上游整体异常，让流水线红掉——半份数据比没有更糟
+  if (cover < 0.98) {
+    console.error('::error::覆盖率 ' + (cover * 100).toFixed(1) + '% < 98%，本轮不产出');
+    process.exit(2);
+  }
+}
+
+await main();

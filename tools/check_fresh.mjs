@@ -165,6 +165,12 @@ const ITEMS = [
     const x = o.d;
     return x && /^\d{8}$/.test(x) ? `${x.slice(0, 4)}-${x.slice(4, 6)}-${x.slice(6)}` : x || null;
   } },
+  // 个股日线（成分穿透看个股 K 线）。soft：落后几天只影响新上市那几只，
+  // 「从来没生成过」才是真问题——那表示 step 挂了而没人发现。
+  { key: 'stk', name: '个股日线',          file: 'stk/manifest.json', level: 'soft', pick: (o) => {
+    const x = o.base;
+    return x && /^\d{8}$/.test(x) ? `${x.slice(0, 4)}-${x.slice(4, 6)}-${x.slice(6)}` : x || null;
+  } },
 ];
 
 export async function collect({ dir = null, ref = null, nowUtc = new Date() } = {}) {

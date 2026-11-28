@@ -590,6 +590,38 @@ async function runContracts(base, pass) {
     bad('/api/idxpe 失败：' + r.text.slice(0, 160));
   }
 
+  /* 个股日线：成分面板钻进去看 K 线用。能自证的关系——
+     bin 是 ETH1、17 列、n≤500；增量行数与「基座之后」的原则不冲突
+     （补 0 行也合法：当天还没收盘/还没跑增量）。 */
+  {
+    const sym = 'sh600519';
+    const hr = await rawRequest(base, '/api/stkhist?code=' + sym, { cookie });
+    const ct = String((hr.headers && hr.headers['content-type']) || '');
+    if (hr.status !== 200 || ct.indexOf('json') >= 0) {
+      bad('/api/stkhist 取不到 ' + sym + '：' + String(hr.text || '').slice(0, 100));
+    } else {
+      const buf = hr.body;
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const magic = dv.getUint32(0, false);
+      if (magic !== 0x45544831) bad('/api/stkhist magic 不是 ETH1');
+      else {
+        const hl = dv.getUint32(4, true);
+        const hdr = JSON.parse(Buffer.from(buf.slice(8, 8 + hl)).toString());
+        (hdr.cols.length === 17 && hdr.n > 0 && hdr.n <= 500)
+          ? ok('/api/stkhist ' + sym + '：' + hdr.n + ' 根 × ' + hdr.cols.length + ' 列，截至 ' + hdr.end)
+          : bad('/api/stkhist 头不对：n=' + hdr.n + ' cols=' + hdr.cols.length);
+      }
+    }
+    const pr = await rawRequest(base, '/api/stkpatch?code=' + sym + '&from=0', { cookie });
+    const pj = pr.json();
+    if (!pj || !pj.ok) bad('/api/stkpatch 失败：' + String(pr.text || '').slice(0, 120));
+    else {
+      const badRow = (pj.rows || []).find((x) => x.length !== 18);
+      (badRow) ? bad('/api/stkpatch 行宽不是 18：' + badRow.length)
+        : ok('/api/stkpatch ' + sym + ' 返回 ' + (pj.rows || []).length + ' 行，行宽 18 列');
+    }
+  }
+
   /* PCF 每日预热：这是「盘中不现场拉清单」的前提，所以至少得证明两件事——
      一轮跑得动（能取列表、能写分片），以及连跑两轮游标会往前推。 */
   let w1 = null, w2 = null;

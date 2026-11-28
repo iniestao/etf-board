@@ -24,6 +24,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
 import { resolveDirs } from './env.mjs';
 
 const STATE_FILE = () => path.join(resolveDirs().state, 'last_sync.json');
@@ -137,6 +138,7 @@ const TOP_FILES = [
   'senti_hist.json', 'senti_base.json',
   'fut_last.json', 'fut_daily.json', 'etfopt_hist.json',
   'stk_concept.json', 'etf_base.json', 'etfopt_eod.json', 'idx_pe.json',
+  'stk/manifest.json',
   'shares/last.json', 'shares/ix.json',
 ];
 
@@ -222,6 +224,86 @@ async function pullIdxPe(cdn, raw, dist, conc, log) {
     await fsp.writeFile(stampF, day).catch(() => {});
   }
   if (r.fail.length) log('  ! ' + r.fail.length + ' 个曲线没拉到（保留本地旧的）');
+  return need.length;
+}
+
+/**
+ * 个股日线（成分穿透用）。两层：
+ *
+ *   基础包  stk/<sym>.bin，约 5900 只 × 36KB ≈ 210MB。**不进 data 分支**——
+ *           每天 force push 两百多兆，仓库和网络都受不了。放 GitHub Release，
+ *           只在本地还没有时下一次（tar.gz 约 130MB），解到 dist/stk。
+ *   增量    stk/inc/<日期>-<分片>.bin，一天 16 个文件共约 450KB，按 index.json
+ *           的 days[] 补齐本地缺的那几天。
+ *
+ * 判据用 .ready 哨兵里记的 base 日期：manifest.base 变了（每周六重打）才重下
+ * 基础包，平时只补增量。失败一律保留旧数据——个股图少一根 K 线不影响别的。
+ */
+async function pullStk(repo, dist, log) {
+  const dir = path.join(dist, 'stk');
+  const manF = path.join(dir, 'manifest.json');
+  const readyF = path.join(dir, '.ready');
+  let man = null;
+  try { man = JSON.parse(await fsp.readFile(manF, 'utf8')); } catch { /* 还没拉过 */ }
+  if (!man || !Array.isArray(man.files) || !man.files.length) {
+    log('  ! 还没有 stk/manifest.json，个股日线暂不可用');
+    return 0;
+  }
+
+  /* bin 在 stk-data 分支（187MB，一周一版），不跟 data 分支每天 force push。
+     jsDelivr 对这么大的目录经常 403，所以这里只用 raw，慢一点但稳。 */
+  const raw = 'https://raw.githubusercontent.com/' + repo + '/stk-data';
+  const cdn = 'https://cdn.jsdelivr.net/gh/' + repo + '@stk-data';
+
+  let ready = '';
+  try { ready = (await fsp.readFile(readyF, 'utf8')).trim(); } catch { /* 没解过 */ }
+  const base = String(man.base || '');
+  if (ready !== base || !fs.existsSync(path.join(dir, 'sh600519.bin'))) {
+    await fsp.mkdir(dir, { recursive: true });
+    log('  下载个股日线 ' + man.files.length + ' 个 bin（基线 ' + base + '，约 190MB）…');
+    const t0 = Date.now();
+    const r = await pool(man.files, 16, (sym) => fetchOne(
+      [raw + '/stk/' + sym + '.bin', cdn + '/stk/' + sym + '.bin'],
+      path.join(dir, sym + '.bin'),
+    ), (done, total) => {
+      if (done % 1000 === 0) log('    ' + done + '/' + total + '  ' + ((Date.now() - t0) / 1000).toFixed(0) + 's');
+    });
+    if (r.fail.length <= Math.max(20, Math.round(man.files.length * 0.02))) {
+      await fsp.writeFile(readyF, base);
+    }
+    if (r.fail.length) log('  ! ' + r.fail.length + ' 个 bin 没拉到（保留本地旧的）');
+  }
+
+  // ---- 每日增量（走 data 分支，跟 stk 大包分开）----
+  let idx = null;
+  try {
+    for (const b of [raw.replace('/stk-data', '/data'),
+      'https://cdn.jsdelivr.net/gh/' + repo + '@data']) {
+      const r = await fetch(b + '/stk/inc/index.json', { headers: { 'user-agent': 'etf-board-sync' } });
+      if (r.ok) { idx = await r.json(); break; }
+      if (r.status !== 404) break;
+    }
+  } catch { /* 没有增量也正常 */ }
+  if (!idx || !Array.isArray(idx.days) || !idx.days.length) return 0;
+
+  let done = [];
+  try { done = JSON.parse(await fsp.readFile(path.join(dir, 'inc', '.days'), 'utf8')); } catch { /* 首次 */ }
+  const need = idx.days.filter((d) => !done.includes(d));
+  if (!need.length) return 0;
+
+  const shards = idx.shards || 16;
+  const jobs = [];
+  for (const d of need) for (let k = 0; k < shards; k++) jobs.push([d, k]);
+  const rawData = raw.replace('/stk-data', '/data');
+  log('  补 ' + need.length + ' 天个股增量（' + jobs.length + ' 个分片）');
+  const rr = await pool(jobs, 8, ([d, k]) => fetchOne(
+    [rawData + '/stk/inc/' + d + '-' + k + '.bin',
+      'https://cdn.jsdelivr.net/gh/' + repo + '@data/stk/inc/' + d + '-' + k + '.bin'],
+    path.join(dir, 'inc', d + '-' + k + '.bin'),
+  ), () => {});
+  if (rr.fail.length <= Math.max(4, Math.round(jobs.length * 0.05))) {
+    await fsp.writeFile(path.join(dir, 'inc', '.days'), JSON.stringify(idx.days.slice(-30)));
+  }
   return need.length;
 }
 
@@ -319,6 +401,7 @@ export async function syncData(opts = {}) {
     /* 顶层刷完还要看份额单只：mark 相同＝交易日没变，但那批文件可能从没跟上过
        （沙箱里曾经停在 11-12）。pullShares 自己按 last.json 的 d 判，不额外花时间。 */
     await pullShares(cdn, raw, dist, codes, 16, log).catch(() => 0);
+    await pullStk(repo, dist, log).catch(() => 0);
     log('已是最新：' + label(man.mark) + '（' + (man.last_trade_date || '') + '），只刷顶层文件');
     return { changed: false, mark: man.mark, skipped: 'up-to-date' };
   }
@@ -348,6 +431,7 @@ export async function syncData(opts = {}) {
   if (!opts.force && !opts.hist && haveHist && !missingTops.length && sameDay) {
     await pullTops(cdn, raw, dist);
     await pullShares(cdn, raw, dist, codes, conc, log).catch(() => 0);
+    await pullStk(repo, dist, log).catch(() => 0);
     const files = (await fsp.readdir(histDir)).length;
     await writeState({
       mark: man.mark, last_trade_date: man.last_trade_date,
@@ -389,6 +473,7 @@ export async function syncData(opts = {}) {
   await pullTops(cdn, raw, dist);
   await pullIdxPe(cdn, raw, dist, conc, log).catch(() => 0);
   await pullShares(cdn, raw, dist, codes, conc, log).catch(() => 0);
+  await pullStk(repo, dist, log).catch(() => 0);
 
   const sec = ((Date.now() - t0) / 1000).toFixed(0);
   const files = (await fsp.readdir(histDir)).length;
