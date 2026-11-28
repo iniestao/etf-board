@@ -5471,7 +5471,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-11-28T11:51:07Z ec2b0628-dirty';
+const INLINE_BUILD = '2026-11-28T14:14:57Z 25e5def3-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;
@@ -14105,7 +14105,6 @@ function renderVal(meta, pts){
     + '估值分位最常见的误用就是当择时信号，高分位可以更高，低分位可以更低。'
     + '<br>PE 的软肋：盈利暴涨时 PE 会自己掉下来。券商、半导体、资源这类周期或高增长行业，'
     + '在业绩爆发期反而显示低分位——它衡量价格相对盈利，不衡量盈利能不能持续。'
-    + '要看穿这一点需要 PB，而公开源拿不到日频 PB 历史，所以这张表只有 PE。'
     + '<br>曲线是中证指数公布的 PE-TTM（总股本口径），绝对值较官方估值表低约 5%，看形态即可；'
     + '纵轴裁掉了最高和最低各 1% 的极值，否则一次由亏转盈会把整条线压平。';
 
