@@ -693,7 +693,7 @@ async function serveStkHist(code, env, ctx) {
 
   let obj;
   try {
-    obj = await readStkAsset(env, 'stk/' + sym + '.bin');
+    obj = await readStkAsset(env, 'stk/' + sym + '.bin', sym + '.bin');
   } catch (e) {
     return json({ ok: false, code: 'HIST_ERR', error: '读取个股日线失败: ' + (e.message || e) });
   }
@@ -728,17 +728,23 @@ async function serveStkHist(code, env, ctx) {
  * 天天整包上传会把 Actions 和仓库都拖死。所以 bin 每周推到 stk-data 一次，
  * 每天的增量（457KB）仍走 data 分支——小文件不心疼。
  * 绑了 R2 时照旧优先 R2（dist 目录结构一致，路径都是 stk/...）。
+ *
+ * key 和 remote 是两套写法，不能合并：R2/本地按 dist 的目录结构存（stk/hk00700.bin），
+ * 而 stk-data 分支是拿 mktemp 目录直接 git init 推上去的，bin 全在**分支根目录**
+ * （hk00700.bin）。混用的后果是线上永远 NOT_FOUND、本地一切正常——2026-11-28
+ * 就是带着这个 bug 部署的，接口返回 200 + 「该股日线还没生成」，看着像数据没跑。
  */
-async function readStkAsset(env, key) {
+async function readStkAsset(env, key, remote) {
   if (env && env.BUCKET) return readAsset(env, key);
   if (!env || !env.STK_BASE) return null;
   const base = String(env.STK_BASE).replace(/\/+$/, '');
+  const rk = remote || key;
   try {
-    return await getFrom(base, key);
+    return await getFrom(base, rk);
   } catch (e) {
     const mirror = mirrorOf(base);
     if (!mirror) throw e;
-    return await getFrom(mirror, key);
+    return await getFrom(mirror, rk);
   }
 }
 
@@ -4340,6 +4346,14 @@ async function fetchQuoteOne(sym) {
       await new Promise((res) => setTimeout(res, 200));
     }
   }
+  /* 东财那条今晚连着空包过几次（并发一高就抽），腾讯兜底至少把现价/涨跌/昨收
+     拿回来——成交额和今日高低这四项腾讯这条串没有，置 0，前端会退化成
+     「不接今日那根、成交额显示 -」，比整块头部空着好。 */
+  try {
+    const hq = await fetchHqRetry([sym]);
+    const x = parseHq(sym, hq[sym]);
+    if (x) return { px: x.p, pre: x.prev, amt: 0, chg: x.chg, name: '', hi: 0, lo: 0, op: 0 };
+  } catch (e) { /* 两条都不行才算失败 */ }
   throw new Error('quote empty');
 }
 
@@ -5801,7 +5815,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-11-28T17:59:11Z 33b8ba32-dirty';
+const INLINE_BUILD = '2026-11-28T18:11:34Z 74fde274-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;

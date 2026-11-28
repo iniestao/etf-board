@@ -622,6 +622,26 @@ async function runContracts(base, pass) {
     }
   }
 
+  /* 地形对不上的那一类错：本地 dist/stk/x.bin 有前缀、stk-data 分支根目录没前缀，
+     混用时本地全绿、线上全 404，报错还是「该股日线还没生成」这种像数据没跑的文案。
+     直接用 wrangler.toml 里的 STK_BASE 去点一下 bin，线上取不到就红。 */
+  {
+    const toml = fs.readFileSync(fileURLToPath(new URL('../worker/wrangler.toml', import.meta.url)), 'utf8');
+    const m = /^STK_BASE\s*=\s*"([^"]+)"/m.exec(toml);
+    const sb = m ? m[1].replace(/\/+$/, '') : '';
+    if (!sb) ok('wrangler.toml 没写 STK_BASE（走 R2，跳过分支路径校验）');
+    else {
+      let st = 0;
+      try {
+        const r = await fetch(sb + '/sh600519.bin', { method: 'HEAD', signal: AbortSignal.timeout(15000) });
+        st = r.status;
+      } catch (e) { st = -1; }
+      if (st === 200) ok('stk-data 分支路径对得上：STK_BASE/sh600519.bin 可取');
+      else if (st === 404) bad('STK_BASE 下取不到 sh600519.bin（404）：bin 在分支根目录，别加 stk/ 前缀');
+      else ok('跳过 stk-data 路径校验（网络异常 ' + st + '）');
+    }
+  }
+
   /* 港美个股：分时和快照是两条独立的路（腾讯 minute / 东财 ulist），
      和 A 股不共用任何一层，所以要各自自证一次。
      判据只挑「口径对不对」看得出来的：港股必须给到 12:00 之后（午后那段
