@@ -844,6 +844,8 @@ font-family:var(--mono);font-weight:400;color:var(--txt2);cursor:pointer;user-se
 #hStkCtx{display:none;padding:7px 14px;border-bottom:1px solid var(--line);
   font-size:var(--fs-xs);color:var(--txt3);gap:12px;flex-wrap:wrap}
 #histMask.stk #hStkCtx{display:flex}
+/* 窄屏上「日 K 为前复权」这句会把头部撑成三行，先让位给权重和贡献 */
+@media(max-width:560px){#histMask.stk #hStkCtx .note{display:none}}
 #hStkCtx b{color:var(--txt);font-weight:600;font-family:var(--mono)}
 #hStkCtx .mkt{background:#eef3fb;color:#2f6fd0;border-radius:4px;padding:1px 6px;font-weight:600}
 .hhrk{display:none}
@@ -7467,7 +7469,7 @@ var StkView = {
         + '<span>在 <b>' + esc(o.etf) + '</b> 里的权重 <b>'
         + (o.w == null ? '-' : o.w.toFixed(2) + '%') + '</b></span>'
         + '<span>今日贡献 <b>' + fpt(o.ctr) + '</b> 个百分点</span>'
-        + '<span style="color:var(--txt3)">日 K 为前复权，最后一根等于真实成交价</span>';
+        + '<span class="note" style="color:var(--txt3)">日 K 为前复权，最后一根等于真实成交价</span>';
     } else {
       ctx.innerHTML = (mkt ? '<span class="mkt">' + mkt + '</span>' : '')
         + '<span>' + esc(o.ctx || '') + '</span>';
@@ -8151,7 +8153,7 @@ function hLegendMin(idx){
   ind.innerHTML =
     card('日内位置', posIn.toFixed(0) + '%', posTxt)
     + card('均价偏离', isFinite(devNow) ? fpc(devNow) : '-',
-        !isFinite(devNow) ? '该市场分时无均价' :
+        !isFinite(devNow) ? '无均价线' :
           (devNow > 0.15 ? '价在均价上' : devNow < -0.15 ? '价在均价下' : '贴着均价走'), cc(devNow))
     + card('振幅', pre > 0 ? fpc((hi - lo) / pre * 100) : '-', fnum(hi, 3) + ' / ' + fnum(lo, 3))
     + card('分钟点数', String(n), n >= MIN_SLOTS ? '已走完整日' : '盘中 ' + Math.round(n / MIN_SLOTS * 100) + '%')
@@ -8161,7 +8163,7 @@ function hLegendMin(idx){
         var it = findItem(H.code);
         return it && it.amt > 0 ? famt(it.amt) : '-';
       })(), H.view === 'stk'
-        ? ('当日累计' + (MIN_MKT === 'hk' ? '（港元）' : MIN_MKT === 'us' ? '（美元）' : ''))
+        ? ('当日' + (MIN_MKT === 'hk' ? '（港元）' : MIN_MKT === 'us' ? '（美元）' : '累计'))
         : '全市场快照口径');
 }
 
