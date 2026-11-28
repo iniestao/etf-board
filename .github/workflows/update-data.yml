@@ -53,7 +53,10 @@ jobs:
     # 所以再加一条：probe 没成功也照跑（跑一次的成本远低于缺一天）。
     if: ${{ !cancelled() && (github.event_name != 'schedule' || github.event.schedule == '35 8 * * 1-5' || needs.probe.outputs.need == 'true' || needs.probe.result != 'success') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # 60 分钟不够：2026-11-28 那轮跑到「回算板块日档」就被砍（上游整体慢），
+    # data 分支没发布、页面静默停在昨天。公开仓库的 Actions 分钟数不计费，
+    # 留 30 分钟余量比省那点时间值钱。
+    timeout-minutes: 90
 
     steps:
       - name: 检出代码
