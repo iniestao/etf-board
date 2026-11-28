@@ -64,24 +64,52 @@ async function sinaList(node) {
   return out;
 }
 
+/* 门禁的 Cookie 不是口令本身，是 HMAC(pass, salt) 的 b64url 前 43 位，
+   所以只能走 /__auth 换一次。Cookie 是 HttpOnly + Secure，CI 里没有浏览器，
+   自己拿 Set-Cookie 头用。 */
+async function gateCookie(base, pass) {
+  if (!pass) return '';
+  try {
+    const r = await fetch(base + '/__auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ p: pass, next: '/' }).toString(),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15000),
+    });
+    const sc = r.headers.get('set-cookie') || '';
+    const m = /etfb=[^;,\s]+/.exec(sc);
+    if (m) return m[0];
+    console.warn('   口令换不到 Cookie（HTTP ' + r.status + '），后续 /api/hold 会 401');
+  } catch (e) {
+    console.warn('   登录失败：' + e.message);
+  }
+  return '';
+}
+
 /* 跨境 ETF 的成分并集（港股/美股）。不在这边重写 PCF 解析：线上 /api/hold
    拿到的就是界面真实显示的那一份，重写一份必然漂移。 */
 async function holdSyms(base) {
   const pass = process.env.ACCESS_PASS || '';
-  const baseJson = JSON.parse(readFileSync('dist/etf_base.json', 'utf8'));
-  const items = baseJson.items || baseJson.list || [];
+  /* 清单取自 manifest.json 的 items（code + name）；etf_base.json 是列式的
+     行情基线，里面只有代码没有名字，2026-11-28 试跑时按名字筛出来 0 只。 */
+  const man = JSON.parse(readFileSync('dist/manifest.json', 'utf8'));
+  const items = man.items || [];
   const CROSS = /恒生|港股|中概|纳指|标普|日经|德国|法国|东南亚|亚太|海外|全球|美国|纳\s*指|道琼斯/;
-  const codes = items.filter((x) => CROSS.test(x.n || '')).map((x) => x.c || x.code);
-  const uniq = [...new Set(codes)];
+  const codes = items.filter((x) => CROSS.test(x.name || x.n || '')).map((x) => x.code || x.c);
+  const uniq = [...new Set(codes)].filter(Boolean);
   console.log('  跨境 ETF', uniq.length, '只，逐个取成分…');
+  const cookie = await gateCookie(base, pass);
   const hk = new Map(), us = new Map();
+  let got = 0;
   for (const c of uniq) {
     try {
       const r = await fetch(base + '/api/hold?code=' + c, {
-        headers: pass ? { Cookie: 'etfb=' + pass } : {},
+        headers: cookie ? { Cookie: cookie } : {},
         signal: AbortSignal.timeout(15000),
       });
       const j = await r.json();
+      if (j && j.ok) got++;
       for (const row of (j.rows || [])) {
         const s = row.sym;
         if (!s) continue;
@@ -91,6 +119,9 @@ async function holdSyms(base) {
     } catch (e) { console.warn('   ', c, '成分取不到', e.message); }
     await sleep(GAP);
   }
+  console.log('  拿到成分的跨境 ETF', got, '/', uniq.length,
+    '→ 港股', hk.size, '只 / 美股', us.size, '只');
+  if (!got) throw new Error('一只跨境 ETF 的成分都没取到，检查 STK_BASE / ACCESS_PASS');
   return {
     hk: [...hk].map(([s, n]) => ({ s, n })),
     us: [...us].map(([s, n]) => ({ s, n })),
@@ -164,18 +195,22 @@ function toShares(sym, bars) {
 }
 
 async function grab(sym) {
+  /* 东财偶发空包（同一只票连打三次，第一次空、二三两次正常），不是个别标的
+     的问题：2026-11-28 抽样 20 只美股，单次成功率 100%，但并发跑到 8 的时候
+     空包率能到 5~10%。所以主源给 3 次机会、退避拉长；腾讯/新浪只是兜底，
+     各 1 次就够，省得一只烂票拖住整个队列。 */
   const tries = [
-    () => fromEastmoney(sym),
-    () => fromTencent(sym),
-    () => fromSina(sym),
+    { f: () => fromEastmoney(sym), n: 3, gap: 300 },
+    { f: () => fromTencent(sym), n: 1, gap: 0 },
+    { f: () => fromSina(sym), n: 1, gap: 0 },
   ];
-  for (let i = 0; i < tries.length; i++) {
-    for (let k = 0; k < 2; k++) {
+  for (const t of tries) {
+    for (let k = 0; k < t.n; k++) {
       try {
-        const bars = await tries[i]();
+        const bars = await t.f();
         if (bars && bars.length) return toShares(sym, bars);
-      } catch (e) { /* 换下一个源 */ }
-      if (k === 0) await sleep(150);
+      } catch (e) { /* 换下一次 / 下一个源 */ }
+      if (k + 1 < t.n) await sleep(t.gap * (k + 1));
     }
   }
   return null;
@@ -202,9 +237,17 @@ async function main() {
       const { hk, us } = await holdSyms(base);
       u.hk = hk; u.us = us;
       console.log('  港股', hk.length, '只 / 美股', us.length, '只');
+    } else if (existsSync(UNIVERSE)) {
+      /* 不带 --hk-us 重建时把上一版的港美原样带过来。否则清单里一消失，
+         那些 bin 还在 stk-data 分支上、前端却永远点不到，成了死数据。 */
+      const old = JSON.parse(readFileSync(UNIVERSE, 'utf8'));
+      if (old.hk) u.hk = old.hk;
+      if (old.us) u.us = old.us;
+      console.log('  沿用上一版港美：港股', (u.hk || []).length, '/ 美股', (u.us || []).length);
     }
     writeFileSync(UNIVERSE, JSON.stringify(u));
-    console.log('写入', UNIVERSE, 'A股', a.length);
+    console.log('写入', UNIVERSE, 'A股', a.length, '合计',
+      ((u.a || []).length + (u.hk || []).length + (u.us || []).length), '只');
     return;
   }
 

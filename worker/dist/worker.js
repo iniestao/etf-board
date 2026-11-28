@@ -4200,6 +4200,10 @@ async function serveEvents(env, ctx) {
  * 返回紧凑数组：[时刻, 价, 均价, 分钟量]。240 个点用数组比对象数组省一半字节。
  */
 async function fetchMin(code) {
+  /* 港股/美股走腾讯 minute：新浪那两条 minline 只认 A 股（hk/us 前缀直接
+     "Service not found"）。港股的 minute/query 与美股的 usMinute/query 是两个
+     路径，返回都是「时刻 价 累计量 [累计额]」，量要自己做差分。 */
+  if (/^(?:hk\d{5}|gb_)/.test(code)) return fetchMinOversea(code);
   /* 北交所必须带 bj 前缀：不加会被下面这条规则当成深市，拼出 sz920045，
      新浪对这个代码回的是空数组（实测 bj920045 有数据、sz920045 为空）。 */
   const sym = /^(sh|sz|bj)\d{6}$/.test(code) ? code
@@ -4227,6 +4231,116 @@ async function fetchMin(code) {
   }
   if (!pts.length) throw new Error('MIN empty');
   return pts;
+}
+
+/**
+ * 港股/美股分时。腾讯 `minute/query`（港）与 `usMinute/query`（美）返回
+ * 「HHMM 价 累计量 [累计额]」，时间是**当地交易时段**（港股 09:30–16:00，
+ * 美股 09:30–16:00 美东），所以前端横轴要按市场换一套槽位（A 股 240 格，
+ * 港股 330 格、美股 390 格）。
+ *
+ * 累计量必须差分：直接拿累计值画柱状图会画出一条单调上升的斜坡，而且每根
+ * 柱子都比前一根高——看起来像"量能放大"，其实是口径错了。
+ */
+async function fetchMinOversea(code) {
+  const isHk = code.startsWith('hk');
+  const tc = isHk ? code : 'us' + code.slice(3).toUpperCase();
+  const url = 'https://ifzq.gtimg.cn/appstock/app/' + (isHk ? 'minute' : 'usMinute')
+    + '/query?code=' + tc;
+  const r = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
+    signal: AbortSignal.timeout(7000),
+  });
+  if (!r.ok) throw new Error('TX HTTP ' + r.status);
+  const j = await r.json();
+  const node = j && j.data && j.data[tc];
+  const arr = node && node.data && node.data.data;
+  if (!Array.isArray(arr) || !arr.length) throw new Error('MIN empty');
+
+  const pts = [];
+  let cumV = 0, cumA = 0;
+  for (const s of arr) {
+    const a = String(s).trim().split(/\s+/);
+    if (a.length < 3) continue;
+    const hh = a[0];
+    if (!/^\d{4}$/.test(hh)) continue;
+    const t = hh.slice(0, 2) + ':' + hh.slice(2);
+    const p = +a[1];
+    if (!isFinite(p) || p <= 0) continue;
+    const v = +a[2], amt = +a[3];
+    const dv = isFinite(v) && v > cumV ? v - cumV : 0;
+    if (isFinite(v) && v > cumV) cumV = v;
+    if (isFinite(amt) && amt > cumA) cumA = amt;
+    /* 均价线：港股那份带累计成交额，直接算 VWAP；美股没有这一列，
+       置 0 让前端跳过（前端对 avg<=0 的点是不画线的，不会掉到 0 轴）。 */
+    const avg = (cumA > 0 && cumV > 0) ? cumA / cumV : 0;
+    pts.push([t, p, avg, dv]);
+  }
+  if (!pts.length) throw new Error('MIN empty');
+  /* 半日市（美股感恩节后、圣诞前夜都是 13:00 收）上游会把收盘价一路铺到
+     16:00，那些点成交量是 0。留着会画出一条横到收盘的平线，看着像"下午
+     三小时横盘不动"，其实是根本没有交易。只砍尾部，盘中的零量分钟照留。 */
+  while (pts.length > 1) {
+    const last = pts[pts.length - 1], prev = pts[pts.length - 2];
+    if (last[3] > 0 || last[1] !== prev[1]) break;
+    pts.pop();
+  }
+  return pts;
+}
+
+/** sym → 东财 secid。美股要挨个试三个市场号（纳斯达克/纽交所/美交所）。 */
+function secidOf(sym, mk) {
+  if (mk) return mk + '.' + (sym.startsWith('gb_') ? sym.slice(3).toUpperCase() : sym.slice(2));
+  if (/^sh\d{6}$/.test(sym)) return '1.' + sym.slice(2);
+  if (/^(sz|bj)\d{6}$/.test(sym)) return '0.' + sym.slice(2);
+  if (/^hk\d{5}$/.test(sym)) return '116.' + sym.slice(2);
+  if (/^gb_/.test(sym)) return '105.' + sym.slice(3).toUpperCase();
+  return '';
+}
+
+/**
+ * 单只行情（港股/美股）。A 股走 /api/quote 的批量快照就够，港美那边 fetchQuote
+ * 只会拼 0./1. 前缀，硬塞进去会查成不存在的代码——所以单独开一个入口。
+ *
+ * 用 ulist.np/get 而不是 stock/get：后者从本机 curl 和 Worker 两侧都回空包
+ * （HTTP 200 + 空 body，不是 4xx，最难查的那种），而 ulist 这条与全量快照
+ * 同源，港美都稳定。
+ *
+ * 字段：f2 现价、f18 昨收、f6 成交额、f3 涨跌幅（%）、f14 名称。美股要挨个
+ * 试三个市场号（105 纳斯达克 / 106 纽交所 / 107 美交所），空包一次就退避重试。
+ */
+async function fetchQuoteOne(sym) {
+  const mks = sym.startsWith('gb_') ? ['105', '106', '107'] : [''];
+  for (let round = 0; round < 2; round++) {
+    for (const mk of mks) {
+      const qs = new URLSearchParams({
+        secids: secidOf(sym, mk),
+        ut: 'bd1d9ddb04089700cf9c27f6f7426281',
+        fltt: '2', invt: '2',
+        fields: 'f2,f3,f6,f12,f14,f15,f16,f17,f18',
+      });
+      let d = null;
+      try {
+        const r = await fetch('https://push2delay.eastmoney.com/api/qt/ulist.np/get?' + qs, {
+          headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (r.ok) {
+          const j = await r.json();
+          const diff = j && j.data && j.data.diff;
+          d = Array.isArray(diff) ? diff[0] : (diff && Object.values(diff)[0]);
+        }
+      } catch (e) { /* 下一轮 */ }
+      if (d && d.f2 > 0) {
+        return {
+          px: +d.f2, pre: +d.f18, amt: +d.f6, chg: +d.f3, name: d.f14 || '',
+          hi: +d.f15 || 0, lo: +d.f16 || 0, op: +d.f17 || 0,
+        };
+      }
+      await new Promise((res) => setTimeout(res, 200));
+    }
+  }
+  throw new Error('quote empty');
 }
 
 async function serveMin(ctx, code) {
@@ -5687,7 +5801,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-11-28T15:47:47Z 3f42e0c6-dirty';
+const INLINE_BUILD = '2026-11-28T17:43:42Z 844efc13-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;
@@ -7595,9 +7709,39 @@ export default {
       }
     }
 
+    /* 港股/美股个股的单只快照。A 股不用它（/api/quote 批量更省），
+       这里只补「点开港美成分股」缺的现价/昨收/成交额三样。 */
+    if (p === '/api/sq') {
+      const sym = (url.searchParams.get('code') || '').trim().toLowerCase();
+      if (!/^(?:hk\d{5}|gb_[a-z][a-z0-9_]{0,7})$/.test(sym)) {
+        return json({ ok: false, error: 'code 非法' });
+      }
+      const bucket = Math.floor(Date.now() / 15000);   // 15 秒一桶，盘中够用
+      const ck = new Request('https://etf-board.internal/sq/v1/' + sym + '/' + bucket);
+      const cache = await getCache();
+      if (cache) {
+        try {
+          const hit = await cache.match(ck);
+          if (hit) return hit;
+        } catch (e) { /* 缓存读失败不影响主流程 */ }
+      }
+      try {
+        const q = await fetchQuoteOne(sym);
+        const res = json({ ok: true, sym, ...q }, 15);
+        if (cache && ctx && typeof ctx.waitUntil === 'function') {
+          try { ctx.waitUntil(cache.put(ck, res.clone())); } catch (e) { /* 忽略 */ }
+        }
+        return res;
+      } catch (e) {
+        return json({ ok: false, sym, error: String(e.message || e) });
+      }
+    }
+
     if (p === '/api/min') {
       // 允许带市场前缀（bj920045 这类北交所代码不加前缀会被当深市，新浪返回空）
+      // 港美同理：hk00700 是港股，gb_aapl 是美股，新浪那条接口一个都不认
       const rawc = (url.searchParams.get('code') || '').trim().toLowerCase();
+      if (/^(?:hk\d{5}|gb_[a-z][a-z0-9_]{0,7})$/.test(rawc)) return serveMin(ctx, rawc);
       const mm = /^(sh|sz|bj)?(\d{5,6})$/.exec(rawc);
       if (!mm) return json({ ok: false, error: 'code 非法' });
       return serveMin(ctx, (mm[1] || '') + mm[2]);
@@ -8491,6 +8635,7 @@ font-family:var(--mono);font-weight:400;color:var(--txt2);cursor:pointer;user-se
   font-size:var(--fs-xs);color:var(--txt3);gap:12px;flex-wrap:wrap}
 #histMask.stk #hStkCtx{display:flex}
 #hStkCtx b{color:var(--txt);font-weight:600;font-family:var(--mono)}
+#hStkCtx .mkt{background:#eef3fb;color:#2f6fd0;border-radius:4px;padding:1px 6px;font-weight:600}
 .hhrk{display:none}
 .hhnm{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
 .hhnm em{font-style:normal;font-size:var(--fs-2xs);color:var(--txt3);margin-left:5px;font-family:var(--mono)}
@@ -14163,13 +14308,49 @@ function hDayDiff(a, b){
   return Math.round((db - da) / 86400000);
 }
 
-function hPatchToday(d, it){
+/* yyyymmdd → 星期几（0 周日）。走 UTC 算，避免本地时区把日期挪一天。 */
+function ymdDow(y){
+  if (!y) return 9;
+  return new Date(Date.UTC(Math.floor(y / 10000), Math.floor(y / 100) % 100 - 1, y % 100)).getUTCDay();
+}
+
+/* 该市场此刻是否在交易时段内（返回当地日期/星期/是否开盘）。
+   A 股返回 null，让 hPatchToday 走原来的北京时间逻辑。
+
+   为什么非要有这个判断：港美休市时东财快照里的成交额**还是上一交易日的**，
+   不是 0。光看 amt>0 会把「昨天那根」当成今天接上去——图上凭空多一根跟
+   昨天一模一样的 K 线，而且日期是今天。 */
+function mktNow(tz){
+  try {
+    var f = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false,
+    }).formatToParts(new Date());
+    var o = {};
+    for (var i = 0; i < f.length; i++) o[f[i].type] = f[i].value;
+    return { ymd: +(o.year + o.month + o.day), min: (+o.hour) * 60 + (+o.minute) };
+  } catch (e) { return null; }
+}
+function mktSession(sym){
+  var us = /^gb_/.test(sym || ''), hk = /^hk/.test(sym || '');
+  if (!us && !hk) return null;
+  var t = mktNow(us ? 'America/New_York' : 'Asia/Hong_Kong');
+  if (!t) return null;
+  var seg = us ? [[570, 960]] : [[570, 720], [780, 960]];
+  var open = false;
+  for (var i = 0; i < seg.length; i++) if (t.min >= seg[i][0] && t.min < seg[i][1]) open = true;
+  var dow = ymdDow(t.ymd);
+  return { ymd: t.ymd, dow: dow, open: open && dow !== 0 && dow !== 6 };
+}
+
+function hPatchToday(d, it, opt){
   if (!d || !d.n) return null;
-  var dt = new Date(), today = hYmd(dt);
+  opt = opt || {};
+  var dt = new Date(), today = opt.ymd || hYmd(dt);
   var last = d.dates[d.n - 1];
   if (today <= last) return null;                     // 历史里已经有今天
   if (!it || !(it.p > 0) || !(it.amt > 0)) return null; // 未开盘 / 停牌 / 休市
-  var dow = dt.getDay();
+  var dow = (opt.dow != null) ? opt.dow : dt.getDay();
   if (dow === 0 || dow === 6) return null;            // 周末兜底（休市时成交额为 0 已挡住）
   if (hDayDiff(last, today) > 10) return null;        // 数据太久没更新，硬接会留下大段空洞
 
@@ -14190,8 +14371,7 @@ function hPatchToday(d, it){
   return { code: d.code, n: n, dates: dates, col: col, ext: 1 };
 }
 
-/* 今日那根的说明文案。刷新节奏写进文案里，免得看的人猜它到底会不会动。 */
-function hExtNote(){
+/* 今日那根的说明文案。刷新节奏写进文案里，免得看的人猜它到底会不会动。 */function hExtNote(){
   return '最后一根为今日行情（交易时段每 60 秒跟随最新快照重算），'
     + '技术指标已按今日价格重算。';
 }
@@ -14797,11 +14977,11 @@ function renderHold(j){
         ? '<u style="left:50%;width:' + wpc.toFixed(1) + '%;background:var(--up)"></u>'
         : '<u style="right:50%;width:' + wpc.toFixed(1) + '%;background:#0e9a61"></u>';
     }
-    buf.push('<div class="hhrow' + (STK_A_RE.test(r.sym || '') ? ' ptr' : '') + '" data-s="' + esc(r.c)
+    buf.push('<div class="hhrow' + (STK_PTR_RE.test(r.sym || '') ? ' ptr' : '') + '" data-s="' + esc(r.c)
       + '" data-sym="' + esc(r.sym || '') + '" title="' + esc(r.n) + ' ' + r.c
       + '　权重 ' + r.w.toFixed(2) + '%，今日 ' + (r.chg == null ? '-' : fpc(r.chg))
       + '，贡献 ' + fpt(r.ctr) + ' 个百分点'
-      + (STK_A_RE.test(r.sym || '') ? '　点开看分时与日 K' : '') + '">'
+      + (STK_PTR_RE.test(r.sym || '') ? '　点开看分时与日 K' : '') + '">'
       + '<span class="hhnm">' + esc(r.n) + '<em>' + esc(r.c) + '</em></span>'
       + '<span class="hhw">' + r.w.toFixed(2) + '%</span>'
       + '<span class="hhc ' + cc(r.chg) + '">' + (r.chg == null ? '-' : fpc(r.chg)) + '</span>'
@@ -15006,8 +15186,9 @@ function closeHist(){
 */
 var STK_FIELDS = ['open','high','low','close','volume','amount','adj_ratio','ma20','ma60',
   'rsi14','macd_dif','macd_dea','boll_up','boll_low','atr14','hvol20','vol_ratio5'];
-/* 这一批只做 A 股：港股/美股成分暂不可点（第二批接入），点了会白等 */
-var STK_A_RE = /^(sh|sz|bj)\\\\d{6}$/;
+/* 哪些成分行可以点：A 股（含北交所）+ 港股 + 美股。港美第二批接进来后
+   三地的日 K 都走同一份 STK1 基线包，只是横轴格数和分时源不同。 */
+var STK_PTR_RE = /^(sh|sz|bj)\\\\d{6}$|^hk\\\\d{5}$|^gb_[a-z][a-z0-9_]{0,7}$/;
 
 /* STK1 增量行（[日期, 17 列]）→ 与 parseHist 同构的对象 */
 function stkRowHist(code, rows){
@@ -15056,6 +15237,7 @@ var StkView = {
     }
     H.view = 'stk'; H.stk = o;
     H.code = o.code; H.name = o.name;
+    minSetMarket(o.sym);
     H.d = null; H.raw = null; H.m = null; H.ok = false; H.ext = false;
     H.range = 0;                      // 个股默认看全部 500 根（约两年）
     hSetRange(0);                     // 顺手把「全部」档点亮，别让上次的 3M 留在高亮上
@@ -15066,13 +15248,17 @@ var StkView = {
     if (o.chg == null || !isFinite(o.chg)){ ch.textContent = ''; ch.className = 'ch'; }
     else { ch.textContent = fpc(o.chg); ch.className = 'ch ' + cc(o.chg); }
     var ctx = document.getElementById('hStkCtx');
+    var mkt = /^hk/.test(o.sym || '') ? '港股'
+      : (/^gb_/.test(o.sym || '') ? '美股（美东时间）' : '');
     if (o.etf){
-      ctx.innerHTML = '<span>在 <b>' + esc(o.etf) + '</b> 里的权重 <b>'
+      ctx.innerHTML = (mkt ? '<span class="mkt">' + mkt + '</span>' : '')
+        + '<span>在 <b>' + esc(o.etf) + '</b> 里的权重 <b>'
         + (o.w == null ? '-' : o.w.toFixed(2) + '%') + '</b></span>'
         + '<span>今日贡献 <b>' + fpt(o.ctr) + '</b> 个百分点</span>'
         + '<span style="color:var(--txt3)">日 K 为前复权，最后一根等于真实成交价</span>';
     } else {
-      ctx.innerHTML = '<span>' + esc(o.ctx || '') + '</span>';
+      ctx.innerHTML = (mkt ? '<span class="mkt">' + mkt + '</span>' : '')
+        + '<span>' + esc(o.ctx || '') + '</span>';
     }
     document.getElementById('hHoldBody').innerHTML = '';
     document.getElementById('hHoldHd').innerHTML = '';
@@ -15109,12 +15295,23 @@ var StkView = {
 };
 
 /* 个股实时快照：头部现价/涨跌 + 分时卡里的成交额。拿不到不影响画图。
-   东财这个接口偶发一次空回复（实测三连里有一次 fetch failed），重试一次就稳。 */
+   东财这个接口偶发一次空回复（实测三连里有一次 fetch failed），重试一次就稳。
+   港美走 /api/sq：/api/quote 是按 A 股规则拼 secid 的，喂 hk00700 会查成
+   不存在的代码，返回一堆空字段而不是报错——那种"看起来有数据"的失败最难发现。 */
 function stkQuote(code, cb, tryNo){
-  if (!code || !/^\\\\d{6}$/.test(code)) return;
+  var st = (H.view === 'stk') ? H.stk : null;
+  var sym = (st && st.sym) ? st.sym : '';
+  var over = /^(hk|gb_)/.test(sym);
+  if (!over && (!code || !/^\\\\d{6}$/.test(code))) return;
   var n = tryNo || 0;
-  fetch('/api/quote?codes=' + code).then(function(r){ return r.json(); }).then(function(j){
-    var x = (j && j.ok && j.raw && j.raw[0]) ? j.raw[0] : null;
+  var url = over ? ('/api/sq?code=' + encodeURIComponent(sym))
+    : ('/api/quote?codes=' + code);
+  fetch(url).then(function(r){ return r.json(); }).then(function(j){
+    var x = over
+      ? (j && j.ok && j.px > 0
+        ? { f2: j.px, f3: j.chg, f6: j.amt, f18: j.pre, f15: j.hi, f16: j.lo, f17: j.op }
+        : null)
+      : ((j && j.ok && j.raw && j.raw[0]) ? j.raw[0] : null);
     if (!x){
       if (n < 1) return setTimeout(function(){ stkQuote(code, cb, n + 1); }, 700);
       return;
@@ -15167,7 +15364,10 @@ function loadStkK(o, code){
           var p = +x.f2;
           if (!(p > 0)) return;
           var it = { p: p, hi: +x.f15 || 0, lo: +x.f16 || 0, op: +x.f17 || 0, amt: +x.f6 || 0 };
-          var ext = hPatchToday(d, it);
+          /* 美股那根要按美东日期接，且必须确认此刻真在交易时段里：
+             休市时快照的成交额还是上一交易日的，接上去等于凭空造一根。 */
+          var sess = mktSession(sym);
+          var ext = (sess && !sess.open) ? null : hPatchToday(d, it, sess);
           if (ext){
             H.d = ext; H.ext = true;
             hDraw(); hLegend(-1);
@@ -15342,12 +15542,18 @@ function subName(ctx, name, padL, yR, col){
 }
 
 /* ================= 日内分时 =================
-   数据来自 /api/min（Worker 代理新浪 minline），每个交易日 240 个点，
-   含价格、当日成交额加权均价、分钟量。
+   数据来自 /api/min（A 股走新浪 minline，港美走腾讯 minute/usMinute），
+   含价格、成交额加权均价、分钟量。
 
-   横轴不用「有几个点画几格」：固定 240 格，午休那 90 分钟不占位，
-   盘中只画已经走过的部分。这样早盘打开图不会是一条被拉伸的怪线，
-   而且 10:30 永远在图的正中间——位置本身就是信息。
+   横轴不用「有几个点画几格」：按市场固定格数，午休不占位，盘中只画已经
+   走过的部分。这样早盘打开图不会是一条被拉伸的怪线，而且 10:30 永远在
+   图的固定位置——位置本身就是信息。
+
+   三个市场的交易时段不一样，格数必须跟着换（写死 240 会让港美把一整天
+   挤进 A 股的两小时里，14:00 之后的点全部叠在右边界上）：
+     A 股  09:30–11:30 + 13:00–15:00  240 格
+     港股  09:30–12:00 + 13:00–16:00  330 格
+     美股  09:30–16:00（美东，连续）    390 格
 
    价格范围以昨收为中心上下对称。K 线那套「跟着最高最低自适应」在分时上
    是错的：昨收会跑到图边角，一眼看不出此刻是涨是跌。 */
@@ -15357,17 +15563,48 @@ var MC = {
   fillUp:'rgba(217,58,58,.06)', fillDn:'rgba(14,154,97,.06)',
   volUp:'rgba(217,58,58,.42)', volDn:'rgba(14,154,97,.42)'
 };
-var MIN_SLOTS = 240;                 // 槽位 0..240
+/* 市场时段：MIN_SEG 是 [开, 收] 的分钟数（首尾相接、午休不占格），
+   MIN_SLOTS 是各段长度之和，MIN_TICKS 是横轴刻度。 */
+var MIN_MKT = 'a';                  // 'a' | 'hk' | 'us'，决定时段、格数和文案
+var MIN_SEG = [[570, 690], [780, 900]];
+var MIN_SLOTS = 240;
+var MIN_TICKS = [[0, '09:30'], [60, '10:30'], [120, '11:30/13:00'], [180, '14:00'], [240, '15:00']];
 var minTimer = null;
 
-/* 09:30→0，11:30→120，13:00 也→120（两段接起来），15:00→240 */
+/* 换市场时切横轴。sym 为空即 A 股（ETF 分时也走这条） */
+function minSetMarket(sym){
+  MIN_MKT = /^hk\\\\d{5}$/.test(sym || '') ? 'hk' : (/^gb_/.test(sym || '') ? 'us' : 'a');
+  if (MIN_MKT === 'hk'){
+    MIN_SEG = [[570, 720], [780, 960]];
+    MIN_SLOTS = 330;
+    MIN_TICKS = [[0, '09:30'], [90, '11:00'], [150, '12:00/13:00'], [240, '14:30'], [330, '16:00']];
+  } else if (MIN_MKT === 'us'){
+    MIN_SEG = [[570, 960]];
+    MIN_SLOTS = 390;
+    MIN_TICKS = [[0, '09:30'], [60, '10:30'], [195, '12:45'], [330, '15:00'], [390, '16:00']];
+  } else {
+    MIN_SEG = [[570, 690], [780, 900]];
+    MIN_SLOTS = 240;
+    MIN_TICKS = [[0, '09:30'], [60, '10:30'], [120, '11:30/13:00'], [180, '14:00'], [240, '15:00']];
+  }
+}
+
+/* 09:30→0，11:30→120，13:00 也→120（两段接起来），15:00→240；
+   港股 12:00→150 接 13:00→150，16:00→330；美股 16:00→390。 */
 function minSlot(t){
   var v = (+t.slice(0, 2)) * 60 + (+t.slice(3, 5));
-  if (v <= 690) return Math.max(0, v - 570);
-  return 120 + Math.min(120, v - 780);
+  var acc = 0, i, s, e;
+  for (i = 0; i < MIN_SEG.length; i++){
+    s = MIN_SEG[i][0]; e = MIN_SEG[i][1];
+    if (v <= e) return acc + Math.max(0, Math.min(e - s, v - s));
+    acc += e - s;
+  }
+  return MIN_SLOTS;
 }
 
 function loadMin(code){
+  // 横轴格数按市场换（A 240 / 港股 330 / 美股 390），换标的时先归位再画
+  minSetMarket((H.view === 'stk' && H.stk) ? H.stk.sym : '');
   var it = findItem(code);
   H.m = { code:code, pre:(it && it.pc > 0 ? it.pc : 0), pts:[] };
   document.getElementById('hLeg').innerHTML = '<span>加载中…</span>';
@@ -15379,8 +15616,9 @@ function loadMin(code){
 }
 
 function fetchMinOnce(code, first){
-  /* 个股视图：北交所必须带 bj 前缀（新浪把 sz920045 当不存在），其余仍是 6 位 */
-  var q = (H.view === 'stk' && H.stk && /^bj/.test(H.stk.sym || '')) ? H.stk.sym : code;
+  /* 个股视图直接带完整 sym：北交所不带 bj 会被新浪当深市（回空数组），
+     港美不带 hk/gb_ 前缀压根认不出市场。ETF 那边仍是 6 位代码。 */
+  var q = (H.view === 'stk' && H.stk && H.stk.sym) ? H.stk.sym : code;
   fetch('/api/min?code=' + q).then(function(r){ return r.json(); }).then(function(j){
     if (H.code !== code || H.mode !== 'min') return;   // 期间换了标的或切了模式
     if (!j || !j.ok || !j.pts || !j.pts.length) throw new Error((j && j.error) || '分时无数据');
@@ -15421,9 +15659,13 @@ function fetchMinOnce(code, first){
 function minNote(){
   var m = H.m;
   if (!m) return '';
-  var s = '共 ' + m.pts.length + ' 个分钟点，均价线是当日成交额加权（VWAP）；';
+  var s = '共 ' + m.pts.length + ' 个分钟点，';
+  // 美股那份分钟数据不带累计成交额，算不出 VWAP，先说清楚，别让人等一条不会出现的线
+  s += MIN_MKT === 'us' ? '该源不含成交额，不画均价线；' : '均价线是当日成交额加权（VWAP）；';
   if (m.guess) s += '昨收未取到，基准用当日首个价格代替，涨跌幅仅供参考；';
-  s += '盘中未走到的时段留白，横轴刻度固定，方便和昨天同一时刻对比。';
+  s += '时段按' + (MIN_MKT === 'hk' ? '港股 09:30–12:00 / 13:00–16:00 '
+    : MIN_MKT === 'us' ? '美股 09:30–16:00（美东）' : 'A 股 09:30–11:30 / 13:00–15:00 ')
+    + '留白，横轴刻度固定，方便和昨天同一时刻对比。';
   return s;
 }
 
@@ -15573,9 +15815,10 @@ function hDrawMin(){
   /* --- 时间轴 --- */
   ctx.fillStyle = HC.axis; ctx.textBaseline = 'top';
   ctx.font = '10px ui-monospace,Menlo,monospace';
+  // 窄屏只留首/中/尾三个刻度，否则文字会挤成一团
   var marks = plotW < 560
-    ? [[0, '09:30'], [120, '11:30'], [240, '15:00']]
-    : [[0, '09:30'], [60, '10:30'], [120, '11:30/13:00'], [180, '14:00'], [240, '15:00']];
+    ? [MIN_TICKS[0], MIN_TICKS[Math.floor(MIN_TICKS.length / 2)], MIN_TICKS[MIN_TICKS.length - 1]]
+    : MIN_TICKS;
   for (var t = 0; t < marks.length; t++){
     ctx.textAlign = t === 0 ? 'left' : (t === marks.length - 1 ? 'right' : 'center');
     ctx.fillText(marks[t][1], xOf(marks[t][0]), yV + hV + 4);
@@ -15696,15 +15939,18 @@ function hLegendMin(idx){
   ind.innerHTML =
     card('日内位置', posIn.toFixed(0) + '%', posTxt)
     + card('均价偏离', isFinite(devNow) ? fpc(devNow) : '-',
-        devNow > 0.15 ? '价在均价上' : devNow < -0.15 ? '价在均价下' : '贴着均价走', cc(devNow))
+        !isFinite(devNow) ? '该市场分时无均价' :
+          (devNow > 0.15 ? '价在均价上' : devNow < -0.15 ? '价在均价下' : '贴着均价走'), cc(devNow))
     + card('振幅', pre > 0 ? fpc((hi - lo) / pre * 100) : '-', fnum(hi, 3) + ' / ' + fnum(lo, 3))
-    + card('分钟点数', String(n), n >= 240 ? '已走完整日' : '盘中 ' + Math.round(n / 240 * 100) + '%')
+    + card('分钟点数', String(n), n >= MIN_SLOTS ? '已走完整日' : '盘中 ' + Math.round(n / MIN_SLOTS * 100) + '%')
     + card('成交额', (function(){
         // 个股不在全市场 ETF 快照里，用它自己那次 /api/quote 的成交额
         if (H.view === 'stk' && H.stk && H.stk.amt > 0) return famt(H.stk.amt);
         var it = findItem(H.code);
         return it && it.amt > 0 ? famt(it.amt) : '-';
-      })(), H.view === 'stk' ? '当日累计' : '全市场快照口径');
+      })(), H.view === 'stk'
+        ? ('当日累计' + (MIN_MKT === 'hk' ? '（港元）' : MIN_MKT === 'us' ? '（美元）' : ''))
+        : '全市场快照口径');
 }
 
 function hDraw(){

@@ -54,7 +54,26 @@ jobs:
           fi
           echo "上一版基线：$(python3 -c "import json;print(json.load(open('/tmp/stk_man.json')).get('base',''))" 2>/dev/null || echo 无)"
 
-      - name: 抓个股日线（约 5580 只）
+      # 清单每周刷一次就够：新股上市/退市不会一天一变，而重建一次要翻 56 页
+      # 新浪列表（约 40 秒）。带 ACCESS_PASS 时顺带把跨境 ETF 的港美成分并进来，
+      # 没有那个 secret 就只重建 A 股，港美沿用清单里上一版（不会把它们删掉）。
+      - name: 刷新股票清单（周一或文件缺失）
+        env:
+          ACCESS_PASS: ${{ secrets.ACCESS_PASS }}
+          STK_BASE: ${{ vars.STK_BASE || 'https://etf-board.iniestao.workers.dev' }}
+        run: |
+          if [ ! -f pipeline/stk_universe.json ] || [ "$(TZ=Asia/Shanghai date +%u)" = "1" ]; then
+            if [ -n "$ACCESS_PASS" ]; then
+              node pipeline/gen_stk_hist.mjs --universe --hk-us
+            else
+              echo "::warning::没有 ACCESS_PASS，只重建 A 股清单，港美沿用上一版"
+              node pipeline/gen_stk_hist.mjs --universe
+            fi
+          else
+            python3 -c "import json;u=json.load(open('pipeline/stk_universe.json'));print('沿用清单：A股',len(u.get('a') or []),'港股',len(u.get('hk') or []),'美股',len(u.get('us') or []))"
+          fi
+
+      - name: 抓个股日线（约 7000 只）
         run: node pipeline/gen_stk_hist.mjs
 
       - name: 基线 / 增量

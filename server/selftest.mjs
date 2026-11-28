@@ -622,6 +622,30 @@ async function runContracts(base, pass) {
     }
   }
 
+  /* 港美个股：分时和快照是两条独立的路（腾讯 minute / 东财 ulist），
+     和 A 股不共用任何一层，所以要各自自证一次。
+     判据只挑「口径对不对」看得出来的：港股必须给到 12:00 之后（午后那段
+     没丢）、时刻是从 09:30 开始的（没被时区挪过）、快照的昨收不能等于现价。 */
+  {
+    const hk = 'hk00700';
+    const mr = await rawRequest(base, '/api/min?code=' + hk, { cookie, timeout: 20000 });
+    const mj = mr.json();
+    const pts = (mj && mj.pts) || [];
+    if (!pts.length) bad('/api/min ' + hk + ' 无数据：' + String(mr.text || '').slice(0, 100));
+    else {
+      const first = pts[0][0], last = pts[pts.length - 1][0];
+      (first === '09:30' && last > '12:00' && pts.length > 150)
+        ? ok('/api/min ' + hk + '：' + pts.length + ' 点，' + first + '→' + last)
+        : bad('/api/min ' + hk + ' 时段不对：' + pts.length + ' 点 ' + first + '→' + last);
+    }
+    const qr = await rawRequest(base, '/api/sq?code=' + hk, { cookie, timeout: 20000 });
+    const qj = qr.json();
+    (qj && qj.ok && qj.px > 0 && qj.pre > 0 && qj.amt > 0 && qj.pre !== qj.px)
+      ? ok('/api/sq ' + hk + '：' + qj.name + ' 现价 ' + qj.px + ' / 昨收 ' + qj.pre
+        + ' / 额 ' + (qj.amt / 1e8).toFixed(2) + ' 亿')
+      : bad('/api/sq ' + hk + ' 不对：' + String(qr.text || '').slice(0, 120));
+  }
+
   /* PCF 每日预热：这是「盘中不现场拉清单」的前提，所以至少得证明两件事——
      一轮跑得动（能取列表、能写分片），以及连跑两轮游标会往前推。 */
   let w1 = null, w2 = null;

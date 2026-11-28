@@ -4201,6 +4201,10 @@ async function serveEvents(env, ctx) {
  * 返回紧凑数组：[时刻, 价, 均价, 分钟量]。240 个点用数组比对象数组省一半字节。
  */
 async function fetchMin(code) {
+  /* 港股/美股走腾讯 minute：新浪那两条 minline 只认 A 股（hk/us 前缀直接
+     "Service not found"）。港股的 minute/query 与美股的 usMinute/query 是两个
+     路径，返回都是「时刻 价 累计量 [累计额]」，量要自己做差分。 */
+  if (/^(?:hk\d{5}|gb_)/.test(code)) return fetchMinOversea(code);
   /* 北交所必须带 bj 前缀：不加会被下面这条规则当成深市，拼出 sz920045，
      新浪对这个代码回的是空数组（实测 bj920045 有数据、sz920045 为空）。 */
   const sym = /^(sh|sz|bj)\d{6}$/.test(code) ? code
@@ -4228,6 +4232,116 @@ async function fetchMin(code) {
   }
   if (!pts.length) throw new Error('MIN empty');
   return pts;
+}
+
+/**
+ * 港股/美股分时。腾讯 `minute/query`（港）与 `usMinute/query`（美）返回
+ * 「HHMM 价 累计量 [累计额]」，时间是**当地交易时段**（港股 09:30–16:00，
+ * 美股 09:30–16:00 美东），所以前端横轴要按市场换一套槽位（A 股 240 格，
+ * 港股 330 格、美股 390 格）。
+ *
+ * 累计量必须差分：直接拿累计值画柱状图会画出一条单调上升的斜坡，而且每根
+ * 柱子都比前一根高——看起来像"量能放大"，其实是口径错了。
+ */
+async function fetchMinOversea(code) {
+  const isHk = code.startsWith('hk');
+  const tc = isHk ? code : 'us' + code.slice(3).toUpperCase();
+  const url = 'https://ifzq.gtimg.cn/appstock/app/' + (isHk ? 'minute' : 'usMinute')
+    + '/query?code=' + tc;
+  const r = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
+    signal: AbortSignal.timeout(7000),
+  });
+  if (!r.ok) throw new Error('TX HTTP ' + r.status);
+  const j = await r.json();
+  const node = j && j.data && j.data[tc];
+  const arr = node && node.data && node.data.data;
+  if (!Array.isArray(arr) || !arr.length) throw new Error('MIN empty');
+
+  const pts = [];
+  let cumV = 0, cumA = 0;
+  for (const s of arr) {
+    const a = String(s).trim().split(/\s+/);
+    if (a.length < 3) continue;
+    const hh = a[0];
+    if (!/^\d{4}$/.test(hh)) continue;
+    const t = hh.slice(0, 2) + ':' + hh.slice(2);
+    const p = +a[1];
+    if (!isFinite(p) || p <= 0) continue;
+    const v = +a[2], amt = +a[3];
+    const dv = isFinite(v) && v > cumV ? v - cumV : 0;
+    if (isFinite(v) && v > cumV) cumV = v;
+    if (isFinite(amt) && amt > cumA) cumA = amt;
+    /* 均价线：港股那份带累计成交额，直接算 VWAP；美股没有这一列，
+       置 0 让前端跳过（前端对 avg<=0 的点是不画线的，不会掉到 0 轴）。 */
+    const avg = (cumA > 0 && cumV > 0) ? cumA / cumV : 0;
+    pts.push([t, p, avg, dv]);
+  }
+  if (!pts.length) throw new Error('MIN empty');
+  /* 半日市（美股感恩节后、圣诞前夜都是 13:00 收）上游会把收盘价一路铺到
+     16:00，那些点成交量是 0。留着会画出一条横到收盘的平线，看着像"下午
+     三小时横盘不动"，其实是根本没有交易。只砍尾部，盘中的零量分钟照留。 */
+  while (pts.length > 1) {
+    const last = pts[pts.length - 1], prev = pts[pts.length - 2];
+    if (last[3] > 0 || last[1] !== prev[1]) break;
+    pts.pop();
+  }
+  return pts;
+}
+
+/** sym → 东财 secid。美股要挨个试三个市场号（纳斯达克/纽交所/美交所）。 */
+function secidOf(sym, mk) {
+  if (mk) return mk + '.' + (sym.startsWith('gb_') ? sym.slice(3).toUpperCase() : sym.slice(2));
+  if (/^sh\d{6}$/.test(sym)) return '1.' + sym.slice(2);
+  if (/^(sz|bj)\d{6}$/.test(sym)) return '0.' + sym.slice(2);
+  if (/^hk\d{5}$/.test(sym)) return '116.' + sym.slice(2);
+  if (/^gb_/.test(sym)) return '105.' + sym.slice(3).toUpperCase();
+  return '';
+}
+
+/**
+ * 单只行情（港股/美股）。A 股走 /api/quote 的批量快照就够，港美那边 fetchQuote
+ * 只会拼 0./1. 前缀，硬塞进去会查成不存在的代码——所以单独开一个入口。
+ *
+ * 用 ulist.np/get 而不是 stock/get：后者从本机 curl 和 Worker 两侧都回空包
+ * （HTTP 200 + 空 body，不是 4xx，最难查的那种），而 ulist 这条与全量快照
+ * 同源，港美都稳定。
+ *
+ * 字段：f2 现价、f18 昨收、f6 成交额、f3 涨跌幅（%）、f14 名称。美股要挨个
+ * 试三个市场号（105 纳斯达克 / 106 纽交所 / 107 美交所），空包一次就退避重试。
+ */
+async function fetchQuoteOne(sym) {
+  const mks = sym.startsWith('gb_') ? ['105', '106', '107'] : [''];
+  for (let round = 0; round < 2; round++) {
+    for (const mk of mks) {
+      const qs = new URLSearchParams({
+        secids: secidOf(sym, mk),
+        ut: 'bd1d9ddb04089700cf9c27f6f7426281',
+        fltt: '2', invt: '2',
+        fields: 'f2,f3,f6,f12,f14,f15,f16,f17,f18',
+      });
+      let d = null;
+      try {
+        const r = await fetch('https://push2delay.eastmoney.com/api/qt/ulist.np/get?' + qs, {
+          headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (r.ok) {
+          const j = await r.json();
+          const diff = j && j.data && j.data.diff;
+          d = Array.isArray(diff) ? diff[0] : (diff && Object.values(diff)[0]);
+        }
+      } catch (e) { /* 下一轮 */ }
+      if (d && d.f2 > 0) {
+        return {
+          px: +d.f2, pre: +d.f18, amt: +d.f6, chg: +d.f3, name: d.f14 || '',
+          hi: +d.f15 || 0, lo: +d.f16 || 0, op: +d.f17 || 0,
+        };
+      }
+      await new Promise((res) => setTimeout(res, 200));
+    }
+  }
+  throw new Error('quote empty');
 }
 
 async function serveMin(ctx, code) {
@@ -7596,9 +7710,39 @@ export default {
       }
     }
 
+    /* 港股/美股个股的单只快照。A 股不用它（/api/quote 批量更省），
+       这里只补「点开港美成分股」缺的现价/昨收/成交额三样。 */
+    if (p === '/api/sq') {
+      const sym = (url.searchParams.get('code') || '').trim().toLowerCase();
+      if (!/^(?:hk\d{5}|gb_[a-z][a-z0-9_]{0,7})$/.test(sym)) {
+        return json({ ok: false, error: 'code 非法' });
+      }
+      const bucket = Math.floor(Date.now() / 15000);   // 15 秒一桶，盘中够用
+      const ck = new Request('https://etf-board.internal/sq/v1/' + sym + '/' + bucket);
+      const cache = await getCache();
+      if (cache) {
+        try {
+          const hit = await cache.match(ck);
+          if (hit) return hit;
+        } catch (e) { /* 缓存读失败不影响主流程 */ }
+      }
+      try {
+        const q = await fetchQuoteOne(sym);
+        const res = json({ ok: true, sym, ...q }, 15);
+        if (cache && ctx && typeof ctx.waitUntil === 'function') {
+          try { ctx.waitUntil(cache.put(ck, res.clone())); } catch (e) { /* 忽略 */ }
+        }
+        return res;
+      } catch (e) {
+        return json({ ok: false, sym, error: String(e.message || e) });
+      }
+    }
+
     if (p === '/api/min') {
       // 允许带市场前缀（bj920045 这类北交所代码不加前缀会被当深市，新浪返回空）
+      // 港美同理：hk00700 是港股，gb_aapl 是美股，新浪那条接口一个都不认
       const rawc = (url.searchParams.get('code') || '').trim().toLowerCase();
+      if (/^(?:hk\d{5}|gb_[a-z][a-z0-9_]{0,7})$/.test(rawc)) return serveMin(ctx, rawc);
       const mm = /^(sh|sz|bj)?(\d{5,6})$/.exec(rawc);
       if (!mm) return json({ ok: false, error: 'code 非法' });
       return serveMin(ctx, (mm[1] || '') + mm[2]);
