@@ -7438,6 +7438,8 @@ var StkView = {
   /* o = { sym:'sh600519', code:'600519', name:'贵州茅台', px, chg, w, ctr, etf, ctx } */
   open: function(o){
     var mask = document.getElementById('histMask');
+    /* 港股代码在东财/PCF 里是 '700' 这种短写，显示成 '00700' 才对得上行情软件 */
+    if (/^hk/.test(o.sym || '')) o.code = String(o.code || '').replace(/^hk/i, '').padStart(5, '0');
     if (H.view !== 'stk'){
       H.back = {
         code: H.code, name: H.name, mode: H.mode, range: H.range,

@@ -664,7 +664,7 @@ async function serveHist(code, env, ctx) {
  * 会把仓库和网络都拖死；所以每周六重打一次 Release 基线包（沙箱首启下一次），
  * 平时每天只产一份几百 KB 的增量。
  */
-const STK_SYM_RE = /^(?:sh|sz|bj)\d{6}$|^hk\d{5}$|^gb_[a-z][a-z0-9]{0,7}$/;
+const STK_SYM_RE = /^(?:sh|sz|bj)\d{6}$|^hk\d{5}$|^gb_[a-z][a-z0-9_]{0,7}$/;
 
 /** 与 alpha/compute_stk.py 的 shard_of 必须完全一致：同一套 FNV-1a + 16 分片 */
 function stkShard(sym) {
@@ -5801,7 +5801,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-11-28T17:43:42Z 844efc13-dirty';
+const INLINE_BUILD = '2026-11-28T17:49:50Z 89a73722-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;
@@ -15228,6 +15228,8 @@ var StkView = {
   /* o = { sym:'sh600519', code:'600519', name:'贵州茅台', px, chg, w, ctr, etf, ctx } */
   open: function(o){
     var mask = document.getElementById('histMask');
+    /* 港股代码在东财/PCF 里是 '700' 这种短写，显示成 '00700' 才对得上行情软件 */
+    if (/^hk/.test(o.sym || '')) o.code = String(o.code || '').replace(/^hk/i, '').padStart(5, '0');
     if (H.view !== 'stk'){
       H.back = {
         code: H.code, name: H.name, mode: H.mode, range: H.range,

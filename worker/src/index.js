@@ -665,7 +665,7 @@ async function serveHist(code, env, ctx) {
  * 会把仓库和网络都拖死；所以每周六重打一次 Release 基线包（沙箱首启下一次），
  * 平时每天只产一份几百 KB 的增量。
  */
-const STK_SYM_RE = /^(?:sh|sz|bj)\d{6}$|^hk\d{5}$|^gb_[a-z][a-z0-9]{0,7}$/;
+const STK_SYM_RE = /^(?:sh|sz|bj)\d{6}$|^hk\d{5}$|^gb_[a-z][a-z0-9_]{0,7}$/;
 
 /** 与 alpha/compute_stk.py 的 shard_of 必须完全一致：同一套 FNV-1a + 16 分片 */
 function stkShard(sym) {
