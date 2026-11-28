@@ -91,6 +91,9 @@ jobs:
           set -e
           git fetch -q --depth 1 origin data
           git checkout -q -B data FETCH_HEAD
+          # 换了分支之后 runner 上没有身份，commit 会直接 exit 128（2026-11-29 首次跑就这么挂的）
+          git config user.name "etf-board-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           mkdir -p stk/inc
           cp dist/stk/manifest.json dist/stk/state.json stk/
           cp dist/stk/inc/*.bin dist/stk/inc/index.json stk/inc/ 2>/dev/null || true
