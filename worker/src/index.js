@@ -4201,7 +4201,10 @@ async function serveEvents(env, ctx) {
  * 返回紧凑数组：[时刻, 价, 均价, 分钟量]。240 个点用数组比对象数组省一半字节。
  */
 async function fetchMin(code) {
-  const sym = (code[0] === '5' || code[0] === '6' ? 'sh' : 'sz') + code;
+  /* 北交所必须带 bj 前缀：不加会被下面这条规则当成深市，拼出 sz920045，
+     新浪对这个代码回的是空数组（实测 bj920045 有数据、sz920045 为空）。 */
+  const sym = /^(sh|sz|bj)\d{6}$/.test(code) ? code
+    : (code[0] === '5' || code[0] === '6' ? 'sh' : 'sz') + code;
   const url = 'https://quotes.sina.cn/cn/api/openapi.php/CN_MinlineService.getMinlineData'
     + '?symbol=' + sym + '&kind=min';
   const r = await fetch(url, {
@@ -7594,9 +7597,11 @@ export default {
     }
 
     if (p === '/api/min') {
-      const code = (url.searchParams.get('code') || '').trim().replace(/^(sh|sz)/i, '');
-      if (!/^\d{5,6}$/.test(code)) return json({ ok: false, error: 'code 非法' });
-      return serveMin(ctx, code);
+      // 允许带市场前缀（bj920045 这类北交所代码不加前缀会被当深市，新浪返回空）
+      const rawc = (url.searchParams.get('code') || '').trim().toLowerCase();
+      const mm = /^(sh|sz|bj)?(\d{5,6})$/.exec(rawc);
+      if (!mm) return json({ ok: false, error: 'code 非法' });
+      return serveMin(ctx, (mm[1] || '') + mm[2]);
     }
 
     if (p === '/api/top3') {

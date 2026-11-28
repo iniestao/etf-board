@@ -4200,7 +4200,10 @@ async function serveEvents(env, ctx) {
  * 返回紧凑数组：[时刻, 价, 均价, 分钟量]。240 个点用数组比对象数组省一半字节。
  */
 async function fetchMin(code) {
-  const sym = (code[0] === '5' || code[0] === '6' ? 'sh' : 'sz') + code;
+  /* 北交所必须带 bj 前缀：不加会被下面这条规则当成深市，拼出 sz920045，
+     新浪对这个代码回的是空数组（实测 bj920045 有数据、sz920045 为空）。 */
+  const sym = /^(sh|sz|bj)\d{6}$/.test(code) ? code
+    : (code[0] === '5' || code[0] === '6' ? 'sh' : 'sz') + code;
   const url = 'https://quotes.sina.cn/cn/api/openapi.php/CN_MinlineService.getMinlineData'
     + '?symbol=' + sym + '&kind=min';
   const r = await fetch(url, {
@@ -5684,7 +5687,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-11-28T15:42:07Z 93866d01-dirty';
+const INLINE_BUILD = '2026-11-28T15:47:47Z 3f42e0c6-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;
@@ -7593,9 +7596,11 @@ export default {
     }
 
     if (p === '/api/min') {
-      const code = (url.searchParams.get('code') || '').trim().replace(/^(sh|sz)/i, '');
-      if (!/^\d{5,6}$/.test(code)) return json({ ok: false, error: 'code 非法' });
-      return serveMin(ctx, code);
+      // 允许带市场前缀（bj920045 这类北交所代码不加前缀会被当深市，新浪返回空）
+      const rawc = (url.searchParams.get('code') || '').trim().toLowerCase();
+      const mm = /^(sh|sz|bj)?(\d{5,6})$/.exec(rawc);
+      if (!mm) return json({ ok: false, error: 'code 非法' });
+      return serveMin(ctx, (mm[1] || '') + mm[2]);
     }
 
     if (p === '/api/top3') {
@@ -15116,6 +15121,7 @@ function stkQuote(code, cb, tryNo){
     }
     if (H.view === 'stk' && H.code === code && H.stk){
       H.stk.amt = +x.f6 || 0;
+      H.stk.pre = +x.f18 || 0;
       var p = +x.f2, ch = +x.f3;
       if (p > 0) document.getElementById('hPx').textContent = fnum(p, 3);
       if (isFinite(ch)){
@@ -15373,13 +15379,16 @@ function loadMin(code){
 }
 
 function fetchMinOnce(code, first){
-  fetch('/api/min?code=' + code).then(function(r){ return r.json(); }).then(function(j){
+  /* 个股视图：北交所必须带 bj 前缀（新浪把 sz920045 当不存在），其余仍是 6 位 */
+  var q = (H.view === 'stk' && H.stk && /^bj/.test(H.stk.sym || '')) ? H.stk.sym : code;
+  fetch('/api/min?code=' + q).then(function(r){ return r.json(); }).then(function(j){
     if (H.code !== code || H.mode !== 'min') return;   // 期间换了标的或切了模式
     if (!j || !j.ok || !j.pts || !j.pts.length) throw new Error((j && j.error) || '分时无数据');
     var it = findItem(code);
-    // 昨收优先取全市场快照（新浪 settlement，全天不变）；
-    // 拿不到才退回用当天第一个价格当基准，并在备注里说清楚
-    var pre = (it && it.pc > 0) ? it.pc : 0;
+    // 昨收优先取全市场快照（新浪 settlement，全天不变）；个股不在快照里，
+    // 用 /api/quote 带回来的 f18；都拿不到才退回当天第一个价格当基准
+    var pre = (it && it.pc > 0) ? it.pc
+      : ((H.view === 'stk' && H.stk && H.stk.pre > 0) ? H.stk.pre : 0);
     var guess = !pre;
     if (!pre) pre = j.pts[0][1];
     H.m = { code:code, pre:pre, pts:j.pts, guess:guess, src:j.src };

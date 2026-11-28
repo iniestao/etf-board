@@ -7475,6 +7475,7 @@ function stkQuote(code, cb, tryNo){
     }
     if (H.view === 'stk' && H.code === code && H.stk){
       H.stk.amt = +x.f6 || 0;
+      H.stk.pre = +x.f18 || 0;
       var p = +x.f2, ch = +x.f3;
       if (p > 0) document.getElementById('hPx').textContent = fnum(p, 3);
       if (isFinite(ch)){
@@ -7732,13 +7733,16 @@ function loadMin(code){
 }
 
 function fetchMinOnce(code, first){
-  fetch('/api/min?code=' + code).then(function(r){ return r.json(); }).then(function(j){
+  /* 个股视图：北交所必须带 bj 前缀（新浪把 sz920045 当不存在），其余仍是 6 位 */
+  var q = (H.view === 'stk' && H.stk && /^bj/.test(H.stk.sym || '')) ? H.stk.sym : code;
+  fetch('/api/min?code=' + q).then(function(r){ return r.json(); }).then(function(j){
     if (H.code !== code || H.mode !== 'min') return;   // 期间换了标的或切了模式
     if (!j || !j.ok || !j.pts || !j.pts.length) throw new Error((j && j.error) || '分时无数据');
     var it = findItem(code);
-    // 昨收优先取全市场快照（新浪 settlement，全天不变）；
-    // 拿不到才退回用当天第一个价格当基准，并在备注里说清楚
-    var pre = (it && it.pc > 0) ? it.pc : 0;
+    // 昨收优先取全市场快照（新浪 settlement，全天不变）；个股不在快照里，
+    // 用 /api/quote 带回来的 f18；都拿不到才退回当天第一个价格当基准
+    var pre = (it && it.pc > 0) ? it.pc
+      : ((H.view === 'stk' && H.stk && H.stk.pre > 0) ? H.stk.pre : 0);
     var guess = !pre;
     if (!pre) pre = j.pts[0][1];
     H.m = { code:code, pre:pre, pts:j.pts, guess:guess, src:j.src };
