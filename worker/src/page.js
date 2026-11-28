@@ -791,7 +791,7 @@ color:var(--txt2);cursor:pointer;font-size:var(--fs-md);line-height:1;padding:0}
 .hvalhd{font-size:var(--fs-xs);color:var(--txt3);padding:8px 0 0;line-height:1.6}
 .hvalhd b{color:var(--txt1);font-weight:600;font-size:var(--fs-sm)}
 .hvalbars{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0 4px}
-.vbar{flex:1 1 190px;min-width:160px;border:1px solid var(--line);border-radius:8px;padding:9px 11px 10px}
+.vbar{flex:1 1 190px;min-width:160px;border:1px solid var(--line);border-radius:8px;padding:9px 11px 10px;cursor:help}
 .vbar .vt{display:flex;align-items:baseline;gap:6px;margin-bottom:8px}
 .vbar .vt b{font-size:var(--fs-xs);color:var(--txt2);font-weight:500}
 .vbar .vt .vv{font-family:var(--mono);font-size:var(--fs-lg);font-weight:600;margin-left:auto;letter-spacing:var(--ls-n)}
@@ -800,7 +800,7 @@ color:var(--txt2);cursor:pointer;font-size:var(--fs-md);line-height:1;padding:0}
 .vbar .vs i{position:absolute;top:50%;width:2px;height:15px;margin-left:-1px;border-radius:1px;
   background:var(--txt);transform:translateY(-50%);box-shadow:0 0 0 2px var(--bg2)}
 .vbar .vn{font-size:var(--fs-2xs);color:var(--txt3);margin-top:7px}
-#valCv{display:block;width:100%;height:230px;margin:6px 0 0;min-width:0;max-width:100%}
+#valCv{display:block;width:100%;height:230px;margin:6px 0 0;min-width:0;max-width:100%;cursor:crosshair}
 .hvalnote{font-size:var(--fs-2xs);color:var(--txt3);line-height:1.7;margin-top:8px}
 .hvalnote b{color:var(--txt2);font-weight:500}
 /* 副图 / 叠加选择条：一行 chip，切换只重绘画布，不重新拉数据 */
@@ -6286,7 +6286,7 @@ Array.prototype.forEach.call(document.querySelectorAll('#spdTabs .mtab[data-w]')
 var HC = {
   up:'#d93a3a', dn:'#0e9a61', ma20:'#d68910', ma60:'#4c8dff',
   grid:'#e9ecf1', axis:'#939aa7', cross:'#8b93a1', vol:'#dfe4ec', rsi:'#7c5cd6',
-  boll:'#98a3b5', panel:'#ffffff'
+  boll:'#98a3b5', panel:'#ffffff', text:'#2b303a'
 };
 /* canvas 的 fillStyle 是「画的那一刻取一次」的值，跟 CSS 变量没有绑定关系。
    所以切主题必须重画，而重画前要先把这套色换成新主题的——不然深色底上
@@ -6296,11 +6296,11 @@ function hcTheme(){
   if (dark) {
     HC.up='#e4636a'; HC.dn='#34bf8d'; HC.ma20='#d9a441'; HC.ma60='#6f9fff';
     HC.grid='#282d37'; HC.axis='#7e8798'; HC.cross='#5c6675'; HC.vol='#2b303a';
-    HC.rsi='#a78bfa'; HC.boll='#8b95a8'; HC.panel='#1c1f26';
+    HC.rsi='#a78bfa'; HC.boll='#8b95a8'; HC.panel='#1c1f26'; HC.text='#d7dce5';
   } else {
     HC.up='#d93a3a'; HC.dn='#0e9a61'; HC.ma20='#d68910'; HC.ma60='#4c8dff';
     HC.grid='#e9ecf1'; HC.axis='#939aa7'; HC.cross='#8b93a1'; HC.vol='#dfe4ec';
-    HC.panel='#ffffff';
+    HC.panel='#ffffff'; HC.text='#2b303a';
     HC.rsi='#7c5cd6'; HC.boll='#98a3b5';
   }
 }
@@ -6579,7 +6579,7 @@ function hRefresh(){
    曲线的纵轴裁掉最高/最低 1%：一只指数从亏损转盈利时 PE 会冲到几百，
    不裁的话其余十年被压成一条平线，什么形态都看不出来。
 */
-var VAL = { req:null, j:null, curve:{}, pts:null, meta:null };
+var VAL = { req:null, j:null, curve:{}, pts:null, meta:null, hov:-1, wins:null };
 
 /* 分位配色：低=绿(便宜)、高=红(贵)。这里借用涨跌的红绿，但语义不同，
    所以只染数字和指针，不画箭头、不标「涨」「跌」。 */
@@ -6675,28 +6675,52 @@ function renderVal(meta, pts){
     + ' · 当前 PE ' + meta.pe.toFixed(2) + ' · 截至 ' + vday(meta.l);
 
   var ws = [['3 年', 'p3', 'n3', 730], ['5 年', 'p5', 'n5', 1215], ['10 年', 'p10', 'n10', 2430]];
-  var html = '';
+  var html = '', wins = [];
   for (var i = 0; i < ws.length; i++){
     var lb = ws[i][0], p = meta[ws[i][1]], n = meta[ws[i][2]], need = ws[i][3];
     if (p == null || !isFinite(p)) continue;
-    html += '<div class="vbar"><div class="vt"><b>' + lb + '</b>'
+    /* 每档分位背后的那一段曲线：悬停时要答「这个 62.7% 是怎么来的」——
+       哪一段日子、PE 排过多少人、区间上下沿和中位在哪。只报百分比，
+       读者只能接受，没法核对。 */
+    var sub = pts.slice(Math.max(0, pts.length - n));
+    var vs = [], cnt = 0, j;
+    for (j = 0; j < sub.length; j++){
+      vs.push(sub[j].pe);
+      if (sub[j].pe <= meta.pe) cnt++;
+    }
+    vs.sort(function(a, b){ return a - b; });
+    wins.push({
+      lb: lb, p: p, n: n, need: need, cnt: cnt,
+      from: sub.length ? sub[0].d : '', to: sub.length ? sub[sub.length - 1].d : '',
+      lo: vs.length ? vs[0] : null,
+      hi: vs.length ? vs[vs.length - 1] : null,
+      mid: vs.length ? vs[Math.floor(vs.length / 2)] : null
+    });
+    html += '<div class="vbar" data-i="' + (wins.length - 1) + '"><div class="vt"><b>' + lb + '</b>'
       + '<span class="vv" style="color:' + vcol(p) + '">' + p.toFixed(1) + '%</span></div>'
       + '<div class="vs"><i style="left:' + Math.max(0, Math.min(100, p)) + '%"></i></div>'
       + '<div class="vn">样本 ' + n + ' 个交易日'
       + (n < need * 0.9 ? '（成立不足 ' + lb + '，按成立以来）' : '') + '</div></div>';
   }
+  VAL.wins = wins;
   bars.innerHTML = html;
+  bindValBars();
 
   note.innerHTML = '曲线是中证指数公布的 PE-TTM（总股本口径），绝对值较官方估值表低约 5%，看形态即可；'
     + '纵轴裁掉了最高和最低各 1% 的极值，否则一次由亏转盈会把整条线压平。';
 
-  VAL.pts = pts; VAL.meta = meta;
+  VAL.pts = pts; VAL.meta = meta; VAL.hov = -1;
   drawVal(pts);
 }
+
+/* 估值的坐标尺。hover 反算下标要用同一套边距——两处各写一遍，改一处忘一处
+   就会出现「竖线比光标偏几十像素」那种说不清的错位。 */
+var VPL = 46, VPR = 10;
 
 function drawVal(pts){
   var cv = document.getElementById('valCv');
   if (!cv || !pts || pts.length < 2) return;
+  if (cv.__vb !== 1) valHoverBind(cv);
   var dpr = window.devicePixelRatio || 1;
   var W = cv.clientWidth || 860, Ht = cv.clientHeight || 230;
   if (!W) return;
@@ -6708,7 +6732,7 @@ function drawVal(pts){
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, W, Ht);
 
-  var PL = 46, PR = 10, PT = 10, PB = 20;
+  var PL = VPL, PR = VPR, PT = 10, PB = 20;
   var iw = Math.max(10, W - PL - PR), ih = Math.max(10, Ht - PT - PB);
 
   var vals = [], i;
@@ -6783,6 +6807,9 @@ function drawVal(pts){
   g.textAlign = 'left';
   g.textBaseline = 'middle';
   g.fillText(lbl, bx + 4, by + 9);
+  /* 记住当前值标签的位置：hover 浮标要避让它。两者都在右端，不避就是
+     「PE 13.09 PE 13.27」并排，读的人分不清哪个是当前值。 */
+  var lx0 = bx, ly0 = by, lw = tw + 8, lh = 18;
 
   g.fillStyle = HC.axis;
   g.fillText(vmon(pts[0].d), PL, PT + ih + 5);
@@ -6790,6 +6817,134 @@ function drawVal(pts){
   g.fillText(vmon(pts[Math.floor((n - 1) / 2)].d), PL + iw / 2, PT + ih + 5);
   g.textAlign = 'right';
   g.fillText(vmon(pts[n - 1].d), PL + iw, PT + ih + 5);
+
+  /* 悬浮：竖线 + 该日圆点 + 日期/PE 浮标。分位是拿当前值去比历史，历史本身
+     也得能逐日读——否则「现在 71%」这句话没有可比的对象。 */
+  var k = VAL.hov;
+  if (k >= 0 && k < n){
+    var hx = X(k), hy = Y(pts[k].pe);
+    g.strokeStyle = HC.cross; g.lineWidth = 1; g.setLineDash([3, 3]);
+    g.beginPath(); g.moveTo(hx, PT); g.lineTo(hx, PT + ih); g.stroke();
+    g.setLineDash([]);
+    g.fillStyle = HC.panel; g.strokeStyle = HC.ma60; g.lineWidth = 1.5;
+    g.beginPath(); g.arc(hx, hy, 3.2, 0, Math.PI * 2); g.fill(); g.stroke();
+
+    var ht = vday(pts[k].d) + '  PE ' + pts[k].pe.toFixed(2);
+    g.font = '11px ' + (getComputedStyle(document.body).fontFamily || 'sans-serif');
+    g.textBaseline = 'middle';
+    var hw = g.measureText(ht).width + 12, hh = 18;
+    /* 默认挂光标右侧；贴近右边界就翻到左边，别让浮标被画布裁掉 */
+    var bx2 = hx + 10;
+    if (bx2 + hw > PL + iw) bx2 = Math.max(PL, hx - hw - 10);
+    var by2 = Math.max(PT + 1, Math.min(PT + ih - hh, hy - 28));
+    /* 与「当前 PE」标签重叠时整体挪到它下面一行；下面也放不下就回到上面 */
+    if (bx2 < lx0 + lw && bx2 + hw > lx0 && by2 < ly0 + lh && by2 + hh > ly0){
+      by2 = ly0 + lh + 4;
+      if (by2 + hh > PT + ih) by2 = Math.max(PT + 1, ly0 - hh - 4);
+    }
+    g.fillStyle = HC.panel;
+    g.fillRect(bx2, by2, hw, hh);
+    g.strokeStyle = HC.grid; g.lineWidth = 1;
+    g.strokeRect(bx2 + 0.5, by2 + 0.5, hw - 1, hh - 1);
+    g.fillStyle = HC.text;
+    g.textAlign = 'left';
+    g.fillText(ht, bx2 + 6, by2 + hh / 2);
+  }
+}
+
+/* 悬浮取点：像素 x 反算下标。曲线按序号等距铺开，所以线性映射就够，不用回查
+   日期轴；pts 里没有空洞（一个交易日一个点），等距和按日期画是一回事。 */
+function valHoverAt(e){
+  var cv = document.getElementById('valCv');
+  if (!cv || cv.style.display === 'none' || H.mode !== 'val') return;
+  var pts = VAL.pts;
+  if (!pts || pts.length < 2) return;
+  var r = cv.getBoundingClientRect();
+  var iw = Math.max(10, cv.clientWidth - VPL - VPR);
+  var n = pts.length;
+  var k = Math.round((e.clientX - r.left - VPL) / iw * (n - 1));
+  k = Math.max(0, Math.min(n - 1, k));
+  if (k === VAL.hov) return;
+  VAL.hov = k;
+  drawVal(pts);
+}
+
+function valHoverBind(cv){
+  if (cv.__vb === 1) return;
+  cv.__vb = 1;
+  cv.addEventListener('pointermove', valHoverAt, { passive: true });
+  cv.addEventListener('pointerdown', valHoverAt, { passive: true });
+  /* 触屏划过去不会再有 move 事件，得等抬手自己收；否则竖线停在最后一格，
+     手机上看着像卡住了。桌面端的 pointerleave 负责收起。 */
+  var clear = function(){
+    if (VAL.hov < 0) return;
+    VAL.hov = -1;
+    if (VAL.pts) drawVal(VAL.pts);
+  };
+  cv.addEventListener('pointerleave', clear);
+  cv.addEventListener('pointercancel', clear);
+  cv.addEventListener('pointerup', function(e){
+    if (e.pointerType === 'touch') clear();
+  });
+}
+
+/* ---------- 分位刻度尺的悬停 ----------
+   三条尺子只写了「62.7%」，可这个数是怎么来的、比的是哪一段日子、尺子两端
+   对应多少 PE，全都不在画面上。悬停把这些一次说清：
+     样本天数、起止日期、当前 PE 在样本里赢过多少天、区间上下沿与中位。
+   分位口径与柱子上那个百分比完全一致（<= 计数 ÷ 样本数），同一根尺子两处
+   读数不会打架。 */
+function valWinHTML(w){
+  var h = '<div class="tt"><b>' + w.lb + '分位</b><em>' + w.p.toFixed(1) + '%</em></div>';
+  h += '<div class="tm">样本 <b>' + w.n + ' 个交易日</b>'
+    + (w.n < w.need * 0.9 ? '（成立不足 ' + w.lb + '）' : '') + '</div>';
+  if (w.from) h += '<div class="tr"><span>区间</span><b>' + vday(w.from) + ' → ' + vday(w.to) + '</b></div>';
+  h += '<div class="tr"><span>PE ≤ 当前 的天数</span><b>' + w.cnt + ' / ' + w.n + '</b></div>';
+  h += '<div class="tr"><span>当前 PE</span><b>' + VAL.meta.pe.toFixed(2) + '</b></div>';
+  if (w.lo != null){
+    h += '<div class="tr"><span>区间 PE</span><b>' + w.lo.toFixed(2) + ' – ' + w.hi.toFixed(2) + '</b></div>';
+    h += '<div class="tr"><span>中位 PE</span><b>' + w.mid.toFixed(2) + '</b></div>';
+  }
+  return h;
+}
+
+function bindValBars(){
+  var box = document.getElementById('hValBars');
+  if (!box || box.__vb2) return;
+  /* 触屏没有 hover，点一下只会闪一下浮层；这类设备走的是「直接读柱子上那个
+     百分比」，不绑。 */
+  try { if (window.matchMedia && window.matchMedia('(hover:none)').matches) return; } catch(e){}
+  box.__vb2 = 1;
+  var barOf = function(t){
+    while (t && t !== box){
+      if (t.classList && t.classList.contains('vbar')) return t;
+      t = t.parentNode;
+    }
+    return null;
+  };
+  box.addEventListener('mouseover', function(e){
+    var b = barOf(e.target);
+    if (!b) return;
+    var w = VAL.wins && VAL.wins[+b.getAttribute('data-i')];
+    if (!w) return;
+    var el = smTipEl();
+    el.innerHTML = valWinHTML(w);
+    el.className = 'smtip on';
+    smTipMove(e);
+  });
+  box.addEventListener('mousemove', function(e){
+    if (!SMTIP || !SMTIP.classList.contains('on')) return;
+    if (!barOf(e.target)){ smTipHide(); return; }
+    smTipMove(e);
+  });
+  box.addEventListener('mouseout', function(e){
+    var b = barOf(e.target);
+    if (!b) return;
+    if (e.relatedTarget && b.contains(e.relatedTarget)) return;
+    smTipHide();
+  });
+  /* 滚走了浮层还钉在屏幕上，就成了鬼影 */
+  window.addEventListener('scroll', smTipHide, { passive: true });
 }
 
 /* 分时 / K线 / 成分 / 估值 切换。force=true 表示「模式没变也要重新加载」——
