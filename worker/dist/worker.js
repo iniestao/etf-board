@@ -4954,6 +4954,11 @@ const IX_SIG = (() => {
   return h.toString(36);
 })();
 
+/* 计划表的配方版本：除了映射，过滤/分组规则改了也得重建。映射指纹盯不到代码
+   变更——今天改成按价格剔货币基金，指纹没动，旧表就会带着那 5 只跑一整天。
+   改这些规则时手动 +1。 */
+const PLAN_REV = 2;
+
 /** 预热分组键：映射里有就按指数分，没有的（新上市、货币/债券漏网）各算一组。
  *  不退回简称猜——猜错了会把不同指数并成一个，代价是其中一只永远不预热。 */
 function groupKeyOf(code) {
@@ -4998,6 +5003,13 @@ async function buildWarmPlan(day, env) {
          注意别按「有色」筛：159980 有色ETF 是商品期货，但 159881 有色50 是股票
          指数，同一个词两种品种，宁可留一只漏网的也不误伤。 */
       if (/黄金|金ETF|上海金|日经|东证|巴西|豆粕|能源化工/.test(nm)) continue;
+      /* 场内货币 / 理财 ETF 兜底：价格恒在 100 元（面值 100，收益按日摊进净值），
+         而股票 ETF 最贵的也就十几块。名字过滤漏了 5 只——招商财富宝、鹏华添利、
+         华安日日鑫、招商快线、快钱汇添富，全都不带「货币」「理财」二字。它们的
+         PCF 只有现金替代和债券，抓一次必然白烧一两个子请求。补关键词是补不完的
+         （新货币基金起名几乎不用「货币」，用的是「快线」「添利」「财富宝」），
+         按价格一刀切反而稳。 */
+      if (+x.trade > 50) continue;
       got.push({ c, a: +x.amount || 0, m: String(x.name || '') });
     }
   }
@@ -5075,7 +5087,7 @@ async function buildWarmPlan(day, env) {
      n === grp + selfAdd，自选被并掉的只数单独记在 selfDup 里。
      之前是 n 比 grp 多 1、又查不出多的那只是谁——就是 159919 与 510300 撞组。 */
   return { day, n: codes.length, codes, grp: byCore.size, dropped,
-           selfAdd, selfSwap, selfDup, all: got.length, exact, sig: IX_SIG };
+           selfAdd, selfSwap, selfDup, all: got.length, exact, sig: IX_SIG + '.' + PLAN_REV };
 }
 
 /** 预热阶段抓一只：上交所重试 2 次，深交所只认今天的文件 */
@@ -5107,7 +5119,7 @@ async function warmRound(env) {
   /* 映射当天有更新就重建：计划表是「哪个指数留哪只」的快照，快照比映射旧，
      会出现同一指数里两只都被预热（新并入的那只还在按旧分组独立成组），
      或者该留的没留。重建一次 = 20 页列表，一天至多几次。 */
-  if (!plan || !plan.codes || !plan.codes.length || plan.sig !== IX_SIG) {
+  if (!plan || !plan.codes || !plan.codes.length || plan.sig !== IX_SIG + '.' + PLAN_REV) {
     plan = await buildWarmPlan(day, env);
     built = true;
     try {
@@ -5493,7 +5505,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-11-28T14:30:35Z aa529071-dirty';
+const INLINE_BUILD = '2026-11-28T14:37:18Z 3e30706c-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;
