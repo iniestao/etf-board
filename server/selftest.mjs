@@ -1259,7 +1259,13 @@ async function runContracts(base, pass) {
     /* 收盘态是两套数：卡片读历史表（当日收盘回算），名单是现拉一次行情回算。
        同一套规则、同一天，但上游价可能有分位差，容许 2 家以内的出入。 */
     const tol = (sn && sn.mode === 'live') ? 0 : Math.max(2, Math.round((cardN || 0) * 0.05));
-    if (cardN != null && Math.abs(items.length - cardN) > tol) {
+    /* 名单上限 200 行是刻意的接口约定（涨停多的时候，11-27 有 436 家，只回前 200
+       按连板高度排），所以「当日家数 > 200 且正好回 200 条」是在分页，不是丢数据。
+       反过来 cardN ≤ 200 却只回 200 条，那就是真丢了，仍按下面的容差判。 */
+    const capped = items.length === 200 && cardN != null && cardN > 200;
+    if (capped) {
+      ok('/api/senti?list=' + kind + ' 触到 200 行上限（当日 ' + cardN + ' 家），取排序前 200');
+    } else if (cardN != null && Math.abs(items.length - cardN) > tol) {
       bad('/api/senti?list=' + kind + ' 名单 ' + items.length + ' 条，卡片上是 '
         + cardN + ' 家（容差 ' + tol + '）');
     } else ok('/api/senti?list=' + kind + ' ' + items.length + ' 条，与卡片一致');
