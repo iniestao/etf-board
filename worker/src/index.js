@@ -4943,6 +4943,18 @@ const IX_OF = (() => {
   return m;
 })();
 
+/* 映射指纹：计划表当天只建一次，可映射自己会更新（新基金上市、改名、并组）。
+   不带指纹的话，早八点建的 plan 会一直用到收盘，中途补进来的映射等于没生效——
+   表现就是「界面已经并到一组、预热却还按老分组各留一只」，或者反过来。
+   指纹只算一次，1686 条拼起来的 FNV，开销可以忽略。 */
+const IX_SIG = (() => {
+  const s = Object.keys(IDX_GROUPS).sort()
+    .map((k) => k + ':' + IDX_GROUPS[k].join(',')).join('|');
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = ((h ^ s.charCodeAt(i)) * 16777619) >>> 0;
+  return h.toString(36);
+})();
+
 /** 预热分组键：映射里有就按指数分，没有的（新上市、货币/债券漏网）各算一组。
  *  不退回简称猜——猜错了会把不同指数并成一个，代价是其中一只永远不预热。 */
 function groupKeyOf(code) {
@@ -5064,7 +5076,7 @@ async function buildWarmPlan(day, env) {
      n === grp + selfAdd，自选被并掉的只数单独记在 selfDup 里。
      之前是 n 比 grp 多 1、又查不出多的那只是谁——就是 159919 与 510300 撞组。 */
   return { day, n: codes.length, codes, grp: byCore.size, dropped,
-           selfAdd, selfSwap, selfDup, all: got.length, exact };
+           selfAdd, selfSwap, selfDup, all: got.length, exact, sig: IX_SIG };
 }
 
 /** 预热阶段抓一只：上交所重试 2 次，深交所只认今天的文件 */
@@ -5093,7 +5105,10 @@ async function warmRound(env) {
   let plan = null;
   try { plan = await env.WATCH.get(PCFP_KV + day, 'json'); } catch (e) { /* 重建 */ }
   let built = false;
-  if (!plan || !plan.codes || !plan.codes.length) {
+  /* 映射当天有更新就重建：计划表是「哪个指数留哪只」的快照，快照比映射旧，
+     会出现同一指数里两只都被预热（新并入的那只还在按旧分组独立成组），
+     或者该留的没留。重建一次 = 20 页列表，一天至多几次。 */
+  if (!plan || !plan.codes || !plan.codes.length || plan.sig !== IX_SIG) {
     plan = await buildWarmPlan(day, env);
     built = true;
     try {
@@ -5109,7 +5124,14 @@ async function warmRound(env) {
 
   // 建计划这一轮不抓清单：20 页列表已经吃掉不少子请求，再抓二十几只容易撞上限
   if (built) {
-    return { ok: true, built: true, day, i: st.i, n: st.n, grp: plan.grp, dropped: plan.dropped, selfAdd: plan.selfAdd, selfSwap: plan.selfSwap, selfDup: plan.selfDup, all: plan.all, exact: plan.exact };
+    /* 重建了计划就得把游标归零：codes 内容换了，接着旧 i 往下抓会漏掉新进来的
+       那几只，而它们恰恰是这次重建的原因。 */
+    try {
+      await env.WATCH.put(PCFW_KV + day,
+        JSON.stringify({ i: 0, n: plan.n, ok: 0, fail: 0, t: 0, pday: '', probeAt: 0, refresh: 0 }),
+        { expirationTtl: PCFS_TTL });
+    } catch (e) { /* 写不进就等下一轮 st 的 n 判断兜住 */ }
+    return { ok: true, built: true, day, i: 0, n: plan.n, grp: plan.grp, dropped: plan.dropped, selfAdd: plan.selfAdd, selfSwap: plan.selfSwap, selfDup: plan.selfDup, all: plan.all, exact: plan.exact };
   }
 
   /* 清单日期探测：两个用途——还没开抓时判断要不要等，抓过之后判断要不要归零重抓。
