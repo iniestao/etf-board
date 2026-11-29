@@ -8259,9 +8259,12 @@ function hLegendMin(idx){
         // 个股不在全市场 ETF 快照里，用它自己那次 /api/quote 的成交额
         if (H.view === 'stk' && H.stk && H.stk.amt > 0) return famt(H.stk.amt);
         var it = findItem(H.code);
-        return it && it.amt > 0 ? famt(it.amt) : '-';
+        return it && it.amt > 0 ? famt(it.amt) : '—';
       })(), H.view === 'stk'
-        ? ('当日' + (MIN_MKT === 'hk' ? '（港元）' : MIN_MKT === 'us' ? '（美元）' : '累计'))
+        /* 指数和期货那份分时不带成交额（东财只给价格和量，部分还不给量），
+           与其写「当日累计 —」不如说清楚为什么没有 */
+        ? (MIN_MKT === 'jp' || MIN_MKT === 'kr' || MIN_MKT === 'ft'
+            ? '该源不提供' : '当日' + (MIN_MKT === 'hk' ? '（港元）' : MIN_MKT === 'us' ? '（美元）' : '累计'))
         : '全市场快照口径');
 }
 

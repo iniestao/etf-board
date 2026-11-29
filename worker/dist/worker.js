@@ -5711,7 +5711,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-11-29T03:35:25Z 57902046-dirty';
+const INLINE_BUILD = '2026-11-29T03:42:17Z 7324338e-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;
@@ -15951,9 +15951,12 @@ function hLegendMin(idx){
         // 个股不在全市场 ETF 快照里，用它自己那次 /api/quote 的成交额
         if (H.view === 'stk' && H.stk && H.stk.amt > 0) return famt(H.stk.amt);
         var it = findItem(H.code);
-        return it && it.amt > 0 ? famt(it.amt) : '-';
+        return it && it.amt > 0 ? famt(it.amt) : '—';
       })(), H.view === 'stk'
-        ? ('当日' + (MIN_MKT === 'hk' ? '（港元）' : MIN_MKT === 'us' ? '（美元）' : '累计'))
+        /* 指数和期货那份分时不带成交额（东财只给价格和量，部分还不给量），
+           与其写「当日累计 —」不如说清楚为什么没有 */
+        ? (MIN_MKT === 'jp' || MIN_MKT === 'kr' || MIN_MKT === 'ft'
+            ? '该源不提供' : '当日' + (MIN_MKT === 'hk' ? '（港元）' : MIN_MKT === 'us' ? '（美元）' : '累计'))
         : '全市场快照口径');
 }
 
