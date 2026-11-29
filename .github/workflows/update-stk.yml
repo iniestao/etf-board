@@ -107,7 +107,9 @@ jobs:
             git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" stk-data
             cd - > /dev/null
             echo "stk-data 已推：$(ls "$PUB"/*.bin | wc -l) 个 bin，$(du -sh "$PUB" | cut -f1)"
-            rm -rf "$PUB"
+            # rm 偶尔报「.git: Directory not empty」（git 后台进程还没释放句柄），
+            # set -e 会把它当失败、把后面两步全砍掉——2026-11-29 就是这么白跑一轮
+            rm -rf "$PUB" || true
           fi
           python3 alpha/compute_stk.py --inc "$(TZ=Asia/Shanghai date +%Y%m%d)"
 
