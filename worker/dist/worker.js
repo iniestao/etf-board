@@ -5815,7 +5815,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-11-28T18:11:34Z 74fde274-dirty';
+const INLINE_BUILD = '2026-11-29T02:58:32Z 20b40128-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;
@@ -8648,8 +8648,6 @@ font-family:var(--mono);font-weight:400;color:var(--txt2);cursor:pointer;user-se
 #hStkCtx{display:none;padding:7px 14px;border-bottom:1px solid var(--line);
   font-size:var(--fs-xs);color:var(--txt3);gap:12px;flex-wrap:wrap}
 #histMask.stk #hStkCtx{display:flex}
-/* 窄屏上「日 K 为前复权」这句会把头部撑成三行，先让位给权重和贡献 */
-@media(max-width:560px){#histMask.stk #hStkCtx .note{display:none}}
 #hStkCtx b{color:var(--txt);font-weight:600;font-family:var(--mono)}
 #hStkCtx .mkt{background:#eef3fb;color:#2f6fd0;border-radius:4px;padding:1px 6px;font-weight:600}
 .hhrk{display:none}
@@ -15272,8 +15270,7 @@ var StkView = {
       ctx.innerHTML = (mkt ? '<span class="mkt">' + mkt + '</span>' : '')
         + '<span>在 <b>' + esc(o.etf) + '</b> 里的权重 <b>'
         + (o.w == null ? '-' : o.w.toFixed(2) + '%') + '</b></span>'
-        + '<span>今日贡献 <b>' + fpt(o.ctr) + '</b> 个百分点</span>'
-        + '<span class="note" style="color:var(--txt3)">日 K 为前复权，最后一根等于真实成交价</span>';
+        + '<span>今日贡献 <b>' + fpt(o.ctr) + '</b> 个百分点</span>';
     } else {
       ctx.innerHTML = (mkt ? '<span class="mkt">' + mkt + '</span>' : '')
         + '<span>' + esc(o.ctx || '') + '</span>';
@@ -15681,7 +15678,7 @@ function minNote(){
   // 美股那份分钟数据不带累计成交额，算不出 VWAP，先说清楚，别让人等一条不会出现的线
   s += MIN_MKT === 'us' ? '该源不含成交额，不画均价线；' : '均价线是当日成交额加权（VWAP）；';
   if (m.guess) s += '昨收未取到，基准用当日首个价格代替，涨跌幅仅供参考；';
-  s += '时段按' + (MIN_MKT === 'hk' ? '港股 09:30–12:00 / 13:00–16:00 '
+  s += '时段按 ' + (MIN_MKT === 'hk' ? '港股 09:30–12:00 / 13:00–16:00 '
     : MIN_MKT === 'us' ? '美股 09:30–16:00（美东）' : 'A 股 09:30–11:30 / 13:00–15:00 ')
     + '留白，横轴刻度固定，方便和昨天同一时刻对比。';
   return s;
