@@ -7479,6 +7479,7 @@ var StkView = {
     /* 指数/期货没有 6 位代码，ix_ndx 这种内部编号不该出现在界面上，留空 */
     var codeTxt = o.code || o.sym || '';
     if (codeTxt.slice(0, 3) === 'ix_' || codeTxt.slice(0, 3) === 'ft_') codeTxt = '';
+    else if (codeTxt.slice(0, 3) === 'gb_') codeTxt = codeTxt.slice(3).toUpperCase();
     document.getElementById('hCode').textContent = codeTxt;
     document.getElementById('hPx').textContent = (o.px > 0) ? fnum(o.px, 3) : '-';
     var ch = document.getElementById('hChg');

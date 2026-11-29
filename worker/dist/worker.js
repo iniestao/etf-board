@@ -5711,7 +5711,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-11-29T03:42:17Z 7324338e-dirty';
+const INLINE_BUILD = '2026-11-29T03:56:50Z fb4b6b00-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;
@@ -15171,6 +15171,7 @@ var StkView = {
     /* 指数/期货没有 6 位代码，ix_ndx 这种内部编号不该出现在界面上，留空 */
     var codeTxt = o.code || o.sym || '';
     if (codeTxt.slice(0, 3) === 'ix_' || codeTxt.slice(0, 3) === 'ft_') codeTxt = '';
+    else if (codeTxt.slice(0, 3) === 'gb_') codeTxt = codeTxt.slice(3).toUpperCase();
     document.getElementById('hCode').textContent = codeTxt;
     document.getElementById('hPx').textContent = (o.px > 0) ? fnum(o.px, 3) : '-';
     var ch = document.getElementById('hChg');
