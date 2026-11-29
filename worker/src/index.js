@@ -665,7 +665,7 @@ async function serveHist(code, env, ctx) {
  * 会把仓库和网络都拖死；所以每周六重打一次 Release 基线包（沙箱首启下一次），
  * 平时每天只产一份几百 KB 的增量。
  */
-const STK_SYM_RE = /^(?:sh|sz|bj)\d{6}$|^hk\d{5}$|^gb_[a-z][a-z0-9_]{0,7}$/;
+const STK_SYM_RE = /^(?:sh|sz|bj)\d{6}$|^hk\d{5}$|^gb_[a-z][a-z0-9_]{0,7}$|^ix_[a-z0-9]{2,10}$|^ft_[a-z0-9]{2,10}$/;
 
 /** 与 alpha/compute_stk.py 的 shard_of 必须完全一致：同一套 FNV-1a + 16 分片 */
 function stkShard(sym) {
@@ -2089,119 +2089,6 @@ async function fetchSinaFutKline(sid, lim) {
   return bars;
 }
 
-async function serveOvMin(sid, env, ctx) {
-  const cache = await getCache();
-  // v2：响应多了 pre（昨收），旧缓存里没有，换个 key 免得前端拿到老格式
-  const key = new Request('https://etf.internal/ovmin/v2/' + sid, { method: 'GET' });
-  if (cache) {
-    try {
-      const hit = await cache.match(key);
-      if (hit) return hit;
-    } catch (e) { /* 降级直连 */ }
-  }
-  /* 上游偶发直接 RST（沙箱实测一分钟内可能连着失败两次，隔几秒又正常）。
-     一次就放弃的话，点开弹窗看到的是「读取失败」，比慢 400ms 差得多。
-     失败也返回 JSON：抛出去会被外层兜成 500 纯文本，前端 JSON.parse 报
-     「Unexpected token 'I'」，真正的原因（上游 HTTP 502 / 超时）全丢了。
-     域按 secid 前缀选，见 emHostOrder。 */
-  let out = null;
-  let emErr = null;
-  try {
-    out = await emTryHosts(sid, '/api/qt/stock/trends2/get?secid=' + sid
-      + '&fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=f51,f53&iscr=0&ndays=1', (j) => {
-      const tr = j && j.data && j.data.trends;
-      if (!tr || !tr.length) return null;
-      /* 昨收一起带回去：前端左轴要画涨跌幅刻度，基准必须是昨收，
-         不能拿本时段第一个点凑——那画出来的「+0.00%」不是涨跌，
-         和卡片上的 +2.10% 对不上，看图的人反而更糊涂。
-         期货只有 preSettlement（昨结），指数/个股才有 preClose，依次退。 */
-      const d = j.data || {};
-      const pre = +d.preClose > 0 ? +d.preClose : (+d.preSettlement > 0 ? +d.preSettlement : 0);
-      return { trends: tr, pre };
-    }, 9000);
-  } catch (e) {
-    emErr = e;
-  }
-  const trends = out && out.v.trends;
-  if (!trends || !trends.length) {
-    /* 东财对 100~104 号段不给分时（三个域全断连），换厂商，按覆盖范围排：
-       腾讯 → A 股/港股/美股个股 + 美股三大指数（100.NDX100/SPX/DJIA）
-       新浪 → 四个外盘期货（NQ/GC/CL/CHA50CFD）
-       日经、韩国两边都没有可用代码，只能靠 KV 里上一次成功的那份。 */
-    const errs = ['东财 ' + String((emErr && emErr.message) || '无数据').slice(0, 60)];
-    try {
-      const tb = await fetchTxMin(sid);
-      if (tb) {
-        await ovSnapPut(env, sid, tb.pre, tb.pts);
-        const res2 = json({ ok: true, sid, pre: tb.pre, pts: tb.pts, ts: Date.now(), src: 'tencent' }, 120);
-        if (cache) {
-          try { await cache.put(key, res2.clone()); } catch (e) { /* 忽略 */ }
-        }
-        return res2;
-      }
-      errs.push('腾讯无此代码');
-    } catch (e) {
-      errs.push('腾讯 ' + String((e && e.message) || e).slice(0, 40));
-    }
-    try {
-      const sb = await fetchSinaFutMin(sid);
-      if (sb) {
-        await ovSnapPut(env, sid, sb.pre, sb.pts);
-        const res2 = json({ ok: true, sid, pre: sb.pre, pts: sb.pts, ts: Date.now(), src: 'sina-fut' }, 120);
-        if (cache) {
-          try { await cache.put(key, res2.clone()); } catch (e) { /* 忽略 */ }
-        }
-        return res2;
-      }
-      errs.push('新浪无此代码');
-    } catch (e) {
-      errs.push('新浪 ' + String((e && e.message) || e).slice(0, 40));
-    }
-    try {
-      const cb = await fetchCnbcMin(sid);
-      if (cb) {
-        await ovSnapPut(env, sid, cb.pre, cb.pts);
-        const res2 = json({ ok: true, sid, pre: cb.pre, pts: cb.pts, ts: Date.now(), src: 'cnbc' }, 120);
-        if (cache) {
-          try { await cache.put(key, res2.clone()); } catch (e) { /* 忽略 */ }
-        }
-        return res2;
-      }
-      errs.push('CNBC 无此代码');
-    } catch (e) {
-      errs.push('CNBC ' + String((e && e.message) || e).slice(0, 40));
-    }
-    const snap = await ovSnapGet(env, sid);
-    if (snap) {
-      /* stale 一定要标出来：图是能看的，但横轴上的时间可能已经是几小时前，
-         不标的话这段走势会被当成「今天怎么走的」。前端只压一行灰字，不弹窗。 */
-      return json({ ok: true, sid, pre: snap.pre, pts: snap.pts, ts: snap.ts,
-        stale: true, src: 'snapshot' }, 30);
-    }
-    // 三档各记一行：只报「取不到」等于把排障成本推给人，哪一档挂了一目了然
-    return json({ ok: false, error: '分时上游取不到：' + errs.join(' / ') });
-  }
-  const pts = trends.map((s) => {
-    const a = s.split(',');
-    return [a[0].slice(5, 16), +a[1]];      // '11-06 22:30', 24602.48
-  });
-  await ovSnapPut(env, sid, out.v.pre, pts);
-  const res = json({ ok: true, sid, pre: out.v.pre, pts, ts: Date.now(),
-    src: 'em:' + out.host }, 120);
-  if (cache) {
-    try { await cache.put(key, res.clone()); } catch (e) { /* 忽略 */ }
-  }
-  return res;
-}
-
-/* 行情源探针——只给排障用，不做缓存、不进前端。
-   GET /api/ovprobe?sids=100.NDX100,100.N225,103.NQ00Y
-       把每个 secid 在东财三个域上的 trends2 全打一遍：HTTP 码、点数、耗时。
-       「取不到分时」到底是域用错了、还是这只真没分时，一屏看完。
-   GET /api/ovprobe?snap=100.UST10Y,100.US10Y
-       用 ulist 批量打现价/涨跌，专门用来「找代码」：全球指数、外盘期货、
-       债券收益率这些 secid 是逐只试出来的，没有可推导的规则
-       （100.NDX 是纳斯达克综合、100.NDX100 才是纳指 100）。 */
 async function serveOvProbe(url) {
   /* ?trial=1：日经/KOSPI 的分时源试打。这两只没有腾讯/新浪期货的对应代码，
      唯一可能是新浪的全球指数接口——但它在当前出口上到底通不通、返回什么结构，
@@ -2333,100 +2220,6 @@ async function serveOvProbe(url) {
    隔夜卡上那几个指数（纳指、金价、A50）价格在什么区间里，光看一根分时看不出来。
    前复权（fqt=1）：指数无所谓，但期货连续合约换月会跳空，不复权就是一根假缺口。
    缓存 5 分钟：日线一天只变一次，点开时才请求，不值得为它做秒级。 */
-async function serveOvK(sid, n, env, ctx) {
-  const cache = await getCache();
-  const lim = Math.max(30, Math.min(300, n | 0));
-  /* v2：日经/韩国改走 CNBC 后，v1 里存的是「失败」和「今天量柱为 0」的旧结果，
-     边缘缓存 600 秒，不换键的话这段时间点开还是旧的。 */
-  const key = new Request('https://etf.internal/ovk/v2/' + sid + '/' + lim, { method: 'GET' });
-  if (cache) {
-    try {
-      const hit = await cache.match(key);
-      if (hit) return hit;
-    } catch (e) { /* 降级直连 */ }
-  }
-  let out = null;
-  let emErrK = null;
-  try {
-    out = await emTryHosts(sid, '/api/qt/stock/kline/get'
-      + '?secid=' + sid + '&klt=101&fqt=1&lmt=' + lim
-      + '&end=20500101&fields1=f1,f2,f3,f4,f5,f6'
-      + '&fields2=f51,f52,f53,f54,f55,f56,f57', (j) => {
-      const k = j && j.data && j.data.klines;
-      return k && k.length ? k : null;
-    }, 9000);
-  } catch (e) {
-    emErrK = e;
-  }
-  const ks = out && out.v;
-  if (!ks || !ks.length) {
-    /* 和分时同一条链路，一起挂。换腾讯：A 股/港股/美股都能取到日线，
-       中金所期货和日经/韩国没有对应代码，仍然只能报错。 */
-    try {
-      const tb = await fetchTxKline(sid, lim);
-      if (tb) {
-        const res2 = json({ ok: true, sid, bars: tb, ts: Date.now(), src: 'tencent' }, 300);
-        if (cache) {
-          try { await cache.put(key, res2.clone()); } catch (e) { /* 忽略 */ }
-        }
-        return res2;
-      }
-    } catch (e) { /* 下一档 */ }
-    try {
-      const sb = await fetchSinaFutKline(sid, lim);
-      if (sb) {
-        const res2 = json({ ok: true, sid, bars: sb, ts: Date.now(), src: 'sina-fut' }, 1800);
-        if (cache) {
-          try { await cache.put(key, res2.clone()); } catch (e) { /* 忽略 */ }
-        }
-        return res2;
-      }
-    } catch (e) { /* 下一档 */ }
-    /* 日经/韩国：腾讯没有代码、新浪外盘日线不认，只有 CNBC 这一条。
-       放在最后是因为它只对这两个 secid 生效，前面几档能覆盖的不必多打一次。 */
-    try {
-      const cb = await fetchCnbcDaily(sid, lim);
-      if (cb) {
-        const res2 = json({ ok: true, sid, bars: cb, ts: Date.now(), src: 'cnbc' }, 600);
-        if (cache) {
-          try { await cache.put(key, res2.clone()); } catch (e) { /* 忽略 */ }
-        }
-        return res2;
-      }
-    } catch (e) { /* 四家都挂 */ }
-    return json({ ok: false, error: 'K 线上游取不到：'
-      + String((emErrK && emErrK.message) || '无数据') });
-  }
-  /* 字段顺序：日期,开,收,高,低,量,额。这里重排成 o/h/l/c 的顺序，
-     前端画蜡烛不用再记一遍源头的列序（记错了就是高低画反，肉眼极难发现）。 */
-  const bars = ks.map((s) => {
-    const a = s.split(',');
-    return [a[0], +a[1], +a[3], +a[4], +a[2], +a[5]];
-  }).filter((b) => b[1] > 0 && b[4] > 0);
-  if (!bars.length) return json({ ok: false, error: 'K 线解析为空' });
-  const res = json({ ok: true, sid, bars, ts: Date.now(), src: 'em:' + out.host }, 300);
-  if (cache) {
-    try { await cache.put(key, res.clone()); } catch (e) { /* 忽略 */ }
-  }
-  return res;
-}
-
-/* 全 A 市场结构的说明见 serveMkt（下面）。这里原本还有一段「板块地图用 ETF
-   成交额算四象限是错的」的注释，结论仍然成立，只是算法已经换成个股口径，
-   注释里的 496 板块 / f100 / 128 行业那套已经作废了。 */
-// ---------------------------------------------------------------- 份额日档
-/**
- * 份额变化（清单里那一列 + 点开后的每日柱状图）。
- *
- *   GET /api/shares              → shares/last.json     整表：份额、当日净流入、指数归属
- *   GET /api/shares?ix=1         → shares/ix.json       同指数汇总的每日序列
- *   GET /api/shares?code=510300  → shares/510300.json   单只 250 天净流入 + 折算标记
- *
- * 为什么不并进 /api/all：那个响应 600KB，再 JSON.parse 一遍份额会吃掉免费版
- * 10ms 的 CPU 预算。这里只做字节透传，一个字段都不解。
- *
- * 也不写 KV：份额每天只变一次，边缘缓存 5 分钟足够，没必要占 KV 的写额度。
- */
 async function serveShares(url, env, ctx) {
   const code = String(url.searchParams.get('code') || '').trim();
   const isIx = url.searchParams.get('ix') === '1';
@@ -4206,7 +3999,104 @@ async function serveEvents(env, ctx) {
  *
  * 返回紧凑数组：[时刻, 价, 均价, 分钟量]。240 个点用数组比对象数组省一半字节。
  */
+/* 指数与期货：一张表同时管日线的 secid、分时的时区、以及前端用哪套交易时段。
+   mkt 决定前端横轴按几个格、几条休息带：'a' 240 格、'hk' 330、'us' 390、'ft' 不等距。
+   时区必须逐个写：东财 trends2 一律用北京时间打标签（美股 22:30 起、日经 08:00 起），
+   而三张图统一按**市场本地时间**画，所以每类标的需要知道自己该换算到哪个时区。 */
+const IDX_META = {
+  ix_ndx: { sid: '100.NDX100', tz: 'America/New_York', mkt: 'us' },
+  ix_spx: { sid: '100.SPX', tz: 'America/New_York', mkt: 'us' },
+  ix_dji: { sid: '100.DJIA', tz: 'America/New_York', mkt: 'us' },
+  ix_sox: { sid: '251.SOX', tz: 'America/New_York', mkt: 'us' },
+  ix_sh: { sid: '1.000001', tz: 'Asia/Shanghai', mkt: 'a' },
+  ix_kc50: { sid: '1.000688', tz: 'Asia/Shanghai', mkt: 'a' },
+  ix_cyb: { sid: '0.399006', tz: 'Asia/Shanghai', mkt: 'a' },
+  ix_hstech: { sid: '124.HSTECH', tz: 'Asia/Hong_Kong', mkt: 'hk' },
+  ix_n225: { sid: '100.N225', tz: 'Asia/Tokyo', mkt: 'jp' },
+  ix_ks11: { sid: '100.KS11', tz: 'Asia/Seoul', mkt: 'kr' },
+  ft_nq: { sid: '103.NQ00Y', tz: 'America/New_York', mkt: 'ft' },
+  ft_cn: { sid: '104.CN00Y', tz: 'Asia/Singapore', mkt: 'ft' },
+  ft_gc: { sid: '101.GC00Y', tz: 'America/New_York', mkt: 'ft' },
+  ft_cl: { sid: '102.CL00Y', tz: 'America/New_York', mkt: 'ft' },
+};
+
+/* 北京时间的 'YYYY-MM-DD HH:MM' → 目标时区的 'HH:MM'。
+   走 Intl 而不是固定偏移：美东夏令时那几个月差一小时，写死 -13 会整整错一小时，
+   而且错得很隐蔽——图上形状全对，只是每个刻度都偏一小时。 */
+const tzFmtCache = new Map();
+function bjToLocal(s, tz) {
+  const iso = String(s).replace(' ', 'T') + ':00+08:00';
+  const d = new Date(iso);
+  if (!(d instanceof Date) || !isFinite(d.getTime())) return '';
+  let f = tzFmtCache.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat('en-GB', {
+      timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: false,
+    });
+    tzFmtCache.set(tz, f);
+  }
+  const parts = f.formatToParts(d);
+  let hh = '', mm = '';
+  for (const p of parts) {
+    if (p.type === 'hour') hh = p.value;
+    else if (p.type === 'minute') mm = p.value;
+  }
+  if (hh === '24') hh = '00';
+  return (hh && mm) ? hh + ':' + mm : '';
+}
+
+/* 东财 trends2：时刻(北京), 价格, 累计量, 均价。
+   和腾讯那两份的差别是**这里自带均价**（f58），不用自己拿累计额除累计量——
+   美股指数和期货那份腾讯根本没有，所以只能走这条。 */
+async function fetchMinIdx(code) {
+  const meta = IDX_META[code];
+  const qs = new URLSearchParams({
+    secid: meta.sid,
+    ut: 'fa5fd1943c7b386f172d6893dbfba10b',
+    fields1: 'f1,f2,f3,f4,f5,f6,f7,f8',
+    fields2: 'f51,f53,f56,f58',
+    iscr: '0', ndays: '1',
+  });
+  const r = await fetch('https://push2delay.eastmoney.com/api/qt/stock/trends2/get?' + qs, {
+    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!r.ok) throw new Error('EM HTTP ' + r.status);
+  const j = await r.json();
+  const d = j && j.data;
+  const arr = d && Array.isArray(d.trends) ? d.trends : null;
+  if (!arr || !arr.length) throw new Error('MIN empty');
+
+  const pts = [];
+  let cumV = 0;
+  for (const s of arr) {
+    const a = String(s).split(',');
+    if (a.length < 2) continue;
+    const t = bjToLocal(a[0], meta.tz);
+    const p = +a[1];
+    if (!t || !isFinite(p) || p <= 0) continue;
+    const v = +a[2], avg = +a[3];
+    const dv = isFinite(v) && v > cumV ? v - cumV : 0;
+    if (isFinite(v) && v > cumV) cumV = v;
+    /* 均价那列个别标的（纳指期货、日经）是 0，前端对 avg<=0 不画线，不会掉到 0 轴 */
+    pts.push([t, p, (isFinite(avg) && avg > 0) ? avg : 0, dv]);
+  }
+  if (!pts.length) throw new Error('MIN empty');
+  /* 尾部零量的重复价：半日市收盘后上游会把收盘价一路铺满整个时段 */
+  while (pts.length > 1) {
+    const last = pts[pts.length - 1], prev = pts[pts.length - 2];
+    if (last[3] > 0 || last[1] !== prev[1]) break;
+    pts.pop();
+  }
+  /* preClose 一并带出去：指数/期货没有 /api/sq 那条快照（东财 ulist 对
+     secid 的支持不如 trends2 全），而涨跌幅基准必须有数，缺了整条线会被
+     读成「从开盘算」。趋势接口本来就返回它，白拿。 */
+  const pre = +(d.preClose || 0);
+  return { pts, pre: isFinite(pre) && pre > 0 ? pre : 0 };
+}
+
 async function fetchMin(code) {
+  if (IDX_META[code]) return fetchMinIdx(code);
   /* 港股/美股走腾讯 minute：新浪那两条 minline 只认 A 股（hk/us 前缀直接
      "Service not found"）。港股的 minute/query 与美股的 usMinute/query 是两个
      路径，返回都是「时刻 价 累计量 [累计额]」，量要自己做差分。 */
@@ -4263,6 +4153,10 @@ async function fetchMinOversea(code) {
   const node = j && j.data && j.data[tc];
   const arr = node && node.data && node.data.data;
   if (!Array.isArray(arr) || !arr.length) throw new Error('MIN empty');
+  /* 这条响应里还夹着一行行情（qt），第 4 位就是昨收。带上它，前端不必再为
+     「涨跌幅基准」单独打一次 /api/sq——指数那份也是随分时一起给的，两边口径一致。 */
+  const ql = node && node.qt && node.qt[tc];
+  const preTx = Array.isArray(ql) && +ql[4] > 0 ? +ql[4] : 0;
 
   const pts = [];
   let cumV = 0, cumA = 0;
@@ -4292,7 +4186,7 @@ async function fetchMinOversea(code) {
     if (last[3] > 0 || last[1] !== prev[1]) break;
     pts.pop();
   }
-  return pts;
+  return { pts, pre: preTx };
 }
 
 /** sym → 东财 secid。美股要挨个试三个市场号（纳斯达克/纽交所/美交所）。 */
@@ -4370,8 +4264,10 @@ async function serveMin(ctx, code) {
     } catch (e) { /* 缓存读失败不影响主流程 */ }
   }
   try {
-    const pts = await fetchMin(code);
-    const res = json({ ok: true, code, n: pts.length, pts, src: 'sina' }, 30);
+    const out = await fetchMin(code);
+    const pts = Array.isArray(out) ? out : out.pts;
+    const pre = Array.isArray(out) ? 0 : (out.pre || 0);
+    const res = json({ ok: true, code, n: pts.length, pts, pre, src: 'sina' }, 30);
     if (cache && ctx && typeof ctx.waitUntil === 'function') {
       try { ctx.waitUntil(cache.put(key, res.clone())); } catch (e) { /* 忽略 */ }
     }
@@ -7650,13 +7546,6 @@ export default {
       return serveOvernight(env, ctx);
     }
 
-    if (p === '/api/ovmin') {
-      // 隔夜/亚太条目的日内分时（东财 trends2 代理，secid 白名单）
-      const sid = (url.searchParams.get('sid') || '').trim().toUpperCase();
-      if (!isOvSid(sid)) return json({ ok: false, error: 'sid 非法' });
-      return serveOvMin(sid, env, ctx);
-    }
-
     if (p === '/api/bond') {
       // 十年美债收益率（隔夜卡用；单位 %，变动 bp）
       return serveBond(env, ctx);
@@ -7665,13 +7554,6 @@ export default {
     if (p === '/api/ovprobe') {
       // 分时/K 线源排障：哪个域能出图、哪只真没分时、代码到底叫什么
       return serveOvProbe(url);
-    }
-
-    if (p === '/api/ovk') {
-      // 同一个条目切到日线看位置（东财 kline 代理，同一份 secid 白名单）
-      const sid = (url.searchParams.get('sid') || '').trim().toUpperCase();
-      if (!isOvSid(sid)) return json({ ok: false, error: 'sid 非法' });
-      return serveOvK(sid, +url.searchParams.get('n') || 120, env, ctx);
     }
 
     if (p === '/api/shares') {
@@ -7755,8 +7637,14 @@ export default {
     if (p === '/api/min') {
       // 允许带市场前缀（bj920045 这类北交所代码不加前缀会被当深市，新浪返回空）
       // 港美同理：hk00700 是港股，gb_aapl 是美股，新浪那条接口一个都不认
+      // 指数/期货走 ix_ / ft_ 前缀，由 IDX_META 决定 secid 与时区
       const rawc = (url.searchParams.get('code') || '').trim().toLowerCase();
-      if (/^(?:hk\d{5}|gb_[a-z][a-z0-9_]{0,7})$/.test(rawc)) return serveMin(ctx, rawc);
+      if (/^(?:hk\d{5}|gb_[a-z][a-z0-9_]{0,7}|ix_[a-z0-9]{2,10}|ft_[a-z0-9]{2,10})$/.test(rawc)) {
+        if ((rawc.startsWith('ix_') || rawc.startsWith('ft_')) && !IDX_META[rawc]) {
+          return json({ ok: false, code: 'BAD_SYM', error: '没有这个指数或期货' });
+        }
+        return serveMin(ctx, rawc);
+      }
       const mm = /^(sh|sz|bj)?(\d{5,6})$/.exec(rawc);
       if (!mm) return json({ ok: false, error: 'code 非法' });
       return serveMin(ctx, (mm[1] || '') + mm[2]);

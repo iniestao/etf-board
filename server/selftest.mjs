@@ -660,10 +660,13 @@ async function runContracts(base, pass) {
     }
     const qr = await rawRequest(base, '/api/sq?code=' + hk, { cookie, timeout: 20000 });
     const qj = qr.json();
-    (qj && qj.ok && qj.px > 0 && qj.pre > 0 && qj.amt > 0 && qj.pre !== qj.px)
-      ? ok('/api/sq ' + hk + '：' + qj.name + ' 现价 ' + qj.px + ' / 昨收 ' + qj.pre
-        + ' / 额 ' + (qj.amt / 1e8).toFixed(2) + ' 亿')
-      : bad('/api/sq ' + hk + ' 不对：' + String(qr.text || '').slice(0, 120));
+    /* 东财那条并发一高就回空包，此时走腾讯兜底：现价/昨收/涨跌都在，但成交额、
+       名称、今日高低四项那条串没有，会置 0。所以只卡「价格两件套」是硬要求，
+       其余三项缺了只记一行说明，不判失败——否则每晚东财抽几次都会误报。 */
+    if (qj && qj.ok && qj.px > 0 && qj.pre > 0 && qj.pre !== qj.px) {
+      ok('/api/sq ' + hk + '：' + (qj.name || '（兜底源无名）') + ' 现价 ' + qj.px + ' / 昨收 ' + qj.pre
+        + (qj.amt > 0 ? ' / 额 ' + (qj.amt / 1e8).toFixed(2) + ' 亿' : ' / 额 —（东财空包，走腾讯兜底）'));
+    } else bad('/api/sq ' + hk + ' 不对：' + String(qr.text || '').slice(0, 120));
   }
 
   /* PCF 每日预热：这是「盘中不现场拉清单」的前提，所以至少得证明两件事——
@@ -775,44 +778,36 @@ async function runContracts(base, pass) {
       else ok('/api/overnight 费城半导体的三源此刻都不可达（出口受限，跳过判定）');
     }
 
-    /* 费半点开的分时/日线是另一套源（CNBC）：东财 251 号段不给分时，腾讯也没
-       这个代码。上面那条绿着只说明「卡片有数」，点开还是可能一片空白——用户
-       看到的是「这个指数点不开」，和「卡片少一格」是两个不同的故障。 */
-    const mor = await rawRequest(base, '/api/ovmin?sid=251.SOX', { cookie });
+    /* 费半点开走的是个股视图那一套（/api/min + /api/stkhist），不再是 ovmin/ovk。
+       验三件事：分时能出、昨收对得上卡片、时间轴真被转成了美东。 */
+    const mor = await rawRequest(base, '/api/min?code=ix_sox', { cookie });
     const mj = mor.json();
     const mpts = (mj && mj.pts) || [];
     if (mj && mj.ok && mpts.length >= 60 && mj.pre > 0) {
       const pct = (mpts[mpts.length - 1][1] / mj.pre - 1) * 100;
-      ok('/api/ovmin 费半分时 ' + mpts.length + ' 点 · 昨收 ' + mj.pre.toFixed(2)
-        + ' · 末点 ' + pct.toFixed(2) + '% · 源 ' + (mj.src || '-'));
-      /* 昨收必须能和末点对上「卡片上那个涨跌幅」，否则整条线的基准是错的：
-         CNBC 的 previous_day_closing 对 .SOX 曾经原样返回当日收盘，
-         画出来整条贴着 0%，和卡片 −2.41% 打架。 */
+      ok('/api/min 费半分时 ' + mpts.length + ' 点 · 昨收 ' + mj.pre.toFixed(2)
+        + ' · 末点 ' + pct.toFixed(2) + '%');
+      /* 昨收必须能和末点对上卡片上那个涨跌幅。CNBC 的 previous_day_closing
+         对 .SOX 曾经原样返回当日收盘，画出来整条贴 0%，和卡片 −2.41% 打架。 */
       if (sox && sox.p > 0 && Math.abs(pct - sox.chg) > 0.5) {
-        bad('/api/ovmin 费半的昨收基准不对：末点 ' + pct.toFixed(2)
+        bad('/api/min 费半的昨收基准不对：末点 ' + pct.toFixed(2)
           + '%，卡片 ' + sox.chg.toFixed(2) + '%');
       }
-    } else bad('/api/ovmin 费半分时异常：' + mor.status + ' ' + mor.body.slice(0, 60));
+      /* 时间轴必须是美东：东财 trends2 给的是北京标签（22:30 起），服务端按
+         IDX_META 的时区转。漏转的话首点会落在 22:30，图上就成了「凌晨开盘」。 */
+      const h0 = parseInt(mpts[0][0].slice(0, 2), 10);
+      if (h0 !== 9) bad('/api/min 费半首点 ' + mpts[0][0] + '，不是美东 09:30（时区没转）');
+    } else bad('/api/min 费半分时异常：' + mor.status + ' ' + String(mor.body || '').slice(0, 60));
 
-    const kor = await rawRequest(base, '/api/ovk?sid=251.SOX&n=60', { cookie });
-    const kj = kor.json();
-    const kbar = (kj && kj.bars) || [];
-    if (kj && kj.ok && kbar.length >= 20) {
-      const lastK = kbar[kbar.length - 1];
-      ok('/api/ovk 费半日线 ' + kbar.length + ' 根 · ' + kbar[0][0] + ' → ' + lastK[0]
-        + ' · 源 ' + (kj.src || '-'));
-      /* 末根不能是「还没开盘的今天」。盘前的分钟 bar 聚出来的蜡烛，开高低是
-         上一交易日下午加今天盘前拼的、收是昨天的收盘价——四个数来自两个交易日，
-         OHLC 关系还全部合法，只看蜡烛根本发现不了。北京时间 22 点前美股一定
-         没开盘（冬令时 22:30、夏令时 21:30），所以够用。 */
-      const bjNow = new Date(Date.now() + 8 * 3600e3);
-      if (lastK[0] === bjNow.toISOString().slice(0, 10) && bjNow.getUTCHours() < 22) {
-        bad('/api/ovk 费半日线多出一根今日蜡烛（此刻美股还没开盘）：' + lastK.join(' '));
-      }
-      if (!(lastK[2] >= lastK[4] && lastK[3] <= lastK[4] && lastK[2] >= lastK[1])) {
-        bad('/api/ovk 费半末根 OHLC 不自洽：' + lastK.join(' '));
-      }
-    } else bad('/api/ovk 费半日线异常：' + kor.status + ' ' + kor.body.slice(0, 60));
+    const hx = await rawRequest(base, '/api/stkhist?code=ix_sox', { cookie });
+    const hct = String((hx.headers && hx.headers['content-type']) || '');
+    if (hx.status === 200 && hct.indexOf('json') < 0) {
+      const hdv = new DataView(hx.body.buffer, hx.body.byteOffset, hx.body.byteLength);
+      hdv.getUint32(0, false) === 0x45544831
+        ? ok('/api/stkhist 费半日线 ETH1 ' + hx.body.length + ' 字节')
+        : bad('/api/stkhist 费半 magic 不是 ETH1');
+    } else bad('/api/stkhist 费半日线异常：' + hx.status + ' ' + String(hx.text || '').slice(0, 60));
+
     if (nFut === 0) bad('/api/overnight 期货全空（东财+新浪两条都挂了，只影响期货行不影响主数据）');
     /* 亚太 6 只里只有 KOSPI 是单源：腾讯对新浪那套外盘代码一律 pv_none_match，
        新浪 int_kospi 是空壳，能在东财之外给韩国指数报价的源没找到。所以判据拆开：
@@ -822,36 +817,29 @@ async function runContracts(base, pass) {
     else if (nAsia < 6) console.log('  · 亚太 5 只：韩国 KOSPI 只有东财一个源，这轮没取到');
   } else bad('/api/overnight 失败：' + r.text.slice(0, 160));
 
-  // 分时代理：secid 白名单 + 最近一个完整时段
-  //
-  // 主用例用上证而不是日经：上证东财和腾讯都覆盖，能稳定回答「这条链路活着吗」。
-  // 日经只有东财一个源（腾讯没有日经代码，新浪外盘分时接口 404），东财整段抽风
-  // 时它会红，红得还不是代码的问题——降级成下面那条信息项。
-  r = await rawRequest(base, '/api/ovmin?sid=1.000001', { cookie });
-  const ovm = r.json();
-  if (ovm && ovm.ok) {
-    ok('/api/ovmin 上证分时 ' + (ovm.pts || []).length + ' 点（' + ((ovm.pts || [['']])[0][0] || '') + ' 起）· 昨收 ' + ovm.pre
-      + (ovm.src ? ' · 源 ' + ovm.src : ''));
-    // 阈值不能写死 50：早八点半跑自检时集合竞价刚结束，只有个位数点。
-    // 10 点 = 已交易满 10 分钟，够区分「接口坏了」和「刚开盘」
-    if (!ovm.pts || ovm.pts.length < 10) bad('/api/ovmin 分时点数过少');
-    // 左轴涨跌幅要靠这个数当 0 轴，缺了就只能退回开盘价，和卡片上的涨跌幅对不上
-    if (!(ovm.pre > 0)) bad('/api/ovmin 没带 pre（昨收），纵轴涨跌幅会退回「本时段开盘」口径');
-    else {
-      const fp = ovm.pts[0][1];
-      if (Math.abs(ovm.pre / fp - 1) > 0.25) bad('/api/ovmin pre 与首点偏离超过 25%，像是拿错了字段');
-    }
-  } else bad('/api/ovmin 失败：' + r.text.slice(0, 160));
-  // 信息项（不计入通过率）：日经只有一个源，挂了不代表接口有问题
-  r = await rawRequest(base, '/api/ovmin?sid=100.N225', { cookie });
+  // 指数分时走同一条 /api/min（A 股指数与 A 股个股共用一套时段与槽位）
+  r = await rawRequest(base, '/api/min?code=ix_sh', { cookie });
   {
-    const jp = r.json();
-    if (jp && jp.ok) console.log('  · 日经分时 ' + (jp.pts || []).length + ' 点');
-    else console.log('  · 日经分时不可用（该市场只有东财一个源）');
+    const sj = r.json();
+    if (sj && sj.ok) {
+      const sp = sj.pts || [];
+      ok('/api/min 上证分时 ' + sp.length + ' 点（' + ((sp[0] || [''])[0] || '') + ' 起）· 昨收 ' + sj.pre);
+      if (sp.length < 10) bad('/api/min 上证分时点数过少');
+      // 左轴涨跌幅要靠这个数当 0 轴，缺了就只能退回开盘价，和卡片上的涨跌幅对不上
+      if (!(sj.pre > 0)) bad('/api/min 上证没带 pre（昨收），纵轴涨跌幅会退回「本时段开盘」口径');
+    } else bad('/api/min 上证分时失败：' + r.text.slice(0, 160));
   }
-  // 白名单负例：A 股「个股」仍必须拒绝（指数已放行给亚太行，个股走 K 线面板）
-  r = await rawRequest(base, '/api/ovmin?sid=1.600519', { cookie });
-  if (r.status === 200 && r.json().ok) bad('/api/ovmin 白名单失效：A 股个股 secid 竟然放行了');
+  // 期货：横轴由前端按点等距铺开，服务端只管给点 + 昨收
+  r = await rawRequest(base, '/api/min?code=ft_nq', { cookie });
+  {
+    const fj = r.json();
+    if (fj && fj.ok) ok('/api/min 纳指期货 ' + (fj.pts || []).length + ' 点 · 昨收 ' + fj.pre);
+    else bad('/api/min 纳指期货失败：' + r.text.slice(0, 120));
+  }
+  // 负例：没登记的 ix_ 必须拒绝，否则前端拿着拼错的代码一路打到上游
+  r = await rawRequest(base, '/api/min?code=ix_nope', { cookie });
+  if (r.status === 200 && r.json().ok) bad('/api/min 对未登记的 ix_ 代码竟然放行');
+  else ok('/api/min 拒绝未登记指数代码');
 
   /* 赛道成分股（美股个股）能不能点开，取决于两件事同时成立：
      ① 前端 ON_USID 把每只代码映射成了东财 secid（猜错前缀 = 上游 200 空体）；
@@ -878,37 +866,36 @@ async function runContracts(base, pass) {
     }
   }
   // 接口正例：挑一只 105、一只 106（市场号不同，别只测一边）
-  for (const [sid, nm] of [['105.NVDA', '英伟达'], ['106.TSM', '台积电']]) {
-    r = await rawRequest(base, '/api/ovmin?sid=' + sid, { cookie });
+  for (const [sym, nm] of [['gb_nvda', '英伟达'], ['gb_tsm', '台积电']]) {
+    r = await rawRequest(base, '/api/min?code=' + sym, { cookie });
     const m1 = r.json();
-    if (m1 && m1.ok) ok('/api/ovmin ' + nm + ' 分时 ' + (m1.pts || []).length + ' 点 · 昨收 ' + m1.pre);
-    else { bad('/api/ovmin ' + nm + ' 失败：' + r.text.slice(0, 140)); continue; }
-    if (!(m1.pre > 0)) bad('/api/ovmin ' + nm + ' 没带 pre');
-    r = await rawRequest(base, '/api/ovk?sid=' + sid + '&n=160', { cookie });
-    const k1 = r.json();
-    if (k1 && k1.ok) {
-      const bs = k1.bars || [];
-      ok('/api/ovk ' + nm + ' 日线 ' + bs.length + ' 根 · ' + (bs[0] || [''])[0] + ' → ' + (bs[bs.length - 1] || [''])[0]);
-      if (bs.length < 60) bad('/api/ovk ' + nm + ' 日线太短（' + bs.length + '）');
-      // 美股最后一根必须是「最近一个已收盘交易日」，不能是空的或未来
-      const lastD = (bs[bs.length - 1] || [''])[0];
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(lastD)) bad('/api/ovk ' + nm + ' 末根日期格式不对：' + lastD);
-    } else bad('/api/ovk ' + nm + ' 失败：' + r.text.slice(0, 140));
+    if (m1 && m1.ok) ok('/api/min ' + nm + ' 分时 ' + (m1.pts || []).length + ' 点 · 昨收 ' + m1.pre);
+    else { bad('/api/min ' + nm + ' 失败：' + r.text.slice(0, 140)); continue; }
+    if (!(m1.pre > 0)) bad('/api/min ' + nm + ' 没带 pre');
+    const hr2 = await rawRequest(base, '/api/stkhist?code=' + sym, { cookie });
+    const ct2 = String((hr2.headers && hr2.headers['content-type']) || '');
+    if (hr2.status === 200 && ct2.indexOf('json') < 0) {
+      const dv2 = new DataView(hr2.body.buffer, hr2.body.byteOffset, hr2.body.byteLength);
+      const hl2 = dv2.getUint32(4, true);
+      const hd2 = JSON.parse(Buffer.from(hr2.body.slice(8, 8 + hl2)).toString());
+      ok('/api/stkhist ' + nm + ' 日线 ' + hd2.n + ' 根 · 截至 ' + hd2.end);
+      if (!(hd2.n >= 60)) bad('/api/stkhist ' + nm + ' 日线太短（' + hd2.n + '）');
+    } else bad('/api/stkhist ' + nm + ' 失败：' + hr2.status + ' ' + String(hr2.text || '').slice(0, 140));
   }
 
-  /* 日经/韩国日线只靠 CNBC 一家（腾讯没这两个代码、新浪外盘日线不认它们），
+  /* 日经/韩国：日线与分时都只有东财一家（腾讯没这两个代码、新浪外盘日线不认）。
      回归时最容易静默失败——上一次就是分时补好了、日线漏着，点「K 线」直接
-     报「上游取不到」。这里钉死「根数够 + 末根有收盘价」。 */
-  for (const [sid, nm] of [['100.N225', '日经225'], ['100.KS11', '韩国KOSPI']]) {
-    r = await rawRequest(base, '/api/ovk?sid=' + sid + '&n=160', { cookie });
-    const kd = r.json();
-    if (kd && kd.ok) {
-      const bs = kd.bars || [];
-      const lastB = bs[bs.length - 1] || [];
-      ok('/api/ovk ' + nm + ' 日线 ' + bs.length + ' 根 · ' + (bs[0] || [''])[0] + ' → ' + (lastB[0] || ''));
-      if (bs.length < 60) bad('/api/ovk ' + nm + ' 日线太短（' + bs.length + '）');
-      if (!(lastB[4] > 0)) bad('/api/ovk ' + nm + ' 末根收盘价为空，像是聚合出错');
-    } else bad('/api/ovk ' + nm + ' 失败：' + r.text.slice(0, 140));
+     报「上游取不到」。这里钉死「根数够」。 */
+  for (const [sym, nm] of [['ix_n225', '日经225'], ['ix_ks11', '韩国KOSPI']]) {
+    const kr = await rawRequest(base, '/api/stkhist?code=' + sym, { cookie });
+    const kct = String((kr.headers && kr.headers['content-type']) || '');
+    if (kr.status === 200 && kct.indexOf('json') < 0) {
+      const kdv = new DataView(kr.body.buffer, kr.body.byteOffset, kr.body.byteLength);
+      const khl = kdv.getUint32(4, true);
+      const khd = JSON.parse(Buffer.from(kr.body.slice(8, 8 + khl)).toString());
+      ok('/api/stkhist ' + nm + ' ' + khd.n + ' 根 · 截至 ' + khd.end);
+      if (!(khd.n >= 60)) bad('/api/stkhist ' + nm + ' 太短（' + khd.n + '）');
+    } else bad('/api/stkhist ' + nm + ' 失败：' + kr.status + ' ' + String(kr.text || '').slice(0, 100));
   }
 
   // 期指基差：口径对不对，只能靠恒等式核对——基差 = 期货 − 现货，年化 = 基差率×365/天数

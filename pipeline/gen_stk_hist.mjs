@@ -34,6 +34,28 @@ const GAP = 60;                // 实测 0 间隔会有 4% 的 UND_ERR_SOCKET，
 const SINA_UA = { 'User-Agent': 'Mozilla/5.0', Referer: 'https://finance.sina.com.cn/' };
 const TX_UA = { 'User-Agent': 'Mozilla/5.0', Referer: 'https://gu.qq.com/' };
 
+/* 指数与期货不按市场号枚举（没有 105./106. 那一套规则），直接一张表。
+   两类共 14 个，覆盖隔夜顶部四个美股指数、亚太那张卡上的六个、以及四个外盘期货。
+   东财对这两类要 fqt=0——指数没有分红送股，期货是连续合约，谈复权没有意义，
+   传 1 只会被忽略或返回空。 */
+const IDX_SECID = {
+  ix_ndx: '100.NDX100', ix_spx: '100.SPX', ix_dji: '100.DJIA', ix_sox: '251.SOX',
+  ix_sh: '1.000001', ix_kc50: '1.000688', ix_cyb: '0.399006',
+  ix_hstech: '124.HSTECH', ix_n225: '100.N225', ix_ks11: '100.KS11',
+  ft_nq: '103.NQ00Y', ft_cn: '104.CN00Y', ft_gc: '101.GC00Y', ft_cl: '102.CL00Y',
+};
+const IDX_NAME = {
+  ix_ndx: '纳斯达克100', ix_spx: '标普500', ix_dji: '道琼斯', ix_sox: '费城半导体',
+  ix_sh: '上证指数', ix_kc50: '科创50', ix_cyb: '创业板指',
+  ix_hstech: '恒生科技', ix_n225: '日经225', ix_ks11: '韩国KOSPI',
+  ft_nq: '小型纳指连续', ft_cn: 'A50期指连续', ft_gc: 'COMEX黄金', ft_cl: 'NYMEX原油',
+};
+
+/* 隔夜/亚太清单里出现、但跨境 ETF 成分里没有的美股。台积电、阿里这种，A 股
+   投资者看的往往是港股本体，可隔夜面板摆的是 ADR；缺了这几只，点「台积电」
+   就是「该股日线还没生成」。2026-11-29 比对 45 只隔夜美股与实际清单，差这 10 只。 */
+const EXTRA_US = ['tsm', 'baba', 'bidu', 'jd', 'ntes', 'azn', 'nvo', 'fn', 'snow', 'tln'];
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /* ---------------------------------------------------------------- 清单 */
@@ -130,6 +152,7 @@ async function holdSyms(base) {
 
 /* ---------------------------------------------------------------- 行情 */
 function secids(sym) {
+  if (IDX_SECID[sym]) return [IDX_SECID[sym]];
   if (sym.startsWith('sh')) return ['1.' + sym.slice(2)];
   if (sym.startsWith('sz')) return ['0.' + sym.slice(2)];
   if (sym.startsWith('bj')) return ['0.' + sym.slice(2)];
@@ -146,9 +169,11 @@ function secids(sym) {
 
 /* 东财：日期,开,收,高,低,量,额,振幅,涨跌幅,涨跌额,换手 */
 async function fromEastmoney(sym) {
+  /* 指数/期货 fqt=0：没有复权概念，传 1 会拿到空包 */
+  const fqt = IDX_SECID[sym] ? 0 : 1;
   for (const sid of secids(sym)) {
     const u = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + sid
-      + '&klt=101&fqt=1&lmt=' + BARS + '&end=20500101'
+      + '&klt=101&fqt=' + fqt + '&lmt=' + BARS + '&end=20500101'
       + '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61';
     const r = await fetch(u, { headers: SINA_UA, signal: AbortSignal.timeout(12000) });
     if (!r.ok) continue;
@@ -196,6 +221,10 @@ async function fromSina(sym) {
 
 /** A 股的量从「手」换成「股」，与 ETF bin 口径一致 */
 function toShares(sym, bars) {
+  /* 指数和期货的量本来就是原值（指数是股、期货是手），没有 ×100 这回事。
+     顺手把「量恒为 0」的标的（东财对纳指期货、日经指数不给量）原样留着，
+     副图会空一条，但价格和指标不受影响。 */
+  if (IDX_SECID[sym]) return bars;
   if (!/^(sh|sz|bj)/.test(sym)) return bars;
   return bars.map((b) => [b[0], b[1], b[2], b[3], b[4], b[5] * 100, b[6]]);
 }
@@ -204,9 +233,14 @@ async function grab(sym) {
   /* 东财偶发空包（同一只票连打三次，第一次空、二三两次正常），不是个别标的
      的问题：2026-11-28 抽样 20 只美股，单次成功率 100%，但并发跑到 8 的时候
      空包率能到 5~10%。所以主源给 3 次机会、退避拉长；腾讯/新浪只是兜底，
-     各 1 次就够，省得一只烂票拖住整个队列。 */
+     各 1 次就够，省得一只烂票拖住整个队列。
+
+     指数/期货多给两次：这两类走的是东财另一组后端，连接级失败（ECONNRESET /
+     空回）比股票密。实测 14 个里 0.399006 第 3 次才通、104.CN00Y 第 2 次才通，
+     按 3 次给会每天随机掉一两个，掉了又不会报错——只是那只的日线悄悄停在昨天。 */
+  const idx = !!IDX_SECID[sym];
   const tries = [
-    { f: () => fromEastmoney(sym), n: 3, gap: 300 },
+    { f: () => fromEastmoney(sym), n: idx ? 5 : 3, gap: 300 },
     { f: () => fromTencent(sym), n: 1, gap: 0 },
     { f: () => fromSina(sym), n: 1, gap: 0 },
   ];
@@ -238,9 +272,24 @@ async function main() {
       a.push(x);
     }
     const u = { a, gen: new Date().toISOString().slice(0, 10) };
+    /* 指数/期货是写死的 14 个，不依赖任何外部接口，每次重建都照写一遍 */
+    u.ix = Object.keys(IDX_SECID).filter((k) => !k.startsWith('ft_'))
+      .map((s) => ({ s, n: IDX_NAME[s] }));
+    u.ft = Object.keys(IDX_SECID).filter((k) => k.startsWith('ft_'))
+      .map((s) => ({ s, n: IDX_NAME[s] }));
     if (ARGV.includes('--hk-us')) {
       const base = process.env.STK_BASE || 'https://etf-board.iniestao.workers.dev';
       const { hk, us } = await holdSyms(base);
+      /* 补上隔夜清单里有、跨境 ETF 成分里没有的那几只 */
+      const have = new Set(us.map((x) => x.s));
+      let added = 0;
+      for (const c of EXTRA_US) {
+        const s = 'gb_' + c;
+        if (have.has(s)) continue;
+        us.push({ s, n: c.toUpperCase() });
+        added++;
+      }
+      if (added) console.log('  补隔夜缺口美股', added, '只');
       u.hk = hk; u.us = us;
       console.log('  港股', hk.length, '只 / 美股', us.length, '只');
     } else if (existsSync(UNIVERSE)) {
@@ -253,7 +302,8 @@ async function main() {
     }
     writeFileSync(UNIVERSE, JSON.stringify(u));
     console.log('写入', UNIVERSE, 'A股', a.length, '合计',
-      ((u.a || []).length + (u.hk || []).length + (u.us || []).length), '只');
+      ((u.a || []).length + (u.hk || []).length + (u.us || []).length
+        + (u.ix || []).length + (u.ft || []).length), '只');
     return;
   }
 
@@ -266,7 +316,8 @@ async function main() {
   } else {
     if (!existsSync(UNIVERSE)) throw new Error('缺 ' + UNIVERSE + '，先跑 --universe');
     const u = JSON.parse(readFileSync(UNIVERSE, 'utf8'));
-    list = [...(u.a || []), ...(u.hk || []), ...(u.us || [])];
+    list = [...(u.a || []), ...(u.hk || []), ...(u.us || []),
+      ...(u.ix || []), ...(u.ft || [])];
   }
   const limAt = ARGV.indexOf('--limit');
   if (limAt >= 0) list = list.slice(0, +ARGV[limAt + 1] || 300);

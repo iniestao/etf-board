@@ -1283,29 +1283,20 @@ align-items:center;justify-content:center;padding:18px}
    不给边框、只用虚下划线提示可点——加了边框会把这行撑成两行。 */
 .ondet .ous span.ovclk{cursor:pointer;border-bottom:1px dotted transparent}
 .ondet .ous span.ovclk:hover{border-bottom-color:var(--txt3)}
-#ovMask,#shMask{position:fixed;inset:0;background:rgba(23,28,38,.42);z-index:80;display:none;
+#shMask{position:fixed;inset:0;background:rgba(23,28,38,.42);z-index:80;display:none;
 align-items:center;justify-content:center;padding:18px}
-#ovMask.on,#shMask.on{display:flex}
+#shMask.on{display:flex}
 /* 弹窗里的两张图（分时/日线）都能悬停读数，光标给 crosshair 提示「这里能指」。
    touch-action:pan-y 让手机竖着滑还是滚页面，横着拖才落到图上——不设的话
    手指一碰图就被图表吃掉，弹窗再也滚不动。 */
-#ovBody svg{display:block;width:100%;height:auto;cursor:crosshair;touch-action:pan-y}
 .ovmeta{display:flex;gap:8px 16px;flex-wrap:wrap;font-size:var(--fs-xs);color:var(--txt2);
 margin-top:6px;padding-top:6px;border-top:1px dashed var(--line)}
-#ovBody .ovretry{margin-top:2px;font-size:var(--fs-xs);padding:3px 11px;border:1px solid var(--line);
-border-radius:6px;background:var(--bg2);color:var(--txt2);cursor:pointer;font-family:inherit}
-#ovBody .ovretry:hover{border-color:var(--txt3);color:var(--txt)}
 /* 「↑↓ 缩放」跟在统计行末尾，颜色再淡一档——它是提示，不是数据。
    不设 margin-left:auto：那个会把整行撑到溢出（iobox 是 overflow:hidden，
    最后一个字会被直接切掉），宁可让它自然换行。 */
 .ovmeta .ovzoom{color:var(--txt3);white-space:nowrap}
-.ovma i{display:inline-block;width:8px;height:2px;border-radius:1px;margin-right:4px;
-vertical-align:middle;position:relative;top:-1px}
 /* 分时 / K 线 切换。和别处的 .mtabs 同一套手感，但这里塞在标题栏右边，
    所以不占一整行、也不带下边框 */
-.ovtabs{display:inline-flex;gap:2px;margin-left:auto;padding:1px;border:1px solid var(--line);border-radius:6px}
-.ovtab{font-size:var(--fs-xs);line-height:16px;padding:2px 9px;border-radius:5px;cursor:pointer;color:var(--txt3);user-select:none}
-.ovtab.on{background:var(--line);color:var(--txt)}
 
 /* 份额（净申赎）列。数字等宽，正负一眼扫得出来；上标「合」表示这一行是
    同指数多只的合计——不加标记的话，去重行和展开行长得一样，很容易看错。 */
@@ -2206,15 +2197,6 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
     <div class="iohd"><b id="indTitle">行业成分股</b><span class="n" id="indSub" style="font-size:11.5px;color:var(--txt3)"></span>
       <button class="hx" id="indClose" title="关闭 (Esc)">×</button></div>
     <div class="iobody" id="indBody"><div class="iotip">读取中…</div></div>
-  </div>
-</div>
-
-<div id="ovMask">
-  <div class="iobox" style="max-width:760px">
-    <div class="iohd"><b id="ovTitle">分时</b><span class="n" id="ovSub" style="font-size:11.5px;color:var(--txt3)"></span>
-      <span class="ovtabs" id="ovTabs"><span class="ovtab on" data-ovt="min">分时</span><span class="ovtab" data-ovt="k">K 线</span></span>
-      <button class="hx" id="ovClose" title="关闭 (Esc)">×</button></div>
-    <div class="iobody" id="ovBody"><div class="iotip">读取中…</div></div>
   </div>
 </div>
 
@@ -5044,7 +5026,7 @@ function shFoot(v, d, lag){
 }
 
 function shSvg(vals, dates, cv){
-  /* 宽度跟窗口走，理由同 ovChartSvg：svg 是 width:100% 缩放的，写死 880 在
+  /* 宽度跟窗口走：svg 是 width:100% 缩放的，写死 880 在
      手机上 250 根柱子会糊成一片色块，写 1:1 出图反而能一根根数出来。 */
   var W = Math.max(320, Math.min(720, (window.innerWidth || 900) - 76));
   var H = 200, ml = 52, mr = 10, mt = 16, mb = 22;
@@ -7398,7 +7380,44 @@ var STK_FIELDS = ['open','high','low','close','volume','amount','adj_ratio','ma2
   'rsi14','macd_dif','macd_dea','boll_up','boll_low','atr14','hvol20','vol_ratio5'];
 /* 哪些成分行可以点：A 股（含北交所）+ 港股 + 美股。港美第二批接进来后
    三地的日 K 都走同一份 STK1 基线包，只是横轴格数和分时源不同。 */
-var STK_PTR_RE = /^(sh|sz|bj)\\d{6}$|^hk\\d{5}$|^gb_[a-z][a-z0-9_]{0,7}$/;
+var STK_PTR_RE = /^(sh|sz|bj)\\d{6}$|^hk\\d{5}$|^gb_[a-z][a-z0-9_]{0,7}$|^ix_[a-z0-9]{2,10}$|^ft_[a-z0-9]{2,10}$/;
+
+/* 隔夜/亚太那些条目手上是东财 secid（100.NDX100、105.NVDA），个股视图只认
+   sym。这张表就是两套编号之间的桥：表里没有的再按市场号推（105/106/107 是
+   美股三个交易所，185/186 是德交所/欧交所）。推不出来就返回空串，chip 会
+   退化成不可点——总比点开一个空图好。 */
+var SID2SYM = {
+  '100.NDX100':'ix_ndx', '100.SPX':'ix_spx', '100.DJIA':'ix_dji', '251.SOX':'ix_sox',
+  '1.000001':'ix_sh', '1.000688':'ix_kc50', '0.399006':'ix_cyb',
+  '124.HSTECH':'ix_hstech', '100.N225':'ix_n225', '100.KS11':'ix_ks11',
+  '103.NQ00Y':'ft_nq', '104.CN00Y':'ft_cn', '101.GC00Y':'ft_gc', '102.CL00Y':'ft_cl'
+};
+function sidToSym(sid){
+  var s = String(sid || '');
+  if (SID2SYM[s]) return SID2SYM[s];
+  var us = /^(?:10[5-7]|18[5-6])\.([A-Z0-9_]+)$/.exec(s);
+  if (us) return 'gb_' + us[1].toLowerCase();
+  var hk = /^11[0-9]\.(\d{5})$/.exec(s);
+  if (hk) return 'hk' + hk[1];
+  return '';
+}
+
+/* 市场标签 + 本地交易时段。头部那行与分时说明共用一份，免得「美股（美东时间）」
+   和「美股 09:30–16:00（美东）」两种写法各写一遍、还写岔。 */
+function mktOf(sym){
+  var s = String(sym || '');
+  if (s.slice(0, 3) === 'ft_') return { tag: '期货', seg: '连续交易，横轴按实际时段铺开' };
+  if (s === 'ix_n225') return { tag: '日经225', seg: '09:00–11:30 / 12:30–15:30（东京时间）' };
+  if (s === 'ix_ks11') return { tag: '韩国KOSPI', seg: '09:00–15:30（首尔时间）' };
+  if (s === 'ix_hstech') return { tag: '恒生科技', seg: '09:30–12:00 / 13:00–16:00（香港时间）' };
+  if (s === 'ix_sh' || s === 'ix_kc50' || s === 'ix_cyb')
+    return { tag: 'A 股指数', seg: '09:30–11:30 / 13:00–15:00' };
+  if (s === 'ix_ndx' || s === 'ix_spx' || s === 'ix_dji' || s === 'ix_sox')
+    return { tag: '美股指数', seg: '09:30–16:00（美东时间）' };
+  if (s.slice(0, 3) === 'gb_') return { tag: '美股', seg: '09:30–16:00（美东时间）' };
+  if (s.slice(0, 2) === 'hk') return { tag: '港股', seg: '09:30–12:00 / 13:00–16:00（香港时间）' };
+  return { tag: 'A 股', seg: '09:30–11:30 / 13:00–15:00' };
+}
 
 /* STK1 增量行（[日期, 17 列]）→ 与 parseHist 同构的对象 */
 function stkRowHist(code, rows){
@@ -7440,6 +7459,9 @@ var StkView = {
     var mask = document.getElementById('histMask');
     /* 港股代码在东财/PCF 里是 '700' 这种短写，显示成 '00700' 才对得上行情软件 */
     if (/^hk/.test(o.sym || '')) o.code = String(o.code || '').replace(/^hk/i, '').padStart(5, '0');
+    /* 从隔夜/亚太进来只带 sym（没有 6 位代码）：H.code 得有个值，
+       否则下面 hDraw / 轮询的 H.code !== code 比对会拿 undefined 去比，静默不画。 */
+    if (!o.code) o.code = o.sym;
     if (H.view !== 'stk'){
       H.back = {
         code: H.code, name: H.name, mode: H.mode, range: H.range,
@@ -7454,22 +7476,26 @@ var StkView = {
     H.range = 0;                      // 个股默认看全部 500 根（约两年）
     hSetRange(0);                     // 顺手把「全部」档点亮，别让上次的 3M 留在高亮上
     document.getElementById('hName').textContent = o.name;
-    document.getElementById('hCode').textContent = o.code;
+    /* 指数/期货没有 6 位代码，ix_ndx 这种内部编号不该出现在界面上，留空 */
+    var codeTxt = o.code || o.sym || '';
+    if (codeTxt.slice(0, 3) === 'ix_' || codeTxt.slice(0, 3) === 'ft_') codeTxt = '';
+    document.getElementById('hCode').textContent = codeTxt;
     document.getElementById('hPx').textContent = (o.px > 0) ? fnum(o.px, 3) : '-';
     var ch = document.getElementById('hChg');
     if (o.chg == null || !isFinite(o.chg)){ ch.textContent = ''; ch.className = 'ch'; }
     else { ch.textContent = fpc(o.chg); ch.className = 'ch ' + cc(o.chg); }
     var ctx = document.getElementById('hStkCtx');
-    var mkt = /^hk/.test(o.sym || '') ? '港股'
-      : (/^gb_/.test(o.sym || '') ? '美股（美东时间）' : '');
+    var mi = mktOf(o.sym);
     if (o.etf){
-      ctx.innerHTML = (mkt ? '<span class="mkt">' + mkt + '</span>' : '')
+      ctx.innerHTML = '<span class="mkt">' + esc(mi.tag) + '</span>'
         + '<span>在 <b>' + esc(o.etf) + '</b> 里的权重 <b>'
         + (o.w == null ? '-' : o.w.toFixed(2) + '%') + '</b></span>'
         + '<span>今日贡献 <b>' + fpt(o.ctr) + '</b> 个百分点</span>';
     } else {
-      ctx.innerHTML = (mkt ? '<span class="mkt">' + mkt + '</span>' : '')
-        + '<span>' + esc(o.ctx || '') + '</span>';
+      /* 从隔夜/亚太/情绪点进来：只说清楚这是哪个市场、横轴按什么时段读 */
+      ctx.innerHTML = '<span class="mkt">' + esc(mi.tag) + '</span>'
+        + '<span>' + esc(mi.seg) + '</span>'
+        + (o.ctx ? '<span>' + esc(o.ctx) + '</span>' : '');
     }
     document.getElementById('hHoldBody').innerHTML = '';
     document.getElementById('hHoldHd').innerHTML = '';
@@ -7489,8 +7515,9 @@ var StkView = {
   back: function(){
     if (H.view !== 'stk') return;
     var b = H.back || { mode: 'hold', range: 0, scrollTop: 0 };
-    /* 从行业格子/情绪清单进来的：下面那层 #indMask 还开着，直接收掉弹窗就是「返回」 */
-    if (b.from === 'ind'){ closeHist(); return; }
+    /* 从行业格子/情绪清单/隔夜/亚太进来的：底下没有 ETF 弹窗可回，
+       直接收掉这一层就是「返回」——面板本身还在原处，滚动位置没动过。 */
+    if (b.from === 'ind' || b.from === 'ov'){ closeHist(); return; }
     H.view = 'etf'; H.stk = null;
     document.getElementById('histMask').classList.remove('stk');
     H.code = b.code; H.name = b.name;
@@ -7570,6 +7597,15 @@ function loadStkK(o, code){
         H.raw = d; H.d = d; H.ok = true; H.ext = false;
         hDraw(); hLegend(-1);
         document.getElementById('hNote').textContent = HK_ZOOM_TIP;
+        /* 指数/期货没有实时快照：头部用日 K 最后一根收盘顶上，涨幅对前一根 */
+        if (!(o.px > 0) && d.n > 1){
+          var lc = d.col.close[d.n - 1], pv2 = d.col.close[d.n - 2];
+          document.getElementById('hPx').textContent = fnum(lc, 3);
+          var ck = pv2 > 0 ? (lc / pv2 - 1) * 100 : null;
+          var ce = document.getElementById('hChg');
+          if (ck == null){ ce.textContent = ''; ce.className = 'ch'; }
+          else { ce.textContent = fpc(ck); ce.className = 'ch ' + cc(ck); }
+        }
         stkQuote(code, function(x){
           if (H.view !== 'stk' || H.code !== code) return;
           var p = +x.f2;
@@ -7776,7 +7812,8 @@ var MC = {
 };
 /* 市场时段：MIN_SEG 是 [开, 收] 的分钟数（首尾相接、午休不占格），
    MIN_SLOTS 是各段长度之和，MIN_TICKS 是横轴刻度。 */
-var MIN_MKT = 'a';                  // 'a' | 'hk' | 'us'，决定时段、格数和文案
+var MIN_MKT = 'a';                  // a / hk / us / jp / kr / ft，决定时段、格数和文案
+var MIN_FREE = false;               // 等距模式：期货 24 小时连续，没有固定开收盘
 var MIN_SEG = [[570, 690], [780, 900]];
 var MIN_SLOTS = 240;
 var MIN_TICKS = [[0, '09:30'], [60, '10:30'], [120, '11:30/13:00'], [180, '14:00'], [240, '15:00']];
@@ -7784,7 +7821,29 @@ var minTimer = null;
 
 /* 换市场时切横轴。sym 为空即 A 股（ETF 分时也走这条） */
 function minSetMarket(sym){
-  MIN_MKT = /^hk\\d{5}$/.test(sym || '') ? 'hk' : (/^gb_/.test(sym || '') ? 'us' : 'a');
+  var s0 = String(sym || '');
+  MIN_FREE = false;
+  /* 期货：24 小时连续、跨日，没有「开盘几分钟」这种基准，格数按点数走等距模式 */
+  if (s0.slice(0, 3) === 'ft_'){
+    MIN_MKT = 'ft'; MIN_FREE = true;
+    MIN_SEG = [[0, 1]]; MIN_SLOTS = 1; MIN_TICKS = [[0, '']];
+    return;
+  }
+  /* 东京 09:00–11:30 / 12:30–15:30（2024-11 起东证延长到 15:30，日经同步） */
+  if (s0 === 'ix_n225'){
+    MIN_MKT = 'jp'; MIN_SEG = [[540, 690], [750, 930]]; MIN_SLOTS = 330;
+    MIN_TICKS = [[0, '09:00'], [150, '11:30/12:30'], [240, '14:00'], [330, '15:30']];
+    return;
+  }
+  if (s0 === 'ix_ks11'){
+    MIN_MKT = 'kr'; MIN_SEG = [[540, 930]]; MIN_SLOTS = 390;
+    MIN_TICKS = [[0, '09:00'], [120, '11:00'], [210, '12:30'], [300, '14:00'], [390, '15:30']];
+    return;
+  }
+  var hkM = s0.slice(0, 2) === 'hk' || s0 === 'ix_hstech';
+  var usM = s0.slice(0, 3) === 'gb_' || s0 === 'ix_ndx' || s0 === 'ix_spx'
+    || s0 === 'ix_dji' || s0 === 'ix_sox';
+  MIN_MKT = hkM ? 'hk' : (usM ? 'us' : 'a');
   if (MIN_MKT === 'hk'){
     MIN_SEG = [[570, 720], [780, 960]];
     MIN_SLOTS = 330;
@@ -7813,6 +7872,13 @@ function minSlot(t){
   return MIN_SLOTS;
 }
 
+/* 槽位换算。定盘市场按时刻换格（10:30 永远在正中间，午休不占位）；
+   期货走等距模式，直接用点的序号。两者都收在这一处，画线、量柱、十字线
+   才不会各算各的。 */
+function slotOf(i, t){
+  return MIN_FREE ? i : minSlot(t);
+}
+
 function loadMin(code){
   // 横轴格数按市场换（A 240 / 港股 330 / 美股 390），换标的时先归位再画
   minSetMarket((H.view === 'stk' && H.stk) ? H.stk.sym : '');
@@ -7836,8 +7902,11 @@ function fetchMinOnce(code, first){
     var it = findItem(code);
     // 昨收优先取全市场快照（新浪 settlement，全天不变）；个股不在快照里，
     // 用 /api/quote 带回来的 f18；都拿不到才退回当天第一个价格当基准
+    /* 昨收按可靠度排：全市场快照（ETF）→ 服务端随分时给的 preClose（指数/期货
+       走这条，趋势接口本来就带）→ /api/quote 的 f18（A股/港美个股）→ 首点兜底 */
     var pre = (it && it.pc > 0) ? it.pc
-      : ((H.view === 'stk' && H.stk && H.stk.pre > 0) ? H.stk.pre : 0);
+      : (j.pre > 0 ? j.pre
+        : ((H.view === 'stk' && H.stk && H.stk.pre > 0) ? H.stk.pre : 0));
     var guess = !pre;
     if (!pre) pre = j.pts[0][1];
     H.m = { code:code, pre:pre, pts:j.pts, guess:guess, src:j.src };
@@ -7849,6 +7918,15 @@ function fetchMinOnce(code, first){
       var chEl = document.getElementById('hChg');
       chEl.textContent = fpc(it.chg);
       chEl.className = 'ch ' + cc(it.chg);
+    } else if (H.view === 'stk' && H.m.pts.length){
+      /* 指数/期货拿不到 /api/quote（那套只认 6 位股票代码），头部现价用分时
+         最后一点顶上；涨幅对 j.pre，两者同源，不会和图上 0 轴打架 */
+      var lp = H.m.pts[H.m.pts.length - 1][1];
+      document.getElementById('hPx').textContent = fnum(lp, 3);
+      var chEl2 = document.getElementById('hChg');
+      var cp2 = pre > 0 ? (lp / pre - 1) * 100 : null;
+      if (cp2 == null){ chEl2.textContent = ''; chEl2.className = 'ch'; }
+      else { chEl2.textContent = fpc(cp2); chEl2.className = 'ch ' + cc(cp2); }
     }
     hDraw();
     hLegend(-1);
@@ -7872,10 +7950,19 @@ function minNote(){
   if (!m) return '';
   var s = '共 ' + m.pts.length + ' 个分钟点，';
   // 美股那份分钟数据不带累计成交额，算不出 VWAP，先说清楚，别让人等一条不会出现的线
-  s += MIN_MKT === 'us' ? '该源不含成交额，不画均价线；' : '均价线是当日成交额加权（VWAP）；';
+  /* 腾讯那份美股数据没有成交额列，算不出 VWAP；东财指数那份自带均价，照画 */
+  s += (MIN_MKT === 'us' && m.pts.length && !m.pts.some(function (x) { return x[2] > 0; }))
+    ? '该源不含成交额，不画均价线；' : '均价线是当日成交额加权（VWAP）；';
   if (m.guess) s += '昨收未取到，基准用当日首个价格代替，涨跌幅仅供参考；';
+  if (MIN_MKT === 'ft'){
+    s += '期货一天连续二十多小时，横轴按点等距铺开，刻度是实际时刻。';
+    return s;
+  }
   s += '时段按 ' + (MIN_MKT === 'hk' ? '港股 09:30–12:00 / 13:00–16:00 '
-    : MIN_MKT === 'us' ? '美股 09:30–16:00（美东）' : 'A 股 09:30–11:30 / 13:00–15:00 ')
+    : MIN_MKT === 'us' ? '美股 09:30–16:00（美东）'
+    : MIN_MKT === 'jp' ? '日经 09:00–11:30 / 12:30–15:30（东京）'
+    : MIN_MKT === 'kr' ? '韩国 09:00–15:30（首尔）'
+    : 'A 股 09:30–11:30 / 13:00–15:00 ')
     + '留白，横轴刻度固定，方便和昨天同一时刻对比。';
   return s;
 }
@@ -7893,12 +7980,26 @@ function hDrawMin(){
   }
 
   var pts = m.pts, pre = m.pre, n = pts.length, i;
+  /* 等距模式：格数 = 点数-1，刻度取首/25%/中/75%/尾，标的是实际时刻。
+     期货一天 1156 个点，按 1440 固定格画会挤在左半边，按索引铺满才读得出来。 */
+  if (MIN_FREE){
+    MIN_SLOTS = Math.max(1, n - 1);
+    MIN_TICKS = [0, 0.25, 0.5, 0.75, 1].map(function (f) {
+      var q = Math.round(f * (n - 1));
+      return [q, pts[q][0]];
+    });
+  }
   var padL = 46, padR = 58, padT = 10, padB = 16;
   var plotW = Math.max(40, W - padL - padR);
   var bodyH = Ht - padT - padB;
-  var hV = Math.round(bodyH * 0.22);
-  var hP = bodyH - hV - 10;
-  var yP = padT, yV = padT + hP + 10;
+  /* 有些源不给分钟量：东财对指数只在个别点回累计值（211 个点里只有 2 个有数），
+     期货那份干脆全是 0。这时候把量区收掉、价格占满整块，比留一条空带子像样。 */
+  var volN = 0;
+  for (i = 0; i < n; i++) if (pts[i][3] > 0) volN++;
+  var showVol = volN >= n * 0.2;
+  var hV = showVol ? Math.round(bodyH * 0.22) : 0;
+  var hP = showVol ? bodyH - hV - 10 : bodyH;
+  var yP = padT, yV = showVol ? padT + hP + 10 : padT + hP;
 
   var dmax = 0, hi = -Infinity, lo = Infinity, vs = [];
   for (i = 0; i < n; i++){
@@ -7959,12 +8060,12 @@ function hDrawMin(){
 
   /* --- 分钟量 --- */
   var bw = Math.max(1, (plotW / (MIN_SLOTS + 1)) * 0.7);
-  for (i = 0; i < n; i++){
+  for (i = 0; showVol && i < n; i++){
     var v = pts[i][3];
     if (!(v > 0)) continue;
     var rise = i === 0 ? pts[i][1] >= pre : pts[i][1] >= pts[i - 1][1];
     ctx.fillStyle = rise ? MC.volUp : MC.volDn;
-    var y0 = yVol(v), x0 = xOf(minSlot(pts[i][0])) - bw / 2;
+    var y0 = yVol(v), x0 = xOf(slotOf(i, pts[i][0])) - bw / 2;
     ctx.fillRect(x0, y0, bw, Math.max(1, yV + hV - y0));
     if (v > vmax){
       ctx.fillStyle = 'rgba(255,255,255,.9)';
@@ -7979,9 +8080,9 @@ function hDrawMin(){
     ctx.save();
     ctx.beginPath(); ctx.rect(padL, yTop, plotW, Math.max(0, yBot - yTop)); ctx.clip();
     ctx.beginPath();
-    ctx.moveTo(xOf(minSlot(pts[0][0])), yb);
-    for (var q = 0; q < n; q++) ctx.lineTo(xOf(minSlot(pts[q][0])), yOf(pts[q][1]));
-    ctx.lineTo(xOf(minSlot(pts[n - 1][0])), yb);
+    ctx.moveTo(xOf(slotOf(0, pts[0][0])), yb);
+    for (var q = 0; q < n; q++) ctx.lineTo(xOf(slotOf(q, pts[q][0])), yOf(pts[q][1]));
+    ctx.lineTo(xOf(slotOf(n - 1, pts[n - 1][0])), yb);
     ctx.closePath();
     ctx.fillStyle = color;
     ctx.fill();
@@ -7996,7 +8097,7 @@ function hDrawMin(){
   ctx.beginPath();
   for (i = 0; i < n; i++){
     if (!(pts[i][2] > 0)) continue;
-    var ax = xOf(minSlot(pts[i][0])), ay = yOf(pts[i][2]);
+    var ax = xOf(slotOf(i, pts[i][0])), ay = yOf(pts[i][2]);
     if (!started){ ctx.moveTo(ax, ay); started = true; } else ctx.lineTo(ax, ay);
   }
   ctx.stroke();
@@ -8005,7 +8106,7 @@ function hDrawMin(){
   ctx.strokeStyle = MC.line; ctx.lineWidth = 1.6; ctx.lineJoin = 'round';
   ctx.beginPath();
   for (i = 0; i < n; i++){
-    var lx = xOf(minSlot(pts[i][0])), ly = yOf(pts[i][1]);
+    var lx = xOf(slotOf(i, pts[i][0])), ly = yOf(pts[i][1]);
     if (i === 0) ctx.moveTo(lx, ly); else ctx.lineTo(lx, ly);
   }
   ctx.stroke();
@@ -8015,7 +8116,7 @@ function hDrawMin(){
   var up = lastP >= pre;
   // 末端点往左收一格：15:00 那一点正好落在绘图区右边界，
   // 光晕会压到右侧的价格刻度上，看起来像刻度被涂花了
-  var xe = Math.min(xOf(minSlot(pts[n - 1][0])), padL + plotW - 2), ye = yOf(lastP);
+  var xe = Math.min(xOf(slotOf(n - 1, pts[n - 1][0])), padL + plotW - 2), ye = yOf(lastP);
   ctx.beginPath(); ctx.arc(xe, ye, 5, 0, Math.PI * 2);
   ctx.fillStyle = up ? 'rgba(217,58,58,.16)' : 'rgba(14,154,97,.16)';
   ctx.fill();
@@ -8035,7 +8136,7 @@ function hDrawMin(){
     ctx.fillText(marks[t][1], xOf(marks[t][0]), yV + hV + 4);
   }
 
-  H.mgeo = { padL:padL, plotW:plotW, yP:yP, hP:hP, yV:yV, hV:hV,
+  H.mgeo = { padL:padL, plotW:plotW, yP:yP, hP:hP, yV:yV, hV:hV, showVol:showVol,
              pmin:pmin, pmax:pmax, vmax:vmax, pre:pre, pts:pts };
 
   H.ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -8052,7 +8153,7 @@ function minIdxAt(x){
   var s = (x - g.padL) / g.plotW * MIN_SLOTS;
   var pts = g.pts, best = -1, bd = 1e9;
   for (var i = 0; i < pts.length; i++){
-    var d = Math.abs(minSlot(pts[i][0]) - s);
+    var d = Math.abs(slotOf(i, pts[i][0]) - s);
     if (d < bd){ bd = d; best = i; }
   }
   return best;
@@ -8070,7 +8171,7 @@ function hCrossMin(idx){
   ctx.drawImage(H.off, 0, 0, H.W, H.Ht);
 
   var pt = pts[idx];
-  var slot = minSlot(pt[0]);
+  var slot = slotOf(idx, pt[0]);
   var x = Math.round(g.padL + (slot / MIN_SLOTS) * g.plotW) + 0.5;
   var yTop = g.yP, yBot = g.yV + g.hV;
 
@@ -9014,10 +9115,6 @@ document.addEventListener('keydown', function(e){
   var t = e.target;
   if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
   var dir = e.key === 'ArrowUp' ? 'in' : 'out';
-  if (document.getElementById('ovMask').classList.contains('on')){
-    if (ovKZoom(dir)) e.preventDefault();
-    return;
-  }
   if (document.getElementById('histMask').classList.contains('on')){
     if (histKZoom(dir)) e.preventDefault();
   }
@@ -9029,7 +9126,6 @@ document.addEventListener('keydown', function(e){
   if (document.getElementById('trigMask').classList.contains('on')) { trigClose(); return; }
   if (document.getElementById('indMask').classList.contains('on')) { indClose(); return; }
   if (document.getElementById('shMask').classList.contains('on')) { document.getElementById('shMask').classList.remove('on'); return; }
-  if (document.getElementById('ovMask').classList.contains('on')) { ovClose(); return; }
   if (document.getElementById('rsMask').classList.contains('on')) { closeRs(); return; }
   if (H.view === 'stk' && document.getElementById('histMask').classList.contains('on')){
     StkView.back(); return;
@@ -9132,13 +9228,14 @@ function hSetRange(rng){
 /* ↑↓ 缩放详情 K 线。这里改的是 H.range（显示最近多少根），数据本来就全在
    内存里（H.d 是整段历史），所以缩放是纯重绘，不发请求、不重新解析。
    贴近全量时吸附到「全部」（0），免得出现 231 根里的 230 根这种半截数。 */
+var ZOOM_STEP = 1.35;
 function histKZoom(dir){
   if (!document.getElementById('histMask').classList.contains('on')) return false;
   if (H.mode !== 'k' || !H.d || !H.d.n) return false;
   var tot = H.d.n;
   var cur = (H.range > 0 && H.range < tot) ? H.range : 0;   // 0 = 全部
   var base = cur || tot;
-  var next = dir === 'in' ? base / OV_ZOOM_STEP : base * OV_ZOOM_STEP;
+  var next = dir === 'in' ? base / ZOOM_STEP : base * ZOOM_STEP;
   next = Math.max(20, Math.min(tot, Math.round(next)));
   if (next >= tot - 1) next = 0;
   if (next === cur) return true;        // 到头了也吃掉按键，别让背景滚
@@ -10755,14 +10852,19 @@ function bondLoad(){
 function onCls(v){ return v > 0.05 ? 'up' : (v < -0.05 ? 'down' : ''); }
 function onTxt(v){ return (v > 0 ? '+' : '') + v.toFixed(2) + '%'; }
 
-/** 可点分时的条目：名字 + 涨跌 + data-ovsid
+/** 可点进个股视图的条目：名字 + 涨跌 + data-stk（sym）。
  *  old=true 表示这一只是上一轮抓到的值（服务端只在这一只的源断掉时才这么标），
- *  压淡 + 单独说明，别让它跟旁边几条实时值长得一样。 */
+ *  压淡 + 单独说明，别让它跟旁边几条实时值长得一样。
+ *  映射不出 sym 的（新加的标的还没登记 secid）退化成纯文本，不挡住别的内容。 */
 function ovChip(n, chg, sid, old){
-  var tip = old ? '这一只是上次抓到的值，当前未刷新 · 点看分时 / 日线' : '点看分时 / 日线';
+  var sym = sidToSym(sid);
+  if (!sym) return '<span>' + esc(n) + ' <b class="' + onCls(chg) + '">' + onTxt(chg) + '</b></span>';
+  var tip = (old ? '这一只是上次抓到的值，当前未刷新 · ' : '') + '点看分时 / 日 K';
   var dir = onCls(chg);
-  return '<span class="ovclk' + (old ? ' old' : '') + (dir ? ' ' + dir : '') + '" data-ovsid="' + sid
-    + '" data-ovnm="' + esc(n) + '" title="' + tip + '">'
+  /* 用 data-sym 而不是 data-stk：情绪/行业表格的行也在用 data-stk 存 6 位代码，
+     两者混用的话一次点行会同时命中两条委托（一条拼 sym、一条直取 code）。 */
+  return '<span class="ovclk' + (old ? ' old' : '') + (dir ? ' ' + dir : '') + '" data-sym="' + sym
+    + '" data-symn="' + esc(n) + '" title="' + tip + '">'
     + esc(n) + ' <b class="' + onCls(chg) + '">' + onTxt(chg) + '</b></span>';
 }
 
@@ -10771,112 +10873,9 @@ function ovChip(n, chg, sid, old){
    只标价格的话，「涨了 2.1%」在图上占多少、是急拉还是缓抬，全得自己心算。 */
 /* 弹窗状态：看的是谁、哪一档。切 tab 不重新 open，只换数据源，
    这样标题和滚动位置都稳。 */
-var OV = null;
-
-function ovOpen(sid, nm){
-  // bars/win 一次打开内复用：切到分时再切回来，缩放过的窗口还在
-  OV = { sid: sid, nm: nm, mode: 'min', bars: null, win: 0 };
-  OVGEO = null;
-  document.getElementById('ovMask').classList.add('on');
-  ovHoverBind();
-  ovLoad();
-}
-
-/* 分时和 K 线共用一个弹窗。切档时旧请求可能后到，用 sid + mode 双重比对丢弃，
-   否则「先点 K 线再点分时」，晚到的 K 线会把分时图盖掉。 */
-function ovLoad(){
-  if (!OV) return;
-  var sid = OV.sid, nm = OV.nm, mode = OV.mode;
-  var body = document.getElementById('ovBody');
-  document.getElementById('ovTitle').textContent = nm;
-  /* 副标题只写两件事：这是谁、横轴是什么时间基准。东财给美股分时打的是
-     北京时间标签（22:30~05:00，冬令时），不标会被读成「早上开盘」。 */
-  var subBase = sid
-    + (mode === 'k' ? ' · 日线' : (needsBjTag(sid) ? ' · 分时（北京时间）' : ''));
-  document.getElementById('ovSub').textContent = subBase;
-  var els = document.getElementById('ovTabs').getElementsByClassName('ovtab');
-  for (var i=0;i<els.length;i++){
-    els[i].className = 'ovtab' + (els[i].getAttribute('data-ovt') === mode ? ' on' : '');
-  }
-  /* 同一次打开内切来切去，K 线数据不重取：分时↔K 线是看同一只标的的两面，
-     来回切一次就发一次 20KB 请求、还要等 200ms 空白，没必要。 */
-  if (mode === 'k' && OV.bars && OV.bars.length){
-    body.innerHTML = ovKlineHtml(OV.bars, OV.win);
-    return;
-  }
-  body.innerHTML = '<div class="iotip">读取中…</div>';
-  /* 一次要 300 根（服务端上限），但默认只显示 160——多要的这部分是留给
-     ↓ 缩放的余量，不然每按一次就得再发一次请求，200ms 的空窗里图会闪一下。 */
-  var url = mode === 'k'
-    ? '/api/ovk?sid=' + encodeURIComponent(sid) + '&n=300'
-    : '/api/ovmin?sid=' + encodeURIComponent(sid);
-  fetch(url).then(function(r){ return r.json(); })
-    .then(function(j){
-      if (!OV || OV.sid !== sid || OV.mode !== mode) return;
-      if (!j.ok) throw new Error(j.error || '无数据');
-      /* 副标题不写源名。四档源是内部实现：用户看到「源 CNBC」既无法核对，
-         也没法据此做任何动作，反而会把注意力从「这只标的现在什么位置」上
-         挪开。数据是否陈旧由 body 里那行时间说明承担，不开源名。 */
-      if (mode === 'k'){
-        OV.bars = j.bars || [];
-        if (!(OV.win > 0)) OV.win = Math.min(160, OV.bars.length);
-        body.innerHTML = ovKlineHtml(OV.bars, OV.win);
-      } else {
-        /* 所有源都挂的时候服务端会回放「上一次成功的那份」，并把 stale 标出来。
-           不标的话，横轴上的 22:30 看着就是昨晚，其实可能是两小时前抓的。
-           时间带日期：隔夜条目在早八点看的是昨晚的图，只给 HH:MM 会让
-           「8:05 抓的」和「昨晚 8:05 抓的」看起来完全一样。 */
-        var tip = '';
-        if (j.stale){
-          var d0 = new Date(j.ts || Date.now());
-          var pad = function(n){ return n < 10 ? '0' + n : '' + n; };
-          tip = '<div class="iotip" style="color:var(--txt3)">这张图是 '
-            + (d0.getMonth() + 1) + '-' + pad(d0.getDate())
-            + ' ' + pad(d0.getHours()) + ':' + pad(d0.getMinutes())
-            + ' 抓到的，之后没能刷新</div>';
-        }
-        body.innerHTML = tip + ovChartSvg(j.pts, j.pre);
-      }
-    })
-    .catch(function(e){
-      if (!OV || OV.sid !== sid || OV.mode !== mode) return;
-      /* 上游偶发空回，给一个能点的重试（按钮带 data-ovsid，走的是同一个
-         点击委托，等于把这次打开重做一遍） */
-      body.innerHTML = '<div class="iotip">' + (mode === 'k' ? 'K 线' : '分时')
-        + '读取失败：' + esc(e.message || e) + '</div>'
-        + '<button class="ovretry" data-ovsid="' + esc(sid) + '" data-ovnm="' + esc(nm) + '">重试</button>';
-    });
-}
-/* ↑↓ 缩放：改的是「显示最近多少根」，数据不重取。
-   方向按常见约定：↑ 放大（根数变少、蜡烛变宽），↓ 缩小（根数变多）。
-   返回 true 表示这个键归弹窗管，要拦掉页面滚动——弹窗开着时滚背景没有意义。 */
-var OV_ZOOM_STEP = 1.35;
-function ovKZoom(dir){
-  if (!OV || OV.mode !== 'k' || !OV.bars || OV.bars.length < 6) return false;
-  var total = OV.bars.length;
-  var win = (OV.win > 0) ? OV.win : total;
-  var next = dir === 'in' ? win / OV_ZOOM_STEP : win * OV_ZOOM_STEP;
-  next = Math.max(20, Math.min(total, Math.round(next)));
-  if (next === win) return true;          // 到头了也吃掉按键，别让背景滚
-  OV.win = next;
-  document.getElementById('ovBody').innerHTML = ovKlineHtml(OV.bars, next);
-  return true;
-}
-
-function ovClose(){ document.getElementById('ovMask').classList.remove('on'); }
-
-/* ---------- 行业成分股 ----------
-   卡片上「钱压在集成电路、电子元件、通信传输设备上」是三个名字，回答不了
-   「具体是哪几只票」。点进去看到名单 + 当日涨跌 + 成交额，才算落到能动手的层面。
-
-   数据按行业现拉（/api/ind 一次新浪批量，最多 224 只），不是从 /api/mkt 的
-   全 A 快照里切——后者要等「有人刚刷过全 A」，点哪个行业还得看时序。
-   30 秒桶缓存，和卡片上的集中度同频。 */
 var IND = null;          // 当前打开的那个行业（服务端原样返回）
-/* 情绪名单复用同一个弹层：SENTI_OPEN 是 'zt'/'zb'/'dt'，SENTI_LIST 是那一份
-   items。两者不会同时非空——indClose 会一起清掉，否则关掉行业再点涨停名单，
-   委托会按 IND 去找票，找到一个不存在的代码，表现为「点了没反应」。 */
 var SENTI_LIST = null, SENTI_OPEN = null;
+var SENTI_TITLE = { zt: '今日涨停', zb: '今日炸板', dt: '今日跌停' };
 
 function indOpen(name){
   var m = document.getElementById('indMask');
@@ -10943,77 +10942,28 @@ function indRender(){
   body.scrollTop = 0;
 }
 
-/* 个股卡：同一层里换内容，不叠第二个弹窗。返回按钮回到列表——
-   看行业时经常要连着点两三只，来回都关弹窗再重进太笨。
-
-   行业名单和情绪名单共用这一段：两张表都只给「代码 + 涨跌 + 成交额」，
-   点进去要看的东西完全一样（分时 + 现价）。所以抽出来，只把「返回什么」
-   和第四格（行业名单是「占行业」，情绪名单是「连板」）参数化。
-   第四格不能写死占行业：情绪名单里没有 IND，除出来是 NaN%。 */
-function stkCardOpen(x, sub, back, extra){
-  var body = document.getElementById('indBody');
-  document.getElementById('indTitle').textContent = x.n || x.c;
-  document.getElementById('indSub').textContent = x.c + ' · ' + sub;
-  body.innerHTML = '<button class="ovretry" id="indBack">← 返回 ' + esc(sub) + '</button>'
-    + '<div class="stkk">'
-    + '<span>现价<b>' + (x.px > 0 ? x.px.toFixed(2) : '—') + '</b></span>'
-    + '<span>涨跌<b class="' + (x.p == null ? '' : cc(x.p)) + '">'
-    + (x.p == null ? '—' : fpc(x.p)) + '</b></span>'
-    + '<span>成交<b>' + (x.a > 0 ? (x.a / 1e8).toFixed(2) + ' 亿' : '—') + '</b></span>'
-    + (extra || '')
-    + (/^\\d{6}$/.test(x.c) ? '<button class="ovretry" id="indK" style="margin-left:auto">日 K ›</button>' : '')
-    + '</div>'
-    + '<div id="indMin"><div class="iotip">读取中…</div></div>';
-  body.scrollTop = 0;
-  document.getElementById('indBack').onclick = back;
-  var kb = document.getElementById('indK');
-  if (kb) kb.onclick = function(){
-    /* 6 开头是沪（含 688），0/3 是深，4/8/920 是北交所 */
-    var c0 = x.c.charAt(0);
-    var pre2 = (c0 === '6' || c0 === '9') ? 'sh' : ((c0 === '4' || c0 === '8') ? 'bj' : 'sz');
-    StkView.open({ sym: pre2 + x.c, code: x.c, name: x.n, px: x.px, chg: x.p,
-      ctx: sub, from: 'ind' });
-  };
-
-  fetch('/api/min?code=' + x.c).then(function(r){ return r.json(); })
-    .then(function(j){
-      var box = document.getElementById('indMin');
-      if (!box) return;
-      if (!j || !j.ok || !j.pts || !j.pts.length) throw new Error((j && j.error) || '没有分时');
-      /* 昨收从「现价 ÷ (1 + 涨跌幅)」反推。两数同源，反推出来的基准线和列表里
-         那个涨跌幅永远一致；拿分时首点（开盘价）当基准的话，图上「0%」和卡片上
-         的 +1.2% 对不上，反而更让人怀疑哪个错了。 */
-      var pre = (x.px > 0 && x.p != null) ? x.px / (1 + x.p / 100) : 0;
-      box.innerHTML = ovChartSvg(j.pts, pre, 560);
-    })
-    .catch(function(e){
-      var box = document.getElementById('indMin');
-      if (box) box.innerHTML = '<div class="iotip">分时读取失败：' + esc(String(e.message || e)) + '</div>';
-    });
+function codeSym(code){
+  if (/^(4|8|920)/.test(code)) return 'bj' + code;
+  return (/^(6|9)/.test(code) ? 'sh' : 'sz') + code;
 }
+
+function isEtfCode(code){ return /^(5|1[56])\d{4}$/.test(code); }
 
 function stkOpen(code){
   if (!IND) return;
   var x = null;
   for (var i = 0; i < IND.mem.length; i++) if (IND.mem[i].c === code){ x = IND.mem[i]; break; }
   if (!x) return;
-  /* IND.mem 的 a 是「亿元」，情绪名单的 a 是「元」——stkCardOpen 统一按元处理，
-     所以这里乘回去。不换算的话行业名单里每只票的成交额都会显示成 0.00 亿。 */
-  stkCardOpen({ c: x.c, n: x.n, p: x.p, px: x.px, a: (x.a || 0) * 1e8 },
-    IND.ind, indRender,
-    '<span>占行业<b>' + (x.a > 0 ? x.a / (IND.amt || 1) * 100 : 0).toFixed(1) + '%</b></span>');
+  /* 点一行就直接进图，和 ETF 成分是同一个视图。原来中间还有一张卡片
+     （现价/成交/占行业 + 小分时），点了才给「日 K」按钮——同一件事两次点击，
+     而且那张图的画法和个股视图不一样。占行业这种信息列表里本来就有。 */
+  if (isEtfCode(code)){ openHist(code, x.n); return; }
+  StkView.open({
+    sym: codeSym(code), code: code, name: x.n,
+    px: x.px, chg: x.p, from: 'ind',
+  });
 }
 
-/* ---- 情绪名单（涨停 / 炸板 / 跌停）----
-   涨停先按连板高度降序、同高度再按封单额降序：梯队（谁在带队）是主线，封单只
-   决定同一梯队里谁封得更硬。只按封单排会让一字板把 5 板换手龙压到下面去。
-   跌停只有一个数字有意义（跌了多少），所以那张表只有三列。 */
-var SENTI_TITLE = { zt: '今日涨停', zb: '今日炸板', dt: '今日跌停' };
-
-/* 清单里的板块。行业来自 worker 的 EM2016 三级映射（零请求，5223 只全覆盖），
-   概念来自收盘后生成的 stk_concept.json；当天新上榜、表里还没有的票，后端会
-   现场补查，查不到就是空——这里只显示「—」，不拿行业去冒充概念。
-   行业单开一列而不是压在简称下面：压在下面时行高翻倍，一屏少看三只票。 */
 function sntCn(x){
   var a = (x && x.cn) || [];
   if (!a.length) return '—';
@@ -11094,9 +11044,11 @@ function sentiStkOpen(code){
   var arr = SENTI_LIST || [], x = null;
   for (var i = 0; i < arr.length; i++) if (arr[i].c === code){ x = arr[i]; break; }
   if (!x) return;
-  var km = { zt: '涨停', zb: '炸板', dt: '跌停' };
-  stkCardOpen(x, km[SENTI_OPEN] || '情绪名单', sentiRender,
-    x.lb ? '<span>连板<b>' + x.lb + ' 板</b></span>' : '');
+  if (isEtfCode(code)){ openHist(code, x.n); return; }
+  StkView.open({
+    sym: codeSym(code), code: code, name: x.n,
+    px: x.px, chg: x.p, from: 'ind',
+  });
 }
 
 (function(){
@@ -11144,453 +11096,6 @@ function sentiStkOpen(code){
     indOpen(t.getAttribute('data-n'));
   });
 })();
-document.getElementById('ovClose').onclick = ovClose;
-document.getElementById('ovMask').onclick = function(e){ if (e.target === this) ovClose(); };
-
-/* ---------------- 弹窗图表的悬停读数 ----------------
-   隔夜 / 亚太条目点开的分时和日线，原来只能看形状：一根尖刺是几点打的、那根
-   大阴线收在哪，全得靠估。ETF 详情那边（canvas）早就有十字线，这里补齐，
-   手势也对齐：pointermove 跟随、pointerleave 收起。
-
-   两个卡过人的点：
-   - 监听挂在 #ovBody 上，不挂在 svg 上。body.innerHTML 每次切档、每次 ↑↓ 缩放
-     都会换一个新 svg，绑在图里的监听跟着节点一起消失——第二次切换就没反应。
-   - 坐标走 getScreenCTM 反算。viewBox 是固定宽、svg 是 width:100% 缩放，
-     用 clientX 减 boundingRect 在窄屏上会整体偏移，越靠右偏得越多。 */
-var OVGEO = null;
-
-function ovHoverBind(){
-  var body = document.getElementById('ovBody');
-  if (!body || body.getAttribute('data-ovhov')) return;
-  body.setAttribute('data-ovhov', '1');
-  body.addEventListener('pointermove', ovHoverAt);
-  body.addEventListener('pointerdown', ovHoverAt);
-  body.addEventListener('pointerleave', ovHoverOff);
-  body.addEventListener('pointercancel', ovHoverOff);
-}
-
-function ovHoverOff(e){
-  /* 触摸没有「移出」这回事。手指抬起时浏览器会补发 pointerleave / pointercancel，
-     照做的话点一下读数只闪一帧——手机用户根本来不及看。触摸场景改成「留着，
-     下一次点按覆盖它」，关闭弹窗时 ovClose 会无参调一次，那时才收。 */
-  if (e && e.pointerType === 'touch') return;
-  var body = document.getElementById('ovBody');
-  if (!body) return;
-  var layer = body.querySelector('svg .ovh');
-  if (layer) layer.style.display = 'none';
-  /* 「最新价」牌要还回来。它在悬停时被藏起来是因为右轴只有一列，
-     两个价格块叠在一起会互相盖住——藏一个比错位好读。 */
-  var last = body.querySelectorAll('svg .ov-last');
-  for (var i = 0; i < last.length; i++) last[i].style.display = '';
-}
-
-function ovHoverAt(e){
-  var g = OVGEO;
-  var body = document.getElementById('ovBody');
-  var svg = body && body.querySelector('svg');
-  if (!g || !svg) return;
-  var ctm = svg.getScreenCTM();
-  if (!ctm) return;
-  var pt = svg.createSVGPoint();
-  pt.x = e.clientX; pt.y = e.clientY;
-  var vx = pt.matrixTransform(ctm.inverse()).x;
-  if (g.kind === 'min') ovHoverMin(svg, g, vx);
-  else ovHoverK(svg, g, vx);
-}
-
-/* 成交量：东财给的是手/股混着来，只求量级可比，不追单位。
-   隔夜卡上这些品种一天几千万到几亿，用亿/万两档就够读。 */
-function ovVol(v){
-  if (!(v > 0)) return '-';
-  if (v >= 1e8) return (v / 1e8).toFixed(2) + '亿';
-  if (v >= 1e4) return (v / 1e4).toFixed(1) + '万';
-  return String(Math.round(v));
-}
-
-function ovHoverMin(svg, g, vx){
-  var n = g.n;
-  if (n < 2) return;
-  var idx = Math.round((vx - g.ml) / g.plotW * (n - 1));
-  idx = Math.max(0, Math.min(n - 1, idx));
-  var v = g.vals[idx];
-  if (!isFinite(v)){ ovHoverOff(); return; }
-  var x = g.ml + idx / (n - 1) * g.plotW;
-  var y = g.yOf(v);
-  var up = v >= g.base, col = up ? 'var(--up)' : 'var(--down)';
-  var chg = (v / g.base - 1) * 100;
-
-  var layer = svg.querySelector('.ovh');
-  var ln = svg.querySelector('.ovh-x'), dot = svg.querySelector('.ovh-dot');
-  var pb = svg.querySelector('.ovh-pb'), pv = svg.querySelector('.ovh-p');
-  var bg = svg.querySelector('.ovh-bg');
-  var t1 = svg.querySelector('.ovh-t'), t2 = svg.querySelector('.ovh-v');
-  if (!layer || !ln || !dot || !pb || !pv || !bg || !t1 || !t2) return;
-
-  ln.setAttribute('x1', x.toFixed(1)); ln.setAttribute('x2', x.toFixed(1));
-  dot.setAttribute('cx', x.toFixed(1)); dot.setAttribute('cy', y.toFixed(1));
-  dot.setAttribute('fill', col);
-
-  /* 右轴价格块就压在原来的「最新价」牌上：两块 y 撞在一起时后画的在上，
-     正好让悬停这块显出来，不必额外藏旧牌。宽度按字数算，费半 9419 和
-     原油 58.12 的位数差一倍，写死 50 会顶出圆角。 */
-  var ptxt = g.fmt(v), bwd = Math.max(44, ptxt.length * 6.4 + 10);
-  pb.setAttribute('x', (g.ml + g.plotW + 2).toFixed(1));
-  pb.setAttribute('y', (y - 7.5).toFixed(1));
-  pb.setAttribute('width', bwd.toFixed(1));
-  pb.setAttribute('fill', col);
-  pv.setAttribute('x', (g.ml + g.plotW + 2 + bwd / 2).toFixed(1));
-  pv.setAttribute('y', (y + 3.6).toFixed(1));
-  pv.textContent = ptxt;
-
-  t1.textContent = String(g.labels[idx] || '');
-  t2.textContent = ptxt + '  ' + (chg > 0 ? '+' : '') + chg.toFixed(2) + '%';
-  // 深色气泡上用浅一档的红绿，--up/--down 在白底够醒目，在 #15181d 上发黑
-  t2.setAttribute('fill', chg > 0 ? '#fca5a5' : chg < 0 ? '#86efac' : '#fff');
-
-  var tw = 126, th = 36;
-  var bx = x + 12, by = y - th - 10;
-  if (bx + tw > g.W - 2) bx = x - tw - 12;      // 贴右边翻到左侧
-  if (by < 2) by = y + 12;                       // 贴顶翻到下方
-  if (bx < 2) bx = 2;
-  bg.setAttribute('x', bx.toFixed(1)); bg.setAttribute('y', by.toFixed(1));
-  t1.setAttribute('x', (bx + 8).toFixed(1)); t1.setAttribute('y', (by + 14).toFixed(1));
-  t2.setAttribute('x', (bx + 8).toFixed(1)); t2.setAttribute('y', (by + 29).toFixed(1));
-  layer.style.display = '';
-  // 右轴只留悬停这一块：两个价格牌叠在一起，谁也读不清
-  var lastEls = svg.querySelectorAll('.ov-last');
-  for (var i = 0; i < lastEls.length; i++) lastEls[i].style.display = 'none';
-}
-
-function ovHoverK(svg, g, vx){
-  var k = g.i0 + Math.floor((vx - g.ml) / g.plotW * g.cnt);
-  k = Math.max(g.i0, Math.min(g.n - 1, k));
-  var b = g.bars[k];
-  if (!b) { ovHoverOff(); return; }
-  var x = g.xOf(k), y = g.yOf(b[4]);
-  var prev = k > 0 ? g.bars[k - 1][4] : b[1];
-  var chg = prev > 0 ? (b[4] / prev - 1) * 100 : 0;
-  var col = b[4] >= b[1] ? 'var(--up)' : 'var(--down)';
-
-  var layer = svg.querySelector('.ovh');
-  var ln = svg.querySelector('.ovh-x');
-  var pb = svg.querySelector('.ovh-pb'), pv = svg.querySelector('.ovh-p');
-  var bg = svg.querySelector('.ovh-bg');
-  var t1 = svg.querySelector('.ovh-t1'), t2 = svg.querySelector('.ovh-t2'), t3 = svg.querySelector('.ovh-t3');
-  if (!layer || !ln || !pb || !pv || !bg || !t1 || !t2 || !t3) return;
-
-  ln.setAttribute('x1', x.toFixed(1)); ln.setAttribute('x2', x.toFixed(1));
-  var ptxt = ovPx(b[4]), bwd = Math.max(44, ptxt.length * 6.4 + 10);
-  pb.setAttribute('x', (g.ml + g.plotW + 2).toFixed(1));
-  pb.setAttribute('y', (y - 7.5).toFixed(1));
-  pb.setAttribute('width', bwd.toFixed(1));
-  pv.setAttribute('x', (g.ml + g.plotW + 2 + bwd / 2).toFixed(1));
-  pv.setAttribute('y', (y + 3.6).toFixed(1));
-  pv.textContent = ptxt;
-
-  t1.textContent = String(b[0] || '') + '   收 ' + ovPx(b[4])
-    + '   ' + (chg > 0 ? '+' : '') + chg.toFixed(2) + '%';
-  t1.setAttribute('fill', chg > 0 ? '#fca5a5' : chg < 0 ? '#86efac' : '#fff');
-  t2.textContent = '开 ' + ovPx(b[1]) + '   高 ' + ovPx(b[2]) + '   低 ' + ovPx(b[3]);
-  var ma = [];
-  if (g.maA[k] != null) ma.push('MA10 ' + ovPx(g.maA[k]));
-  if (g.maB[k] != null) ma.push('MA30 ' + ovPx(g.maB[k]));
-  /* 指数没有成交量：251.SOX 的 kline 第 6 列一律是 0，跟着印「量 -」等于
-     在读数里塞一个永远没有的字段。有量才写。 */
-  if (b[5] > 0) ma.push('量 ' + ovVol(b[5]));
-  t3.textContent = ma.join('   ');
-
-  var tw = 238, th = 48;
-  var bx = x + 14, by = y - th - 10;
-  if (bx + tw > g.W - 2) bx = x - tw - 14;
-  if (by < 2) by = y + 12;
-  if (bx < 2) bx = 2;
-  bg.setAttribute('x', bx.toFixed(1)); bg.setAttribute('y', by.toFixed(1));
-  t1.setAttribute('x', (bx + 8).toFixed(1)); t1.setAttribute('y', (by + 14).toFixed(1));
-  t2.setAttribute('x', (bx + 8).toFixed(1)); t2.setAttribute('y', (by + 28).toFixed(1));
-  t3.setAttribute('x', (bx + 8).toFixed(1)); t3.setAttribute('y', (by + 42).toFixed(1));
-  layer.style.display = '';
-}
-
-function ovChartSvg(pts, pre, cap){
-  /* viewBox 宽度跟着窗口走。svg 是 width:100% 缩放的，固定 680 在手机上
-     按 0.48 缩，10px 的字到屏上只剩 5px，纵轴加了也读不出来。让「画布宽
-     ≈ 容器宽」，屏幕上是 1:1，写多大就是多大。
-     cap 是给窄容器用的上限：同一个函数被隔夜弹窗(760px)和个股卡(640px)共用，
-     不传就按窗口算——在个股卡里会算出 720，塞进 600 的容器后被等比缩到 0.83，
-     右轴那串价格刚好压到边框上。 */
-  var vw = Math.max(320, Math.min(cap || 720, (window.innerWidth || 900) - 76));
-  var W = vw, H = vw < 480 ? 200 : 236;
-  var ml = vw < 480 ? 50 : 56, mr = vw < 480 ? 56 : 62, mt = 12, mb = 20;
-  var plotW = W - ml - mr, plotH = H - mt - mb;
-  var step = Math.max(1, Math.ceil(pts.length / 240));
-  var s = [], i;
-  for (i = 0; i < pts.length; i += step) s.push(pts[i]);
-  if (s[s.length - 1] !== pts[pts.length - 1]) s.push(pts[pts.length - 1]);
-
-  var mn = s[0][1], mx = s[0][1];
-  for (i = 1; i < s.length; i++){ if (s[i][1] < mn) mn = s[i][1]; if (s[i][1] > mx) mx = s[i][1]; }
-
-  /* 基准：优先用上游昨收，和卡片上那个涨跌幅同源；拿不到才退回本时段开盘
-     并在 meta 里说明。基准用开盘价的话，左轴那个「0.00%」不是涨跌，
-     和卡片上的 +2.10% 对不起来，加了刻度反而更容易看错。 */
-  var usePre = pre > 0;
-  var base = usePre ? pre : s[0][1];
-  if (mn > base) mn = base;          // 全程在基准一侧时，把 0 轴留在图内
-  if (mx < base) mx = base;
-
-  /* 上下各自取整到整档（0.1/0.2/0.5/1/2/5%），左轴才是 +1.25% 这种能读的数。
-     不做上下对称：黄金那种单边行情，对称会让下半张图全是空白，线被压在上沿。
-     两侧共用一个档位宽，刻度仍是同一套整数百分比，只是档数上下各算各的。 */
-  var upPct = Math.max(0, (mx / base - 1) * 100);
-  var dnPct = Math.max(0, (1 - mn / base) * 100);
-  var spanPct = Math.max(upPct, dnPct) * 1.15;
-  if (!(spanPct > 0)) spanPct = 0.2;
-  var sp = spanPct > 8 ? 5 : spanPct > 4 ? 2 : spanPct > 2 ? 1
-         : spanPct > 1 ? 0.5 : spanPct > 0.4 ? 0.2 : 0.1;
-  var kUp = Math.max(1, Math.min(4, Math.ceil(upPct * 1.15 / sp)));
-  var kDn = Math.max(1, Math.min(4, Math.ceil(dnPct * 1.15 / sp)));
-  var hi = base * (1 + kUp * sp / 100), lo = base * (1 - kDn * sp / 100);
-
-  var xOf = function(k){ return ml + k / (s.length - 1) * plotW; };
-  var yOf = function(v){ return mt + (1 - (v - lo) / (hi - lo)) * plotH; };
-  var fmt = function(v){ return v >= 1000 ? v.toFixed(0) : (v >= 10 ? v.toFixed(2) : v.toFixed(4)); };
-  var last = s[s.length - 1][1];
-  var up = last >= base;
-  var col = up ? 'var(--up)' : 'var(--down)';
-  var chg = (last / base - 1) * 100;
-  var yLast = Math.max(mt + 8, Math.min(mt + plotH - 8, yOf(last)));
-
-  var d = '';
-  for (i = 0; i < s.length; i++) d += (i ? 'L' : 'M') + xOf(i).toFixed(1) + ' ' + yOf(s[i][1]).toFixed(1);
-  var area = d + 'L' + xOf(s.length - 1).toFixed(1) + ' ' + (mt + plotH) + 'L' + ml + ' ' + (mt + plotH) + 'Z';
-
-  /* 网格 + 左轴涨跌幅 + 右轴价格。右侧先占住「最新价」牌的位置，
-     刻度标签和它挨得太近就跳过——宁可少标一行，也别糊成一团。 */
-  var g = '', usedY = [yLast], j, q, clash;
-  for (j = -kDn; j <= kUp; j++){
-    var pv = base * (1 + j * sp / 100), yy = yOf(pv);
-    if (j !== 0){
-      g += '<line x1="' + ml + '" y1="' + yy.toFixed(1) + '" x2="' + (ml + plotW)
-         + '" y2="' + yy.toFixed(1) + '" stroke="var(--line)" stroke-width="0.8"/>';
-    }
-    g += '<text x="' + (ml - 5) + '" y="' + (yy + 3.5).toFixed(1) + '" font-size="10"'
-       + ' text-anchor="end" fill="' + (j > 0 ? 'var(--up)' : j < 0 ? 'var(--down)' : 'var(--txt3)')
-       + '" opacity="0.9">' + (j > 0 ? '+' : '') + (j * sp).toFixed(2) + '%</text>';
-    clash = false;
-    for (q = 0; q < usedY.length; q++) if (Math.abs(usedY[q] - yy) < 11) clash = true;
-    if (!clash){
-      usedY.push(yy);
-      g += '<text x="' + (ml + plotW + 5) + '" y="' + (yy + 3.5).toFixed(1) + '" font-size="10"'
-         + ' fill="var(--txt3)">' + fmt(pv) + '</text>';
-    }
-  }
-
-  var badgeW = 50;
-  /* 悬停层：折线只给形状，读不出「这个尖峰是几点、多少」。竖线 + 圆点 +
-     两块标签全部预埋，pointermove 时只改属性——跟随鼠标时如果重建 DOM，
-     线会一格一格地跳，比不显示更差。
-     右轴价格块故意不写死宽度：有的品种六位数（费半 9419），有的四位小数
-     （原油 58.12），按字数算宽度，否则数字会顶出圆角。 */
-  var hoverG = '<g class="ovh" style="display:none;pointer-events:none">'
-    + '<line class="ovh-x" y1="' + mt + '" y2="' + (mt + plotH) + '" stroke="var(--txt3)"'
-    + ' stroke-width="1" stroke-dasharray="3 3"/>'
-    + '<circle class="ovh-dot" r="3.4" fill="' + col + '" stroke="#fff" stroke-width="1.5"/>'
-    + '<rect class="ovh-pb" rx="3" height="15" fill="' + col + '"/>'
-    + '<text class="ovh-p" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle"></text>'
-    + '<g class="ovh-tip"><rect class="ovh-bg" rx="4" width="126" height="36" fill="#15181d" opacity="0.92"/>'
-    + '<text class="ovh-t" font-size="10" fill="#cbd5e1"></text>'
-    + '<text class="ovh-v" font-size="11" font-weight="600" fill="#fff"></text></g></g>';
-  var h = '<svg viewBox="0 0 ' + W + ' ' + H + '" xmlns="http://www.w3.org/2000/svg">'
-    + g
-    + '<line x1="' + ml + '" y1="' + yOf(base).toFixed(1) + '" x2="' + (ml + plotW)
-    + '" y2="' + yOf(base).toFixed(1) + '" stroke="var(--txt3)" stroke-dasharray="3 3" stroke-width="0.9"/>'
-    + '<path d="' + area + '" fill="' + col + '" opacity="0.08"/>'
-    + '<path d="' + d + '" fill="none" stroke="' + col + '" stroke-width="1.6"/>'
-    + '<circle class="ov-last" cx="' + xOf(s.length - 1).toFixed(1) + '" cy="' + yLast.toFixed(1) + '" r="2.6" fill="' + col + '"/>'
-    + '<rect class="ov-last" x="' + (ml + plotW + 2) + '" y="' + (yLast - 7.5).toFixed(1) + '" width="' + badgeW
-    + '" height="15" rx="3" fill="' + col + '"/>'
-    + '<text class="ov-last" x="' + (ml + plotW + 2 + badgeW / 2) + '" y="' + (yLast + 3.6).toFixed(1)
-    + '" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle">' + fmt(last) + '</text>'
-    + '<text x="' + ml + '" y="' + (H - 6) + '" font-size="10" fill="var(--txt3)">' + esc(s[0][0]) + '</text>'
-    + '<text x="' + (ml + plotW) + '" y="' + (H - 6) + '" font-size="10" fill="var(--txt3)" text-anchor="end">'
-    + esc(s[s.length - 1][0]) + '</text>'
-    + hoverG
-    + '</svg>'
-    + '<div class="ovmeta"><span>' + (usePre ? '较昨收 ' : '较本时段开盘 ')
-    + '<b class="' + (up ? 'up' : 'down') + '">' + (chg > 0 ? '+' : '') + chg.toFixed(2) + '%</b></span>'
-    + '<span>基准（0 轴）＝' + (usePre ? '昨收 ' : '开盘 ') + fmt(base) + '</span>'
-    + '<span>' + s.length + ' 个点 · ' + (s.length >= pts.length ? '' : '按 ' + step + ' 抽 1 显示') + '</span></div>';
-  /* 记下几何给 hover 用：画的是抽稀后的 s，指到哪个点就得读哪个点，
-     拿原 pts 反算会差出好几格。yOf / fmt 是闭包，直接存引用。 */
-  OVGEO = { kind: 'min', n: s.length, ml: ml, plotW: plotW, base: base,
-            vals: s.map(function(p){ return p[1]; }),
-            labels: s.map(function(p){ return p[0]; }),
-            yOf: yOf, W: W, fmt: fmt };
-  return h;
-}
-
-/* ---------------- 日线蜡烛 ----------------
-   隔夜卡上的纳指、金价、A50 原来只能点开一根分时，看得见「今天怎么走」，
-   看不见「现在这个位置算高还是低」。这里补一张日线：160 根，够覆盖大半年的形态。
-
-   蜡烛有两个必须留神的坑：
-   - 开盘=收盘时矩形高度是 0，屏幕上直接消失，得 Math.max(1, …) 保底；
-   - 影线必须画在实体之前，否则半根影线被实体盖住，看着像缺口。 */
-function ovMA(bars, k){
-  var out = [], sum = 0, i;
-  for (i=0;i<bars.length;i++){
-    sum += bars[i][4];
-    if (i >= k) sum -= bars[i-k][4];
-    out.push(i >= k-1 ? sum / k : null);
-  }
-  return out;
-}
-
-function ovPx(v){
-  if (!isFinite(v)) return '-';
-  return v >= 1000 ? v.toFixed(0) : v >= 10 ? v.toFixed(2) : v >= 1 ? v.toFixed(3) : v.toFixed(4);
-}
-
-/* win = 显示最近多少根（↑↓ 缩放用）。传空/超界就是全部。
-   统计（涨跌、区间最高最低）只看窗口内的，画图仍拿全量 bars + 起点索引，
-   这样窗口左端那几根的 MA10/MA30 是「用窗口之前的数据算出来的」——
-   否则每次放大，均线都要从左边缘重新长出来，看上去像断了。 */
-function ovKlineHtml(bars, win){
-  if (!bars || bars.length < 5) return '<div class="iotip">K 线太短，画不出来</div>';
-  var total = bars.length;
-  var w = (win > 0) ? Math.min(total, Math.max(5, Math.round(win))) : total;
-  var i0 = total - w;
-  var n = w, first = bars[i0][4], last = bars[total-1][4];
-  var hi = -Infinity, lo = Infinity, i;
-  for (i=i0;i<total;i++){ if (bars[i][2] > hi) hi = bars[i][2]; if (bars[i][3] < lo) lo = bars[i][3]; }
-  var chg = (last / first - 1) * 100;
-  return ovKlineSvg(bars, i0)
-    + '<div class="ovmeta">'
-    + '<span>' + n + ' / ' + total + ' 个交易日 <b class="' + (chg > 0 ? 'up' : chg < 0 ? 'down' : '') + '">'
-    + (chg > 0 ? '+' : '') + chg.toFixed(2) + '%</b></span>'
-    + '<span>区间 ' + ovPx(lo) + ' ~ ' + ovPx(hi) + '</span>'
-    + '<span>最新 ' + ovPx(last) + '</span>'
-    + '<span class="ovma"><i style="background:#e08b2e"></i>MA10'
-    + '<i style="background:#4a86c8;margin-left:8px"></i>MA30</span>'
-    + '<span class="ovzoom">↑↓ 缩放</span>'
-    + '</div>';
-}
-
-function ovKlineSvg(bars, i0){
-  i0 = i0 || 0;
-  var vw = Math.max(320, Math.min(720, (window.innerWidth || 900) - 76));
-  var W = vw, H = vw < 480 ? 238 : 276;
-  // 只留右轴价格：蜡烛的高低本身就在表达涨跌，左边不必再给一列百分比
-  var ml = 6, mr = vw < 480 ? 46 : 52, mt = 10, mb = 16;
-  var plotW = W - ml - mr, plotH = H - mt - mb;
-  var n = bars.length, cnt = Math.max(1, n - i0), i;
-
-  var mn = Infinity, mx = -Infinity;
-  for (i=i0;i<n;i++){
-    if (bars[i][3] < mn) mn = bars[i][3];
-    if (bars[i][2] > mx) mx = bars[i][2];
-  }
-  var maA = ovMA(bars, 10), maB = ovMA(bars, 30);
-  for (i=i0;i<n;i++){
-    if (maA[i] != null){ if (maA[i] < mn) mn = maA[i]; if (maA[i] > mx) mx = maA[i]; }
-    if (maB[i] != null){ if (maB[i] < mn) mn = maB[i]; if (maB[i] > mx) mx = maB[i]; }
-  }
-  var pad = (mx - mn) * 0.06 || Math.abs(mx) * 0.01 || 1;
-  mn -= pad; mx += pad;
-
-  var vmax = 0;
-  for (i=i0;i<n;i++) if (bars[i][5] > vmax) vmax = bars[i][5];
-  /* 指数（费半、纳指这一档）的 kline 不带成交量，第 6 列全是 0。留出量区
-     等于在图底铺一条空白带，蜡烛还得往上挤——没量就不占这块高度。 */
-  var volH = vmax > 0 ? Math.round(plotH * 0.22) : 0;
-  var gap = volH > 0 ? 6 : 0;
-  var pH = plotH - volH - gap;
-
-  // 横坐标按「窗口内第几根」定位，i0 之前的不画（数据还在，用来喂均线）
-  var xOf = function(k){ return ml + (k - i0 + 0.5) / cnt * plotW; };
-  var yOf = function(v){ return mt + (1 - (v - mn) / (mx - mn)) * pH; };
-  var bw = Math.max(1, plotW / cnt * 0.62);
-
-  var s = '<svg viewBox="0 0 ' + W + ' ' + H + '" xmlns="http://www.w3.org/2000/svg" '
-    + 'font-family="inherit" preserveAspectRatio="xMidYMid meet">';
-
-  // 横向网格 + 右轴价格。4 档就够，5 档在 380px 宽的图里会挤成一片
-  for (i=0;i<=4;i++){
-    var gv = mn + (mx - mn) * i / 4, gy = yOf(gv);
-    s += '<line x1="' + ml + '" y1="' + gy.toFixed(1) + '" x2="' + (ml + plotW)
-      + '" y2="' + gy.toFixed(1) + '" stroke="var(--line)" stroke-width="1" stroke-dasharray="2 3"/>';
-    s += '<text x="' + (ml + plotW + 5) + '" y="' + (gy + 3).toFixed(1)
-      + '" font-size="10" fill="var(--txt3)">' + ovPx(gv) + '</text>';
-  }
-
-  // 成交量：压在价格区下面，颜色跟蜡烛一致但更淡，不抢注意力
-  var vTop = mt + pH + gap;
-  for (i=i0;i<n && volH > 0;i++){
-    var vv = vmax > 0 ? bars[i][5] / vmax : 0;
-    var vhh = Math.max(1, vv * volH);
-    var vcol = bars[i][4] >= bars[i][1] ? 'var(--up)' : 'var(--down)';
-    s += '<rect x="' + (xOf(i) - bw / 2).toFixed(1) + '" y="' + (vTop + volH - vhh).toFixed(1)
-      + '" width="' + bw.toFixed(1) + '" height="' + vhh.toFixed(1) + '" fill="' + vcol + '" opacity=".45"/>';
-  }
-
-  // 蜡烛：影线在前、实体在后。实体高度 0 时给 1px，否则平盘那根会凭空消失
-  for (i=i0;i<n;i++){
-    var b = bars[i], o = b[1], h1 = b[2], l1 = b[3], c = b[4];
-    var col = c >= o ? 'var(--up)' : 'var(--down)';
-    var x = xOf(i);
-    s += '<line x1="' + x.toFixed(1) + '" y1="' + yOf(h1).toFixed(1) + '" x2="' + x.toFixed(1)
-      + '" y2="' + yOf(l1).toFixed(1) + '" stroke="' + col + '" stroke-width="1"/>';
-    var yT = yOf(Math.max(o, c)), yB = yOf(Math.min(o, c));
-    s += '<rect x="' + (x - bw / 2).toFixed(1) + '" y="' + yT.toFixed(1)
-      + '" width="' + bw.toFixed(1) + '" height="' + Math.max(1, yB - yT).toFixed(1)
-      + '" fill="' + col + '"/>';
-  }
-
-  /* 均线：MA10 跟得紧、MA30 看得远，两条足够判断「站上还是跌破」。
-     不用 MA5——它贴收盘价太近，在 1px 宽的蜡烛堆里完全分辨不出来，
-     画了等于没画（第一版就是这样，两条线看着只有一条）。 */
-  var mkMa = function(arr, col2){
-    var d = '', started = false;
-    for (var j=i0;j<n;j++){
-      if (arr[j] == null) continue;
-      d += (started ? 'L' : 'M') + xOf(j).toFixed(1) + ' ' + yOf(arr[j]).toFixed(1);
-      started = true;
-    }
-    return d ? '<path d="' + d + '" fill="none" stroke="' + col2 + '" stroke-width="1.5" opacity=".92"/>' : '';
-  };
-  // 颜色写死，不走 CSS 变量：SVG 的 presentation attribute 里 var() 一旦解析不出来
-  // 就整条线退化成本色，在密集蜡烛上等于隐形，排查时极难看出是「没画」还是「看不见」
-  s += mkMa(maA, '#e08b2e');
-  s += mkMa(maB, '#4a86c8');
-
-  // 日期：4 个刻度，按 (n-1)/3 等分，最后一个是真末尾而不是半截
-  var step = Math.max(1, Math.round((cnt - 1) / 3));
-  for (i=i0;i<n;i+=step){
-    var ds = String(bars[i][0] || '').slice(5);
-    var tx = Math.min(Math.max(xOf(i), ml + 12), ml + plotW - 12);
-    s += '<text x="' + tx.toFixed(1) + '" y="' + (H - 4) + '" font-size="10" fill="var(--txt3)" '
-      + 'text-anchor="middle">' + esc(ds) + '</text>';
-  }
-  /* 悬停：竖线从价格区一直拉到量区，右轴给收盘价块，气泡三行写全
-     日期/涨跌、OHLC、均线与成交量。蜡烛比折线更需要读数——一根蜡烛的
-     高低开收、离均线多远，光看形状只能猜。 */
-  var hoverK = '<g class="ovh" style="display:none;pointer-events:none">'
-    + '<line class="ovh-x" y1="' + mt + '" y2="' + (vTop + volH) + '" stroke="var(--txt3)"'
-    + ' stroke-width="1" stroke-dasharray="3 3"/>'
-    + '<rect class="ovh-pb" rx="3" height="15" fill="#15181d" opacity=".92"/>'
-    + '<text class="ovh-p" font-size="10" font-weight="bold" fill="#fff" text-anchor="middle"></text>'
-    + '<g class="ovh-tip"><rect class="ovh-bg" rx="4" width="238" height="48" fill="#15181d" opacity="0.92"/>'
-    + '<text class="ovh-t1" font-size="10" font-weight="600" fill="#fff"></text>'
-    + '<text class="ovh-t2" font-size="10" fill="#cbd5e1"></text>'
-    + '<text class="ovh-t3" font-size="10" fill="#cbd5e1"></text></g></g>';
-  s += hoverK;
-  s += '</svg>';
-  /* 几何留给 hover：xOf 用「窗口内第几根」定位，所以必须带上 i0 和 cnt，
-     否则悬停到左端会整体偏到窗口之前去。 */
-  OVGEO = { kind: 'k', i0: i0, n: n, cnt: cnt, ml: ml, plotW: plotW, bars: bars,
-            maA: maA, maB: maB, xOf: xOf, yOf: yOf, W: W };
-  return s;
-}
 
 function loadOvernight(){
   fetch('/api/overnight').then(function(r){ return r.json(); }).then(function(j){
@@ -11741,11 +11246,16 @@ function renderOvernight(){
 }
 
 document.addEventListener('click', function(e){
-  var ovt = e.target && e.target.closest ? e.target.closest('[data-ovt]') : null;
-  if (ovt && OV){ OV.mode = ovt.getAttribute('data-ovt'); ovLoad(); return; }
-  var ov = e.target && e.target.closest ? e.target.closest('[data-ovsid]') : null;
+  var ov = e.target && e.target.closest ? e.target.closest('[data-sym]') : null;
   if (ov){
-    ovOpen(ov.getAttribute('data-ovsid'), ov.getAttribute('data-ovnm') || ov.getAttribute('data-ovsid'));
+    /* 隔夜/亚太点进去和 ETF 成分点进去是同一个视图、同一套接口。
+       这两个面板本身就在主页面上，不需要 overEv。 */
+    var sy = ov.getAttribute('data-sym');
+    StkView.open({
+      sym: sy,
+      name: ov.getAttribute('data-symn') || sy,
+      from: 'ov',
+    });
     return;
   }
   var trk = e.target && e.target.closest ? e.target.closest('.ontrk') : null;
@@ -12827,7 +12337,7 @@ function renderFutHistEtf(box){
 
 var FH_GEO = null;   // 当前这张图的几何与数据，hover 时按它反查下标
 
-/* 基差率曲线的纵轴是百分比、0 就是平水。这里没有复用 ovChartSvg：
+/* 基差率曲线的纵轴是百分比、0 就是平水。这里没有复用分时图那套：
    那个函数的语义是「相对某个基准的涨跌幅」，标题文案、右侧价格标牌都不适用，
    硬套会把「较本时段开盘」这种话印在基差图上。 */
 function futHistSvg(vals, dates, st){
