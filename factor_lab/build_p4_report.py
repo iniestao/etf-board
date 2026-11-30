@@ -66,7 +66,7 @@ tr.dim td{color:#9aa3ad}
 .warn{background:#fffaf6;border-color:#f0dfd0}
 .warn b{color:#a8613a}
 .kpi{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0}
-.kpi div{background:#fff;border:1px solid #e3e7ec;border-radius:9px;padding:11px 12px}
+.kpi>div{background:#fff;border:1px solid #e3e7ec;border-radius:9px;padding:11px 12px}
 .kpi .k{font-size:10.5px;color:#9aa3ad;margin-bottom:2px}
 .kpi .v{font-size:19px;font-weight:640;letter-spacing:-.4px;font-variant-numeric:tabular-nums}
 .kpi .v small{font-size:10.5px;font-weight:400;color:#9aa3ad;margin-left:2px}
@@ -116,7 +116,7 @@ ul{margin:6px 0;padding-left:19px}li{margin:4px 0}
 <div><div class="k">中位 β</div><div class="v">0.98</div></div>
 <div><div class="k">β &gt; 1.5 占比</div><div class="v">10.4<small>%</small></div></div>
 <div><div class="k">β &gt; 2.0 占比</div><div class="v">0.2<small>%</small></div></div>
-<div><div class="k">极差</div><div class="v">3.50<small>−0.34→3.16</small></div></div>
+<div><div class="k">极差</div><div class="v">3.50<small>跨度 −0.34~3.16</small></div></div>
 </div>
 
 <div class="chart"><div id="c_beta" style="height:230px"></div>
@@ -165,12 +165,12 @@ ul{margin:6px 0;padding-left:19px}li{margin:4px 0}
 <h3>A. 纯 A 股池（回撤大，不是你的实际场景，但最能暴露问题）</h3>
 <table>
 <tr><th>配置</th><th>年化</th><th>最大回撤</th><th>夏普</th><th>Calmar</th></tr>
-<tr><td>等权不择时（EW）</td><td>5.57%</td><td class="dn">−42.57%</td><td>0.347</td><td>0.131</td></tr>
-<tr><td>SMA200 二态闸门 + 等权</td><td>5.64%</td><td class="dn">−18.72%</td><td>0.412</td><td>0.301</td></tr>
-<tr><td>状态择时（熊空仓，其余等权）</td><td>4.31%</td><td class="dn">−38.88%</td><td>0.299</td><td>0.111</td></tr>
-<tr class="hl"><td>状态 + 牛市高 β 5 只</td><td class="dn">1.28%</td><td class="dn">−44.33%</td><td class="dn">0.149</td><td>0.029</td></tr>
-<tr><td>状态 + 牛市动量 5 只</td><td>3.53%</td><td class="dn">−47.73%</td><td>0.248</td><td>0.074</td></tr>
-<tr><td>牛高β / 熊低β</td><td>2.65%</td><td class="dn">−45.05%</td><td>0.211</td><td>0.059</td></tr>
+<tr><td>等权不择时（EW）</td><td>5.57%</td><td>−42.57%</td><td>0.347</td><td>0.131</td></tr>
+<tr><td>SMA200 二态闸门 + 等权</td><td>5.64%</td><td><b>−18.72%</b></td><td>0.412</td><td>0.301</td></tr>
+<tr><td>状态择时（熊空仓，其余等权）</td><td>4.31%</td><td>−38.88%</td><td>0.299</td><td>0.111</td></tr>
+<tr class="hl"><td>状态 + 牛市高 β 5 只</td><td class="dn">1.28%</td><td>−44.33%</td><td class="dn">0.149</td><td>0.029</td></tr>
+<tr><td>状态 + 牛市动量 5 只</td><td>3.53%</td><td>−47.73%</td><td>0.248</td><td>0.074</td></tr>
+<tr><td>牛高β / 熊低β</td><td>2.65%</td><td>−45.05%</td><td>0.211</td><td>0.059</td></tr>
 </table>
 <div class="sub">状态择时贡献 Δ夏普 = <span class="dn">−0.048</span>；高 β 选标 = <span class="dn">−0.150</span>；动量选标 = <span class="dn">−0.051</span>。
 三种加法全是负的，加得越多亏得越多。</div>
@@ -178,9 +178,9 @@ ul{margin:6px 0;padding-left:19px}li{margin:4px 0}
 <h3>B. 六簇框架内（你的实际场景，A 股只占 1/6，总仓位完全相同）</h3>
 <table>
 <tr><th>A 股簇内部怎么配</th><th>年化</th><th>最大回撤</th><th>夏普</th><th>Calmar</th></tr>
-<tr class="hl"><td>510300 单只（P3 基准）</td><td>7.18%</td><td class="up">−8.78%</td><td>1.069</td><td>0.818</td></tr>
+<tr class="hl"><td>510300 单只（P3 基准）</td><td>7.18%</td><td><b>−8.78%</b></td><td>1.069</td><td>0.818</td></tr>
 <tr><td>行业 ETF 等权（不判状态）</td><td>7.18%</td><td>−9.79%</td><td>1.037</td><td>0.733</td></tr>
-<tr><td>行业等权 + 牛市切高 β</td><td>7.07%</td><td class="dn">−12.83%</td><td class="dn">0.983</td><td>0.551</td></tr>
+<tr><td>行业等权 + 牛市切高 β</td><td>7.07%</td><td>−12.83%</td><td class="dn">0.983</td><td>0.551</td></tr>
 <tr><td>一直满仓高 β（不判状态）</td><td class="up">7.87%</td><td>−9.92%</td><td>1.044</td><td>0.793</td></tr>
 </table>
 <div class="sub">B − A = <span class="dn">−0.032</span>；C − B（加状态判定）= <span class="dn">−0.054</span>；D − B（加 β 因子）= <span class="up">+0.007</span>。
@@ -218,10 +218,10 @@ ul{margin:6px 0;padding-left:19px}li{margin:4px 0}
 <table>
 <tr><th>方案</th><th colspan="3" style="text-align:center">全样本 2016-2026</th><th colspan="3" style="text-align:center">OOS 2021-2026</th></tr>
 <tr><th></th><th>年化</th><th>回撤</th><th>Calmar</th><th>年化</th><th>回撤</th><th>Calmar</th></tr>
-<tr><td>V1 线上510300 / 线下空仓（基准）</td><td>7.18%</td><td>−8.78%</td><td>0.818</td><td>6.63%</td><td>−8.76%</td><td>0.756</td></tr>
-<tr><td>V2 线上高β / 线下空仓</td><td>8.48%</td><td>−9.92%</td><td>0.855</td><td>8.92%</td><td class="up">−7.71%</td><td>1.157</td></tr>
-<tr class="hl"><td>V3 线上高β / 线下低β</td><td class="up">9.26%</td><td>−9.92%</td><td class="up">0.933</td><td class="up">9.71%</td><td class="up">−7.71%</td><td class="up">1.260</td></tr>
-<tr><td>V4 线上510300 / 线下低β</td><td>7.95%</td><td class="up">−8.78%</td><td>0.906</td><td>7.40%</td><td>−8.76%</td><td>0.845</td></tr>
+<tr><td>V1 线上510300 / 线下空仓（基准）</td><td>7.18%</td><td><b>−8.78%</b></td><td>0.818</td><td>6.63%</td><td>−8.76%</td><td>0.756</td></tr>
+<tr><td>V2 线上高β / 线下空仓</td><td>8.48%</td><td>−9.92%</td><td>0.855</td><td>8.92%</td><td><b>−7.71%</b></td><td>1.157</td></tr>
+<tr class="hl"><td>V3 线上高β / 线下低β</td><td class="up">9.26%</td><td>−9.92%</td><td>0.933</td><td class="up">9.71%</td><td><b>−7.71%</b></td><td>1.260</td></tr>
+<tr><td>V4 线上510300 / 线下低β</td><td>7.95%</td><td>−8.78%</td><td>0.906</td><td>7.40%</td><td>−8.76%</td><td>0.845</td></tr>
 </table>
 
 <p class="sub">V3 在 OOS 里：年化 +3.1pp、回撤反而浅 1pp、Calmar 从 0.756 提到 1.260。
