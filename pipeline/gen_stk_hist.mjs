@@ -206,9 +206,12 @@ async function fromTencent(sym) {
     .filter((b) => b[1] > 0 && b[4] > 0);
 }
 
-/* 新浪兜底：只有 A 股，只有 OHLCV */
+/* 新浪兜底：只有 A 股（含北交所），只有 OHLCV。
+   北交所必须放行：腾讯的 bj 日线只给 1 根（实测 2026-12-01），东财一抖
+   就没有第二条路，而新浪的 bj920xxx 是完整的——当初这条正则漏了 bj，
+   12-01 那轮 357 只北交所就是这么整段死掉的。 */
 async function fromSina(sym) {
-  if (!/^(sh|sz)\d{6}$/.test(sym)) return null;
+  if (!/^(sh|sz|bj)\d{6}$/.test(sym)) return null;
   const u = 'https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData'
     + '?symbol=' + sym + '&scale=240&ma=no&datalen=' + BARS;
   const r = await fetch(u, { headers: SINA_UA, signal: AbortSignal.timeout(12000) });
@@ -324,34 +327,86 @@ async function main() {
 
   console.log('抓', list.length, '只的日线…');
   const t0 = Date.now();
-  let i = 0, ok = 0, bad = 0, lastReport = 0;
-  const fails = [];
+  const NAME = new Map(list.map((x) => [x.s, x.n]));
+  const marketOf = (s) => (/^(sh|sz|bj)\d{6}$/.test(s) ? 'a'
+    : s.startsWith('hk') ? 'hk' : s.startsWith('gb_') ? 'us' : 'idx');
+  const save = (s, bars) => writeFileSync(join(OUT_DIR, s + '.json'),
+    JSON.stringify({ s, n: NAME.get(s) || s, r: bars }));
 
-  await Promise.all(Array.from({ length: CONC }, async () => {
-    while (i < list.length) {
-      const it = list[i++];
-      const bars = await grab(it.s);
-      if (bars && bars.length) {
-        writeFileSync(join(OUT_DIR, it.s + '.json'),
-          JSON.stringify({ s: it.s, n: it.n, r: bars }));
-        ok++;
-      } else { bad++; fails.push(it.s); }
-      if (ok % 500 === 0 && ok !== lastReport) {
-        lastReport = ok;
-        console.log('  ' + ok + '/' + list.length + '  ' + ((Date.now() - t0) / 1000).toFixed(0) + 's');
+  let ok = 0, lastReport = 0;
+  let fails = [];
+  const drain = async (queue, conc, deadline = Infinity) => {
+    let j = 0;
+    const still = [];
+    await Promise.all(Array.from({ length: conc }, async () => {
+      while (j < queue.length) {
+        if (Date.now() > deadline) {
+          while (j < queue.length) still.push(queue[j++]);
+          break;
+        }
+        const s = queue[j++];
+        const bars = await grab(s);
+        if (bars && bars.length) {
+          save(s, bars);
+          ok++;
+          if (ok % 500 === 0 && ok !== lastReport) {
+            lastReport = ok;
+            console.log('  ' + ok + '/' + list.length + '  ' + ((Date.now() - t0) / 1000).toFixed(0) + 's');
+          }
+        } else { still.push(s); }
+        await sleep(GAP);
       }
-      await sleep(GAP);
-    }
+    }));
+    return still;
+  };
+
+  fails = await drain(list.map((x) => x.s), CONC);
+
+  /* 补抓：东财的失败绝大多数是连接层（fetch failed / ECONNRESET），
+     连着三发全挂、隔几秒换条连接往往就通。2026-12-01 那轮 1160 只失败里，
+     北交所之外还有 800 多只属于这一类，不补抓等于白扔。 */
+  const retryUntil = Date.now() + 8 * 60 * 1000;
+  for (let round = 1; round <= 2 && fails.length; round++) {
+    console.log('  补抓第 ' + round + ' 轮：' + fails.length + ' 只，等 ' + round * 3 + 's');
+    await sleep(3000 * round);
+    const before = fails.length;
+    // job 只有 45 分钟，第一轮最坏能吃掉 30 分钟，补抓给 8 分钟封顶，
+    // 到点没轮到的算失败，留时间给 compute 和推送
+    fails = await drain(fails, Math.max(4, Math.floor(CONC / 2)), retryUntil);
+    console.log('    追回 ' + (before - fails.length) + ' 只，仍失败 ' + fails.length);
+  }
+
+  const failSet = new Set(fails);
+  const byMarket = {};
+  for (const x of list) {
+    const m = marketOf(x.s);
+    byMarket[m] ||= { ok: 0, bad: 0 };
+    byMarket[m][failSet.has(x.s) ? 'bad' : 'ok']++;
+  }
+  const cover = (list.length - fails.length) / list.length;
+  mkdirSync('dist/stk', { recursive: true });
+  writeFileSync('dist/stk/coverage.json', JSON.stringify({
+    total: list.length, ok: list.length - fails.length, bad: fails.length,
+    cover: +cover.toFixed(4), low: cover < 0.98, byMarket, fails: fails.slice(0, 500),
   }));
 
-  const cover = ok / list.length;
-  console.log('完成：成功', ok, '失败', bad, '覆盖率', (cover * 100).toFixed(1) + '%',
-    '耗时', ((Date.now() - t0) / 1000).toFixed(0) + 's');
-  if (fails.length) console.log('  失败样本', fails.slice(0, 12).join(' '));
-  // 覆盖率低于 98% 视为上游整体异常，让流水线红掉——半份数据比没有更糟
-  if (cover < 0.98) {
-    console.error('::error::覆盖率 ' + (cover * 100).toFixed(1) + '% < 98%，本轮不产出');
+  console.log('完成：成功', list.length - fails.length, '失败', fails.length,
+    '覆盖率', (cover * 100).toFixed(1) + '%', '耗时', ((Date.now() - t0) / 1000).toFixed(0) + 's');
+  for (const [m, v] of Object.entries(byMarket)) {
+    const n = v.ok + v.bad;
+    console.log('  ' + m + '：' + v.ok + '/' + n + ' (' + (v.ok / n * 100).toFixed(1) + '%)'
+      + (v.bad ? '  失败样本 ' + fails.filter((s) => marketOf(s) === m).slice(0, 8).join(' ') : ''));
+  }
+
+  /* 90% 以下才判死：那才是上游整体挂了。90~98% 之间照常产出增量——没抓到的
+     标的在前端保留上一版，比整轮丢弃好得多；12-01 就是覆盖率 83.7% 把 5936 只
+     已经抓到的数据一起埋了。能不能重打基线由 workflow 读 coverage.json 决定。 */
+  if (cover < 0.90) {
+    console.error('::error::覆盖率 ' + (cover * 100).toFixed(1) + '% < 90%，本轮不产出');
     process.exit(2);
+  }
+  if (cover < 0.98) {
+    console.log('::warning::覆盖率 ' + (cover * 100).toFixed(1) + '% < 98%，本轮只发增量、不重打基线');
   }
 }
 

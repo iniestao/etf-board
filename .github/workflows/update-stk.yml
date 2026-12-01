@@ -81,6 +81,30 @@ jobs:
       - name: 抓个股日线（约 7000 只）
         run: node pipeline/gen_stk_hist.mjs
 
+      # 覆盖率决定这轮能不能重打基线：基线是一份完整快照，缺 5% 的 bin 会让
+      # 那些票点开直接空图，比晚一天更好不了一点。增量没有这个问题——没抓到的
+      # 标的在前端继续用上一版，下一轮补上就行。
+      - name: 覆盖率检查
+        id: cov
+        run: |
+          python3 - <<'PY'
+          import json, os
+          c = json.load(open('dist/stk/coverage.json'))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(('low=1' if c['low'] else 'low=0') + '\n')
+              f.write(f"cover={c['cover']*100:.1f}\n")
+          lines = ['| 市场 | 成功 | 失败 | 覆盖率 |', '|---|---|---|---|']
+          for m, v in c['byMarket'].items():
+              n = v['ok'] + v['bad']
+              lines.append(f"| {m} | {v['ok']} | {v['bad']} | {v['ok']/n*100:.1f}% |")
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write(f"### 个股日线：{c['ok']}/{c['total']} = {c['cover']*100:.1f}%\n\n")
+              f.write('\n'.join(lines) + '\n')
+              if c.get('fails'):
+                  f.write('\n失败前 40：`' + ' '.join(c['fails'][:40]) + '`\n')
+          print('\n'.join(lines))
+          PY
+
       - name: 基线 / 增量
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -91,7 +115,15 @@ jobs:
           # 改过清单（新增指数/期货/新上市）时必须重打：--inc 只处理 state 里有
           # 上一版记录的标的，新加的那些会被整批跳过，bin 要等到周六那一轮才出现，
           # 而这中间点开就是「该股日线还没生成」。
+          NEED_BASE=0
           if [ "${{ inputs.force_base }}" = "true" ] || [ -z "$BASE" ] || [ "$BASE" \< "$CUT" ]; then
+            NEED_BASE=1
+          fi
+          if [ "$NEED_BASE" = "1" ] && [ "${{ steps.cov.outputs.low }}" = "1" ]; then
+            echo "::warning::覆盖率 ${{ steps.cov.outputs.cover }}% < 98%，跳过基线重建，本轮只发增量"
+            NEED_BASE=0
+          fi
+          if [ "$NEED_BASE" = "1" ]; then
             echo "重打基线（上一次 $BASE）"
             python3 alpha/compute_stk.py --base
             PUB=$(mktemp -d)

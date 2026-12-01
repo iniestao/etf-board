@@ -17,9 +17,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      # 直接跑生产脚本抓几只北交所：比逐个 URL 试更能说明「修完到底通不通」
+      - name: 生产脚本试抓
+        run: |
+          node pipeline/gen_stk_hist.mjs --only bj920491,bj920006,bj920571,bj920961,sh600519
+          echo "--- coverage.json ---"
+          cat dist/stk/coverage.json
+          echo
+          python3 - <<'PY'
+          import json, glob
+          for f in sorted(glob.glob('dist/stk/raw/*.json')):
+              j = json.load(open(f))
+              r = j['r']
+              print(f"{j['s']:10s} bars={len(r):4d} 首={r[0][0]} 尾={r[-1][0]} 收={r[-1][4]} 额={r[-1][6]}")
+          PY
 
       - name: 逐组合探测
         env:
@@ -37,7 +54,7 @@ jobs:
               status = r.status;
               body = await r.text();
               bytes = Buffer.byteLength(body);
-              note = pick ? pick(body) : body.slice(0, 80).replace(/\s+/g, ' ');
+              note = pick ? await pick(body) : body.slice(0, 80).replace(/\s+/g, ' ');
             } catch (e) {
               note = 'ERR ' + (e.name || '') + ' ' + (e.message || '');
             }
