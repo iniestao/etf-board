@@ -440,6 +440,36 @@ async function repairHoles() {
   }
 }
 
+/* ---------------------------------------------------------------- 尾部对齐
+
+   两个市场的份额轴必须逐格对齐：gen_shares 用并集重建日期轴、按 indexOf
+   对齐每一只的数组，某一边单独多出一天时，那一天在页面上就是「半个市场
+   全零申赎」——数字没错，是另一边真的没有数据。
+
+   沪市上交所 18:00 后就发布，深市要等 T+1 早间才是最终值，这个窗口里天然
+   会差一天。所以只要有一边没到，另一边也不许往前跑：把多出来的尾部裁掉，
+   下一轮两边都有的时候一起补（份额历史不丢，sh_hist.json 里还在轴上）。 */
+async function alignTails() {
+  const all = await loadShares();
+  if (all.length < 2) return;
+  const min = Math.min(...all.map((m) => m.d.length));
+  let n = 0;
+  for (const m of all) {
+    if (m.d.length <= min) continue;
+    const lost = m.d.slice(min);
+    while (m.d.length > min) {
+      m.d.pop();
+      for (const arr of Object.values(m.c)) arr.pop();
+    }
+    m.raw.d = m.d; m.raw.c = m.c;
+    m.raw.imported = new Date().toISOString();
+    if (!DRY) await writeSharesFile(m.mkt === 'SZ' ? SZ_F : SH_F, m.raw);
+    log(`  ! ${m.mkt} 比另一边多 ${lost.length} 天（${lost.join(' ')}），裁掉——份额轴两边必须对齐`);
+    n++;
+  }
+  if (!n) log('  · 两边轴对齐');
+}
+
 // ---------------------------------------------------------------- 价格与折算
 function openDb() {
   if (!existsSync(DBF)) throw new Error(`找不到 ${DBF}（先跑 data/import_etf.mjs）`);
@@ -536,7 +566,7 @@ async function main() {
   /* 空洞修补夹在两者之间：fix-last 动的是轴末日那一格，fetch 会把轴往前推，
      推之前先把历史空洞填掉，否则它跟着轴一起往前漂，扫窗很快就够不着了。 */
   if (flag('holes') || flag('fetch')) await repairHoles();
-  if (flag('fetch')) await fetchAppend(manifest);
+  if (flag('fetch')) { await fetchAppend(manifest); await alignTails(); }
 
   log('\n[1/5] 载入份额');
   const files = await loadShares();

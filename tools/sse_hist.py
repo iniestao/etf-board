@@ -146,11 +146,16 @@ def main():
         sys.exit('全部失败：上交所接口不可达或被限流')
 
     # 合并日期轴 + 数据
-    # 只把「轴上本来就有」或「这次真抓到了」的日期并进来。轴尾延伸出来的日子
-    # （比如今天）在上交所还没发布时抓不到，若也塞进轴，末位就是一个全 null
-    # 的空列——下游 gen_shares 拿末位当末日算净流入，得到一整片空值，自检还会
-    # 除以 0。宁可让轴停在上一个有数据的交易日。
-    all_dates = sorted({d for d in dates if got.get(d)} | set(old['d'] if old else []))
+    # 轴仍以深市那份（base['d']）为准：份额轴必须两个市场逐格对齐，深市要等
+    # T+1 早间才有最终值，它还没往前跑，沪市就不能单独多出一天——否则并集轴上
+    # 那一天只有沪市有值，深市一片空白，页面上就是「深市全市场零申赎」。
+    # 轴尾延伸出来的日子（今天）只用于**抓取**，抓到了也先不进轴，等深市推上来
+    # 下一轮再写。--date 是人工指定单日，不受这条约束。
+    if a.date:
+        keep = set(dates)
+    else:
+        keep = set(base['d']) if base else set()
+    all_dates = sorted(keep | set(old['d'] if old else []))
     codes = set()
     for m in got.values():
         if m:
