@@ -243,6 +243,26 @@ function toShares(sym, bars) {
   return bars.map((b) => [b[0], b[1], b[2], b[3], b[4], b[5] * 100, b[6]]);
 }
 
+/* 盘中抓到的当天 K 线是「还没收盘的快照」。增量只追加 dates > pdate，
+   这根一旦写成收盘价就再也不会被修改——直到下周重打基线。2026-12-01
+   上午手动补跑时实测：10:00 抓 bj920491，最后一根是 20261201，收 20.82。
+   所以收盘前把当天那根剔掉，宁可少一天也不能错一天。 */
+function dropUnclosed(sym, bars) {
+  let closeAt;
+  if (/^(sh|sz|bj)/.test(sym)) closeAt = 1505;      // 15:00 收盘，留 5 分钟
+  else if (sym.startsWith('hk')) closeAt = 1615;    // 16:00 收市竞价，留 15 分钟
+  else return bars;                                  // 美股在北京夜里已收盘，不处理
+  const bj = new Date(Date.now() + 8 * 3600 * 1000);
+  const hhmm = bj.getUTCHours() * 100 + bj.getUTCMinutes();
+  if (hhmm >= closeAt) return bars;
+  const ymd = bj.getUTCFullYear() * 10000 + (bj.getUTCMonth() + 1) * 100 + bj.getUTCDate();
+  if (bars.length && bars[bars.length - 1][0] === ymd) {
+    const t = bars.slice(0, -1);
+    return t.length ? t : bars;
+  }
+  return bars;
+}
+
 async function grab(sym) {
   /* 东财偶发空包（同一只票连打三次，第一次空、二三两次正常），不是个别标的
      的问题：2026-11-28 抽样 20 只美股，单次成功率 100%，但并发跑到 8 的时候
@@ -265,7 +285,7 @@ async function grab(sym) {
     for (let k = 0; k < t.n; k++) {
       try {
         const bars = await t.f();
-        if (bars && bars.length) return toShares(sym, bars);
+        if (bars && bars.length) return dropUnclosed(sym, toShares(sym, bars));
       } catch (e) { /* 换下一次 / 下一个源 */ }
       if (k + 1 < t.n) await sleep(t.gap * (k + 1));
     }
