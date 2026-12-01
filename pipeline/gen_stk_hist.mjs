@@ -247,11 +247,25 @@ function toShares(sym, bars) {
    这根一旦写成收盘价就再也不会被修改——直到下周重打基线。2026-12-01
    上午手动补跑时实测：10:00 抓 bj920491，最后一根是 20261201，收 20.82。
    所以收盘前把当天那根剔掉，宁可少一天也不能错一天。 */
+/* 各指数的收盘时刻（北京时间 HHMM）。没列出的（美股指数、四个外盘期货）
+   在北京白天要么已经收盘、要么 24 小时连续交易，没有「未完成日线」这回事。
+   漏掉指数是 12-01 那轮的坑：个股剔了当天，ix_sh 却把 10:40 的 3658.74
+   当成 12-01 收盘写进 state，收盘后增量只追加 dates > pdate，这根就再也
+   改不回来了。 */
+const IDX_CLOSE = {
+  ix_sh: 1505, ix_kc50: 1505, ix_cyb: 1505,
+  ix_hstech: 1615,
+  ix_n225: 1435,   // 东京 15:00 = 北京 14:00
+  ix_ks11: 1500,   // 首尔 15:30 = 北京 14:30
+};
+
 function dropUnclosed(sym, bars) {
-  let closeAt;
-  if (/^(sh|sz|bj)/.test(sym)) closeAt = 1505;      // 15:00 收盘，留 5 分钟
-  else if (sym.startsWith('hk')) closeAt = 1615;    // 16:00 收市竞价，留 15 分钟
-  else return bars;                                  // 美股在北京夜里已收盘，不处理
+  let closeAt = IDX_CLOSE[sym];
+  if (!closeAt) {
+    if (/^(sh|sz|bj)/.test(sym)) closeAt = 1505;      // 15:00 收盘，留 5 分钟
+    else if (sym.startsWith('hk')) closeAt = 1615;    // 16:00 收市竞价，留 15 分钟
+    else return bars;
+  }
   const bj = new Date(Date.now() + 8 * 3600 * 1000);
   const hhmm = bj.getUTCHours() * 100 + bj.getUTCMinutes();
   if (hhmm >= closeAt) return bars;
