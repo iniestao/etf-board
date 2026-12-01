@@ -86,6 +86,22 @@ def main():
     if base:
         print('基准日期轴：%s ~ %s，共 %d 天（取自 %s）' % (dates[0], dates[-1], len(dates), base['src']))
 
+    # 轴是深市份额文件的日期，深市一天没补上，轴就停在昨天——`--days 4` 于是
+    # 永远在旧日期上打转。2026-12-01 就是这样：轴停在 11-27，连跑几轮都只回补
+    # 11-24~11-27，11-30 永远补不到。把轴尾之后到今天的工作日并进来（节假日
+    # 抓不到自然是空表，会走 pending 分支留 None，不会写错）。
+    if dates:
+        _t = dt.date.fromisoformat(dates[-1])
+        _today = dt.date.today()
+        _extra = []
+        while _t < _today:
+            _t += dt.timedelta(days=1)
+            if _t.weekday() < 5:
+                _extra.append(_t.isoformat())
+        if _extra:
+            print('轴尾 %s 之后补进 %d 个工作日：%s' % (dates[-1], len(_extra), ', '.join(_extra)))
+            dates = dates + _extra
+
     if a.date:
         dates = [a.date]
     else:
@@ -148,8 +164,11 @@ def main():
     for c in codes:
         arr = []
         for d in all_dates:
-            if c in got.get(d, {}):
-                arr.append(got[d][c])
+            # got[d] 在抓取失败时是 None（不是缺键），`c in None` 会直接抛
+            # TypeError —— 以前轴里不会有「未发布」的日期，加了轴尾延伸才暴露。
+            gd = got.get(d) or {}
+            if c in gd:
+                arr.append(gd[c])
             elif old and c in old['c'] and d in old['d']:
                 arr.append(old['c'][c][old['d'].index(d)])
             else:

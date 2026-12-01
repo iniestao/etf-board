@@ -292,23 +292,48 @@ async function fetchAppend(mk) {
 
     const fill = daysBetween(m.d[m.d.length - 1]);
     if (!fill.length) { log(`  ✗ ${m.mkt} 价格库里没有更晚的交易日，不追加`); continue; }
-    if (fill.length > 1) {
-      log(`  ! ${m.mkt} 断档 ${fill.length - 1} 天（${fill.slice(0, -1).join(' ')}），按 null 补齐以保证轴对齐`);
+
+    /* 中间缺的交易日不能直接写 null：两家交易所都支持按日期回查（深交所
+       CATALOGID=1945 的 txtDate、上交所的 STAT_DATE），断档是能补回来的。
+       以前这里一律补 null，2026-11-30 那轮主流水线被 90 分钟上限砍掉、没跑到
+       份额这步，那天就在轴里留了个永久空洞——之后没有任何逻辑会回头看它。 */
+    const bf = new Map();
+    const holes = fill.slice(0, -1);
+    if (holes.length) {
+      log(`  ! ${m.mkt} 断档 ${holes.length} 天（${holes.join(' ')}），逐日回补`);
+      for (const d of holes.slice(-15)) {
+        let g = null;
+        if (m.mkt === 'SZ') g = await fetchSZSE(d);
+        else {
+          const r = await fetchSH(d);
+          if (r.st === 'ok') g = r.data;
+          else log(`    · ${m.mkt} ${d} 还没发布${r.at ? '（报表停在 ' + r.at + '）' : ''}`);
+        }
+        if (g) { bf.set(d, g); log(`    ↻ ${m.mkt} ${d} 补 ${Object.keys(g).length} 只`); }
+        else log(`    · ${m.mkt} ${d} 回补不到，留空`);
+      }
     }
+
     m.d.push(...fill);
-    const gap = fill.length - 1;
+    const at = new Map(fill.map((d, i) => [d, m.d.length - fill.length + i]));
     let filled = 0;
     for (const [code, arr] of Object.entries(m.c)) {
-      for (let i = 0; i < gap; i++) arr.push(null);
-      if (got[code]) { arr.push(got[code]); filled++; } else arr.push(null);
+      for (const d of fill) {
+        const g = d === T ? got : bf.get(d);
+        const v = g && g[code] != null ? g[code] : null;
+        arr.push(v);
+        if (d === T && v != null) filled++;
+      }
     }
-    // 当天新上市、老表里没有的代码
-    for (const [code, v] of Object.entries(got)) {
-      if (m.c[code]) continue;
-      m.c[code] = new Array(m.d.length).fill(null);
-      m.c[code][m.d.length - 1] = v;
-      m.n[code] = '';
-      filled++;
+    // 断档日或当天新上市、老表里没有的代码
+    for (const [d, g] of [[T, got], ...bf]) {
+      for (const [code, v] of Object.entries(g)) {
+        if (m.c[code]) continue;
+        m.c[code] = new Array(m.d.length).fill(null);
+        m.c[code][at.get(d)] = v;
+        m.n[code] = '';
+        if (d === T) filled++;
+      }
     }
     m.raw.d = m.d; m.raw.c = m.c; m.raw.n = m.n;
     m.raw.imported = new Date().toISOString();
@@ -359,8 +384,51 @@ async function fixLastShares() {
   }
 }
 
-// ---------------------------------------------------------------- 价格与折算
+/* ---------------------------------------------------------------- 修补空洞
 
+   轴上的某一天整列是 null（当时数据源没发布，或流水线被砍没跑到份额这步），
+   之后不会有任何逻辑回头补它：fetchAppend 只看轴末日**往后**，fixLastShares
+   只修末日那一格。2026-11-30 就是这种情形——主流水线被 90 分钟上限砍死，
+   那天在轴里留了个洞，到 12-01 还在。
+   两家交易所都支持按日期回查，所以每轮先扫最近 SCAN 天，把空的补上。 */
+async function repairHoles() {
+  const SCAN = 12;
+  const MIN = 100;               // 正常一天 700+ 只，低于 100 视为空洞
+  log('\n[holes] 扫描轴尾空洞');
+  for (const m of await loadShares()) {
+    const holes = [];
+    for (let i = Math.max(0, m.d.length - SCAN); i < m.d.length; i++) {
+      let n = 0;
+      for (const arr of Object.values(m.c)) if (arr[i] != null) n++;
+      if (n < MIN) holes.push(i);
+    }
+    if (!holes.length) { log(`  · ${m.mkt} 最近 ${SCAN} 天没有空洞`); continue; }
+    log(`  · ${m.mkt} 空洞 ${holes.length} 天：${holes.map((i) => m.d[i]).join(' ')}`);
+    let fixed = 0;
+    for (const i of holes) {
+      const day = m.d[i];
+      let g = null;
+      if (m.mkt === 'SZ') g = await fetchSZSE(day);
+      else { const r = await fetchSH(day); if (r.st === 'ok') g = r.data; }
+      if (!g) { log(`    · ${day} 仍拿不到（未发布或接口不可用）`); continue; }
+      let n = 0;
+      for (const [code, v] of Object.entries(g)) {
+        if (!m.c[code]) { m.c[code] = new Array(m.d.length).fill(null); m.n[code] = ''; }
+        m.c[code][i] = v;
+        n++;
+      }
+      fixed++;
+      log(`    ✓ ${day} 补 ${n} 只`);
+    }
+    if (fixed) {
+      m.raw.d = m.d; m.raw.c = m.c; m.raw.n = m.n;
+      m.raw.imported = new Date().toISOString();
+      if (!DRY) await writeSharesFile(m.mkt === 'SZ' ? SZ_F : SH_F, m.raw);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 价格与折算
 function openDb() {
   if (!existsSync(DBF)) throw new Error(`找不到 ${DBF}（先跑 data/import_etf.mjs）`);
   const db = new DatabaseSync(DBF, { readOnly: true });
@@ -453,6 +521,9 @@ async function main() {
   } catch (e) { log(`  ! 读价格库失败（${e.message}），仍按 manifest 的日期`); }
 
   if (flag('fix-last')) await fixLastShares();
+  /* 空洞修补夹在两者之间：fix-last 动的是轴末日那一格，fetch 会把轴往前推，
+     推之前先把历史空洞填掉，否则它跟着轴一起往前漂，扫窗很快就够不着了。 */
+  if (flag('holes') || flag('fetch')) await repairHoles();
   if (flag('fetch')) await fetchAppend(manifest);
 
   log('\n[1/5] 载入份额');
