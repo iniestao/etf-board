@@ -45,12 +45,12 @@ jobs:
           set -e
           python3 - <<'PY'
           import json, struct, pathlib, sys
-          import numpy as np
 
           INC = pathlib.Path('stk/inc')
           SHARDS = 16
           NF = 17
-          TARGET = '20261130'
+          ROW = NF * 4                    # 一行的字节数
+          TARGET = 20261130
           SRC = '20261201'
 
           state_f = pathlib.Path('stk/state.json')
@@ -67,9 +67,8 @@ jobs:
               for _ in range(n):
                   sym = b[off:off+8].rstrip(b'\0').decode(); off += 8
                   ln = struct.unpack('<I', b[off:off+4])[0]; off += 4
-                  ds = np.frombuffer(b[off:off+ln*4], dtype='<i4').copy(); off += ln*4
-                  vs = np.frombuffer(b[off:off+ln*NF*4], dtype='<f4').reshape(ln, NF).copy()
-                  off += ln*NF*4
+                  ds = struct.unpack(f'<{ln}i', b[off:off+ln*4]); off += ln*4
+                  vs = b[off:off+ln*ROW]; off += ln*ROW
                   out.append((sym, ds, vs))
               if off != len(b):
                   print(f'  警告 {p.name} 尾部多余 {len(b)-off} 字节')
@@ -77,11 +76,11 @@ jobs:
 
           def write_shard(p, rows):
               buf = bytearray(b'STK1') + len(rows).to_bytes(4, 'little')
-              for sym, ds, vs in rows:
+              for sym, day, row in rows:
                   buf += sym.encode('ascii').ljust(8, b'\0')[:8]
-                  buf += len(ds).to_bytes(4, 'little')
-                  buf += ds.astype('<i4').tobytes()
-                  buf += vs.astype('<f4').tobytes()
+                  buf += (1).to_bytes(4, 'little')
+                  buf += struct.pack('<i', day)
+                  buf += row
               p.write_bytes(bytes(buf))
 
           total = kept = 0
@@ -95,18 +94,20 @@ jobs:
               out = []
               for sym, ds, vs in rows:
                   total += 1
-                  hit = np.where(ds == int(TARGET))[0]
-                  if len(hit):
-                      i = hit[0]
-                      out.append((sym, ds[i:i+1], vs[i:i+1]))
-                      # 日期和 close 必须取自同一根 K 线：期货的 state 里存的是
-                      # 12-01 盘中价，只改日期会再触发一次整段替换
-                      st[sym] = [int(TARGET), round(float(vs[i, 3]), 4)]
-                      kept += 1
-                  else:
+                  try:
+                      i = ds.index(TARGET)
+                  except ValueError:
                       miss.append(sym)
+                      continue
+                  row = vs[i*ROW:(i+1)*ROW]
+                  out.append((sym, TARGET, row))
+                  # 日期和 close 必须取自同一根 K 线：期货的 state 里存的是
+                  # 12-01 盘中价，只改日期会再触发一次整段替换
+                  close = struct.unpack('<f', row[3*4:4*4])[0]
+                  st[sym] = [TARGET, round(close, 4)]
+                  kept += 1
               write_shard(INC / f'{TARGET}-{k}.bin', out)
-              print(f'  片 {k}: 入 {len(rows)} 出 {len(out)}  {len(out)*88//1024} KB')
+              print(f'  片 {k}: 入 {len(rows)} 出 {len(out)}  {(len(out)*(12+4+ROW))//1024} KB')
 
           print(f'合计 {total} 只，抽到 {TARGET} 的 {kept} 只，缺 {len(miss)} 只')
           if miss:
@@ -130,7 +131,7 @@ jobs:
           idx['days'] = live
           idxf.write_text(json.dumps(idx, separators=(',', ':')))
 
-          state['d'] = TARGET
+          state['d'] = str(TARGET)
           state_f.write_text(json.dumps(state, separators=(',', ':')))
           print('index.days =', idx['days'])
           PY
