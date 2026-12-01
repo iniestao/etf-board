@@ -1,0 +1,98 @@
+name: 探测行情源
+
+# 上游（东财/腾讯/新浪）对某些代码段突然返回空包时，沙箱里访问不了这些域名，
+# 只能借 runner 的出口逐个组合试，把「到底哪条路通」摊在一张表里。
+# 2026-12-01 北交所 920 段整段抓不到，就是靠它定位的。
+
+on:
+  workflow_dispatch:
+    inputs:
+      syms:
+        description: 要探测的代码，逗号分隔
+        required: false
+        default: 'bj920491,sz300308'
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 逐组合探测
+        env:
+          SYMS: ${{ inputs.syms }}
+        run: |
+          node --input-type=module - <<'JS'
+          const UA = { 'User-Agent': 'Mozilla/5.0', Referer: 'https://quote.eastmoney.com/' };
+          const syms = (process.env.SYMS || 'bj920491').split(',').map(s => s.trim()).filter(Boolean);
+
+          async function probe(label, url, pick) {
+            const t0 = Date.now();
+            let status = '-', bytes = 0, note = '', body = '';
+            try {
+              const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(15000) });
+              status = r.status;
+              body = await r.text();
+              bytes = Buffer.byteLength(body);
+              note = pick ? pick(body) : body.slice(0, 80).replace(/\s+/g, ' ');
+            } catch (e) {
+              note = 'ERR ' + (e.name || '') + ' ' + (e.message || '');
+            }
+            console.log([label.padEnd(34), status.padEnd(4), String(bytes).padEnd(9),
+              (Date.now() - t0 + 'ms').padEnd(7), note].join(' | '));
+          }
+
+          const kline = (extra) => async (body) => {
+            try {
+              const j = JSON.parse(body);
+              const k = j?.data?.klines;
+              if (!Array.isArray(k)) return 'data=' + JSON.stringify(j?.data)?.slice(0, 60);
+              return `klines=${k.length} 首=${k[0]?.slice(0, 10)} 尾=${k.at(-1)?.slice(0, 10)}`;
+            } catch { return 'not json: ' + body.slice(0, 60); }
+          };
+
+          for (const sym of syms) {
+            console.log('\n===== ' + sym + ' =====');
+            const code = sym.slice(2);
+            const mkt = sym.startsWith('sh') ? '1' : '0';
+            const emBase = 'https://push2his.eastmoney.com/api/qt/stock/kline/get';
+
+            for (const fqt of ['0', '1', '2']) {
+              for (const sid of [`${mkt}.${code}`, `0.${code}`, `1.${code}`]) {
+                const u = `${emBase}?secid=${sid}&klt=101&fqt=${fqt}&lmt=20&end=20500101`
+                  + '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61';
+                await probe(`EM kline ${sid} fqt=${fqt}`, u, kline());
+              }
+            }
+
+            await probe('EM quote f43/f57/f58',
+              `https://push2.eastmoney.com/api/qt/stock/get?secid=${mkt}.${code}&fields=f43,f57,f58,f60,f107`,
+              (b) => b.slice(0, 90));
+
+            await probe('EM suggest',
+              `https://searchapi.eastmoney.com/api/suggest/get?input=${code}&type=14&token=D43BF722C8E33BDC906FB84D85E326E8&count=5`,
+              (b) => b.slice(0, 160));
+
+            for (const txCode of [sym, 'sz' + code, 'sh' + code]) {
+              await probe(`TX fqkline ${txCode}`,
+                `https://ifzq.gtimg.cn/appstock/app/fqkline/get?param=${txCode},day,,,20,qfq`,
+                (b) => {
+                  try {
+                    const j = JSON.parse(b);
+                    const n = j?.data?.[txCode];
+                    const rows = n?.qfqday || n?.day;
+                    return Array.isArray(rows) ? `rows=${rows.length} 尾=${rows.at(-1)?.[0]}` : 'no rows ' + Object.keys(j?.data || {}).join(',');
+                  } catch { return b.slice(0, 60); }
+                });
+            }
+
+            for (const snCode of [sym, 'sz' + code, 'sh' + code]) {
+              await probe(`SINA kline ${snCode}`,
+                `https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=${snCode}&scale=240&ma=no&datalen=20`,
+                (b) => b.slice(0, 70).replace(/\s+/g, ' '));
+            }
+          }
+          JS
