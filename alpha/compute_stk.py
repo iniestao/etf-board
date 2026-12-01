@@ -137,12 +137,14 @@ def main() -> None:
         new_state: dict[str, list] = {}
         prev_state = state.get('s', {})
         n_add = n_full = n_skip = 0
+        last_seen = 0
         for sym in syms:
             df = load(sym)
             if df is None:
                 continue
             df = with_indicators(df)
             dates, vals = tail_rows(df)
+            last_seen = max(last_seen, int(dates[-1]))
             new_state[sym] = [int(dates[-1]), round(float(vals[-1, HIST_FIELDS.index('close')]), 4)]
             prev = state.get('s', {}).get(sym)
             if not prev:
@@ -167,6 +169,14 @@ def main() -> None:
             k = shard_of(sym)
             buckets.setdefault(k, []).append((sym, int(keep.sum()), dates[keep], vals[keep]))
 
+        # 分片名必须跟着数据走，不能跟着运行日走：GitHub 的 schedule 偶尔会
+        # 延迟十几个小时（2026-11-30 那轮 17:20 的 cron 到次日 06:38 才跑），
+        # 那时 --inc 传的是新的一天，但 K 线里最新还是上一交易日。分片名写成
+        # 运行日，前端按 days 过滤时就会把已经补过的那根再取一遍。
+        realday = str(last_seen) if last_seen else day
+        if realday != day:
+            print(f'  数据最新 {realday}（运行日 {day}），分片按 {realday} 命名')
+
         for k, items in buckets.items():
             items.sort(key=lambda x: x[0])
             buf = bytearray(b'STK1')
@@ -176,7 +186,7 @@ def main() -> None:
                 buf += int(n).to_bytes(4, 'little')
                 buf += ds.astype('<i4').tobytes()
                 buf += vs.astype('<f4').tobytes()
-            (INC / (day + '-' + str(k) + '.bin')).write_bytes(bytes(buf))
+            (INC / (realday + '-' + str(k) + '.bin')).write_bytes(bytes(buf))
 
         merged = {**prev_state, **new_state}
         idxf = INC / 'index.json'
@@ -186,18 +196,18 @@ def main() -> None:
                 idx = json.loads(idxf.read_text())
             except Exception:
                 pass
-        if day not in idx['days'] and any((INC / f'{day}-{k}.bin').exists() for k in range(SHARDS)):
-            idx['days'] = (idx['days'] + [day])[-30:]
+        if realday not in idx['days'] and any((INC / f'{realday}-{k}.bin').exists() for k in range(SHARDS)):
+            idx['days'] = sorted(set(idx['days'] + [realday]))[-30:]
         idx['n'] = len(merged)
         idxf.write_text(json.dumps(idx, separators=(',', ':')))
 
         # 只覆盖本轮抓到的标的：抓取会有 1%~10% 的缺口，整份覆盖会把没抓到的
         # 从 state 里抹掉，下一轮它们就成了「没有上一次收盘」的新标的，一直被
         # 跳过、直到重打基线。2026-12-01 覆盖率 83.7% 那次差点就这么干。
-        STATE.write_text(json.dumps({'d': day, 's': merged}, separators=(',', ':')))
-        print(f'增量 {day}: 新增 {n_add} 只 / 整段替换 {n_full} 只 / 无变化 {n_skip} 只 / '
+        STATE.write_text(json.dumps({'d': realday, 's': merged}, separators=(',', ':')))
+        print(f'增量 {realday}: 新增 {n_add} 只 / 整段替换 {n_full} 只 / 无变化 {n_skip} 只 / '
               f'状态 {len(merged)} 只（本轮抓到 {len(new_state)}，沿用旧 {len(merged) - len(new_state)}）/ '
-              f'{len(buckets)} 个分片 / {sum(p.stat().st_size for p in INC.glob(day + "-*.bin")) // 1024} KB')
+              f'{len(buckets)} 个分片 / {sum(p.stat().st_size for p in INC.glob(realday + "-*.bin")) // 1024} KB')
         return
 
     # ---- 全量 ----
