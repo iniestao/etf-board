@@ -1,0 +1,160 @@
+name: 修复个股增量分片
+
+# 一次性作业，跑完即可删除。
+#
+# 背景：2026-12-01 13:14 手动补 11-30 那轮，state 里 5577 只 A 股的日期被人工
+# 退回 11-27、但 close 还是 11-30 的收盘价，compute_stk 的断层判定
+# (SHIFT_TOL=0.3%) 因此对几乎每只票都成立，走了「整段替换」——每只写 500 根
+# 完整历史，16 个分片从 800KB 膨胀到 210MB。
+#
+# 数据本身是对的（11-30 那根确实在里面），只是体积没法用。本作业从这 16 个
+# 分片里把 11-30 那一根抽出来另存为 20261130-*.bin，删掉 20261201-*.bin，并把
+# state 的日期改成与 close 配对的 11-30，让今晚那轮恢复「只追加一根」。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: etf-stk-repair
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出 data 分支
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          git init -q repo
+          cd repo
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 1 origin data
+          git checkout -q -B data FETCH_HEAD
+          git config user.name "etf-board-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: 抽取 11-30 并重打包
+        working-directory: repo
+        run: |
+          set -e
+          python3 - <<'PY'
+          import json, struct, pathlib, sys
+          import numpy as np
+
+          INC = pathlib.Path('stk/inc')
+          SHARDS = 16
+          NF = 17
+          TARGET = '20261130'
+          SRC = '20261201'
+
+          state_f = pathlib.Path('stk/state.json')
+          state = json.loads(state_f.read_text())
+          st = state['s']
+
+          def read_shard(p):
+              b = p.read_bytes()
+              if b[:4] != b'STK1':
+                  raise SystemExit(f'{p} 头不对: {b[:4]}')
+              n = struct.unpack('<I', b[4:8])[0]
+              off = 8
+              out = []
+              for _ in range(n):
+                  sym = b[off:off+8].rstrip(b'\0').decode(); off += 8
+                  ln = struct.unpack('<I', b[off:off+4])[0]; off += 4
+                  ds = np.frombuffer(b[off:off+ln*4], dtype='<i4').copy(); off += ln*4
+                  vs = np.frombuffer(b[off:off+ln*NF*4], dtype='<f4').reshape(ln, NF).copy()
+                  off += ln*NF*4
+                  out.append((sym, ds, vs))
+              if off != len(b):
+                  print(f'  警告 {p.name} 尾部多余 {len(b)-off} 字节')
+              return out
+
+          def write_shard(p, rows):
+              buf = bytearray(b'STK1') + len(rows).to_bytes(4, 'little')
+              for sym, ds, vs in rows:
+                  buf += sym.encode('ascii').ljust(8, b'\0')[:8]
+                  buf += len(ds).to_bytes(4, 'little')
+                  buf += ds.astype('<i4').tobytes()
+                  buf += vs.astype('<f4').tobytes()
+              p.write_bytes(bytes(buf))
+
+          total = kept = 0
+          miss = []
+          for k in range(SHARDS):
+              src = INC / f'{SRC}-{k}.bin'
+              if not src.exists():
+                  print(f'  片 {k} 缺失，跳过')
+                  continue
+              rows = read_shard(src)
+              out = []
+              for sym, ds, vs in rows:
+                  total += 1
+                  hit = np.where(ds == int(TARGET))[0]
+                  if len(hit):
+                      i = hit[0]
+                      out.append((sym, ds[i:i+1], vs[i:i+1]))
+                      # 日期和 close 必须取自同一根 K 线：期货的 state 里存的是
+                      # 12-01 盘中价，只改日期会再触发一次整段替换
+                      st[sym] = [int(TARGET), round(float(vs[i, 3]), 4)]
+                      kept += 1
+                  else:
+                      miss.append(sym)
+              write_shard(INC / f'{TARGET}-{k}.bin', out)
+              print(f'  片 {k}: 入 {len(rows)} 出 {len(out)}  {len(out)*88//1024} KB')
+
+          print(f'合计 {total} 只，抽到 {TARGET} 的 {kept} 只，缺 {len(miss)} 只')
+          if miss:
+              print('  缺样本', ' '.join(miss[:12]))
+
+          # 安全阀：5577 只 A 股 + 669 港股都该有 11-30，低于 5500 说明解析错了
+          if kept < 5500:
+              raise SystemExit(f'只抽到 {kept} 只，中止')
+
+          # 删旧分片
+          for k in range(SHARDS):
+              p = INC / f'{SRC}-{k}.bin'
+              if p.exists():
+                  p.unlink()
+
+          # index：只保留磁盘上真实存在的分片。原来 days 里有个 20261129
+          # （周日，文件早被清掉了），前端会去取一个 404 的地址
+          idxf = INC / 'index.json'
+          idx = json.loads(idxf.read_text())
+          live = sorted({p.name.split('-')[0] for p in INC.glob('*.bin')})
+          idx['days'] = live
+          idxf.write_text(json.dumps(idx, separators=(',', ':')))
+
+          state['d'] = TARGET
+          state_f.write_text(json.dumps(state, separators=(',', ':')))
+          print('index.days =', idx['days'])
+          PY
+
+      - name: 推送
+        working-directory: repo
+        run: |
+          set -e
+          git add -A stk
+          echo "--- 分片 ---"
+          ls -la stk/inc/*.bin | head -20
+          du -sh stk/inc
+          if git diff --cached --quiet; then
+            echo "没有变化"
+          else
+            git commit -q -F - <<'MSG'
+          fix(stk): 抽出 11-30 一根重打包，清掉整段替换写出的 210MB 分片
+
+          12-01 13:14 补跑那轮 state 的日期与 close 不配对（日期退回 11-27、close
+          还是 11-30 的），断层判定 0.3% 对几乎每只都成立，走了整段替换，16 个
+          分片共 210MB。这里把 11-30 那一根抽成 20261130-*.bin，删掉
+          20261201-*.bin，state 日期改成与 close 配对的 11-30——今晚那轮就能
+          恢复只追加 12-01 一根。
+          MSG
+            git push -q origin HEAD:data
+            echo pushed
+          fi
