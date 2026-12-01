@@ -41,7 +41,7 @@ jobs:
             } catch (e) {
               note = 'ERR ' + (e.name || '') + ' ' + (e.message || '');
             }
-            console.log([label.padEnd(34), status.padEnd(4), String(bytes).padEnd(9),
+            console.log([label.padEnd(34), String(status).padEnd(4), String(bytes).padEnd(9),
               (Date.now() - t0 + 'ms').padEnd(7), note].join(' | '));
           }
 
