@@ -102,8 +102,13 @@ async function fetchOne(code, start = START, attempt = 0) {
     }
     return data;
   } catch (e) {
+    /* WAF 403 不重试：那是 IP 级封禁，等 20s、40s 再来一次只会把封禁拖得更久。
+       2026-12-01 实测 476 个指数里大半是 403，每个退避 60 秒，60 分钟只走了
+       100 个，把整条流水线的 90 分钟上限吃光——后面的发布一步没跑。
+       直接抛，交给上层「沿用上一版」。 */
+    if (e.waf) throw e;
     if (attempt >= 2) throw e;
-    const wait = (e.waf ? 20000 : 1500) * Math.pow(2, attempt);
+    const wait = 1500 * Math.pow(2, attempt);
     console.error(`  ${code} ${e.message}，${wait / 1000}s 后重试（第 ${attempt + 1} 次）`);
     await sleep(wait);
     return fetchOne(code, start, attempt + 1);
@@ -186,9 +191,13 @@ async function main() {
   const items = [];
   const curves = new Map();
   let ok = 0, blank = 0, fail = 0, i = 0;
+  /* 熔断：连续 30 个 403 就认定中证把整个出口封了，不再一个个试。
+     不设这个，476 个指数 × 每个一次请求也要白跑十几分钟，而这十几分钟正是
+     整条流水线最缺的。 */
+  let wafStreak = 0, aborted = false;
 
   async function worker(slot) {
-    while (i < codes.length) {
+    while (i < codes.length && !aborted) {
       const code = codes[i++];
       const meta = mapAll[code] || {};
       let rows = null;
@@ -200,6 +209,16 @@ async function main() {
         rows = await fetchOne(code, inc ? dayAgo(DAYS) : START);
       } catch (e) {
         fail++;
+        if (e.waf) {
+          wafStreak++;
+          if (wafStreak >= 30 && !aborted) {
+            aborted = true;
+            console.error(`  连续 ${wafStreak} 个 403，判定中证 WAF 整段封禁，`
+              + '本批中止（已抓到的照常出表，其余沿用上一版）');
+          }
+        } else {
+          wafStreak = 0;
+        }
         const prev = oldBy.get(code);
         if (prev) items.push(prev);          // 沿用上一版，标 stale
         console.error(`  ✗ ${code} ${meta.n || ''} — ${e.message}`);
@@ -214,6 +233,7 @@ async function main() {
         continue;
       }
       ok++;
+      wafStreak = 0;                       // 有一个通了就说明没被封，重新计数
       curves.set(code, res.pts);
       items.push({
         c: code, n: meta.n || '', e: meta.e || 0,
