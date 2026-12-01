@@ -25,8 +25,10 @@ jobs:
 
       # 直接跑生产脚本抓几只北交所：比逐个 URL 试更能说明「修完到底通不通」
       - name: 生产脚本试抓
+        env:
+          SYMS: ${{ inputs.syms }}
         run: |
-          node pipeline/gen_stk_hist.mjs --only bj920491,bj920006,bj920571,bj920961,sh600519
+          node pipeline/gen_stk_hist.mjs --only "$SYMS"
           echo "--- coverage.json ---"
           cat dist/stk/coverage.json
           echo

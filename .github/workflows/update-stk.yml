@@ -159,7 +159,12 @@ jobs:
           git config user.name "etf-board-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           mkdir -p stk/inc
-          cp dist/stk/manifest.json dist/stk/state.json stk/
+          # manifest 只有重打基线（--base）才会生成；增量轮 cp 它必然 no such file，
+          # set -e 直接退出。2026-12-01 那轮就卡在这——抓取、增量都成功了，
+          # 死在最后一行 cp 上。增量本来也不该动 manifest：基线版本没变，
+          # 前端靠它判断本地那批 bin 是不是同一版。
+          cp dist/stk/state.json stk/
+          if [ -f dist/stk/manifest.json ]; then cp dist/stk/manifest.json stk/; fi
           cp dist/stk/inc/*.bin dist/stk/inc/index.json stk/inc/ 2>/dev/null || true
           # index 只留 30 天，磁盘上的旧分片一并清掉
           python3 -c "import json,os;d='stk/inc';f=os.path.join(d,'index.json');k=set(json.load(open(f))['days']) if os.path.exists(f) else set();[os.remove(os.path.join(d,n)) for n in os.listdir(d) if n.endswith('.bin') and n.split('-')[0] not in k]"

@@ -175,15 +175,26 @@ async function fromEastmoney(sym) {
     const u = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + sid
       + '&klt=101&fqt=' + fqt + '&lmt=' + BARS + '&end=20500101'
       + '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61';
-    const r = await fetch(u, { headers: SINA_UA, signal: AbortSignal.timeout(12000) });
+    let r;
+    try {
+      r = await fetch(u, { headers: SINA_UA, signal: AbortSignal.timeout(10000) });
+    } catch (e) {
+      /* 连接层（DNS / TCP / TLS / 超时）跟 secid 无关，换市场号也是白等。
+         美股要枚举 105/106/107/185/186 五个号，外层还有 3 次重试——最坏
+         15 发 × 12 秒一只。2026-12-01 那轮 241 只美股失败就是这么把 40 分钟
+         耗光的。直接返回，交给外层或补抓轮。 */
+      return null;
+    }
     if (!r.ok) continue;
-    const j = JSON.parse(await r.text());
-    const k = j && j.data && j.data.klines;
-    if (!Array.isArray(k) || k.length < 5) continue;
-    return k.map((s) => {
-      const a = s.split(',');
-      return [+a[0].replace(/-/g, ''), +a[1], +a[3], +a[4], +a[2], +a[5], +a[6]];
-    }).filter((b) => b[1] > 0 && b[4] > 0);
+    try {
+      const j = JSON.parse(await r.text());
+      const k = j && j.data && j.data.klines;
+      if (!Array.isArray(k) || k.length < 5) continue;
+      return k.map((s) => {
+        const a = s.split(',');
+        return [+a[0].replace(/-/g, ''), +a[1], +a[3], +a[4], +a[2], +a[5], +a[6]];
+      }).filter((b) => b[1] > 0 && b[4] > 0);
+    } catch (e) { continue; }
   }
   return null;
 }
@@ -242,8 +253,11 @@ async function grab(sym) {
      空回）比股票密。实测 14 个里 0.399006 第 3 次才通、104.CN00Y 第 2 次才通，
      按 3 次给会每天随机掉一两个，掉了又不会报错——只是那只的日线悄悄停在昨天。 */
   const idx = !!IDX_SECID[sym];
+  /* 美股只给 1 次：内部已经枚举 5 个市场号，等于自带 5 次机会；外层再乘 3
+     就是 15 发。A 股给 2 次，剩下的交给补抓轮。 */
+  const emTries = idx ? 5 : (sym.startsWith('gb_') ? 1 : 2);
   const tries = [
-    { f: () => fromEastmoney(sym), n: idx ? 5 : 3, gap: 300 },
+    { f: () => fromEastmoney(sym), n: emTries, gap: 300 },
     { f: () => fromTencent(sym), n: 1, gap: 0 },
     { f: () => fromSina(sym), n: 1, gap: 0 },
   ];
