@@ -146,7 +146,11 @@ def main():
         sys.exit('全部失败：上交所接口不可达或被限流')
 
     # 合并日期轴 + 数据
-    all_dates = sorted(set(dates) | set(old['d'] if old else []))
+    # 只把「轴上本来就有」或「这次真抓到了」的日期并进来。轴尾延伸出来的日子
+    # （比如今天）在上交所还没发布时抓不到，若也塞进轴，末位就是一个全 null
+    # 的空列——下游 gen_shares 拿末位当末日算净流入，得到一整片空值，自检还会
+    # 除以 0。宁可让轴停在上一个有数据的交易日。
+    all_dates = sorted({d for d in dates if got.get(d)} | set(old['d'] if old else []))
     codes = set()
     for m in got.values():
         if m:

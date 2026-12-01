@@ -290,15 +290,15 @@ async function fetchAppend(mk) {
       continue;
     }
 
-    const fill = daysBetween(m.d[m.d.length - 1]);
-    if (!fill.length) { log(`  ✗ ${m.mkt} 价格库里没有更晚的交易日，不追加`); continue; }
+    const fillAll = daysBetween(m.d[m.d.length - 1]);
+    if (!fillAll.length) { log(`  ✗ ${m.mkt} 价格库里没有更晚的交易日，不追加`); continue; }
 
     /* 中间缺的交易日不能直接写 null：两家交易所都支持按日期回查（深交所
        CATALOGID=1945 的 txtDate、上交所的 STAT_DATE），断档是能补回来的。
        以前这里一律补 null，2026-11-30 那轮主流水线被 90 分钟上限砍掉、没跑到
        份额这步，那天就在轴里留了个永久空洞——之后没有任何逻辑会回头看它。 */
     const bf = new Map();
-    const holes = fill.slice(0, -1);
+    const holes = fillAll.slice(0, -1);
     if (holes.length) {
       log(`  ! ${m.mkt} 断档 ${holes.length} 天（${holes.join(' ')}），逐日回补`);
       for (const d of holes.slice(-15)) {
@@ -314,6 +314,17 @@ async function fetchAppend(mk) {
       }
     }
 
+    /* 末日（T）拿不到数据就**不要**把它加进轴：轴停在上一个有数据的交易日，
+       比末尾多一格全 null 好得多——下游拿末位当末日算净流入，会得到一整片
+       空值，fix-shares 的自检 `zero/len(f)` 还会直接除以 0。
+       12-01 17:5x 就是这个状态：沪市要等 18:00 后发布，深市要等 T+1 早间。 */
+    const fill = got ? fillAll : holes;
+    if (!fill.length) {
+      log(`  ✗ ${m.mkt} ${T} 还没发布，轴停在 ${m.d[m.d.length - 1]}（次日自动补）`);
+      continue;
+    }
+    if (!got) log(`  · ${m.mkt} ${T} 还没发布，本次只补断档，轴推进到 ${fill[fill.length - 1]}`);
+
     m.d.push(...fill);
     const at = new Map(fill.map((d, i) => [d, m.d.length - fill.length + i]));
     let filled = 0;
@@ -327,7 +338,8 @@ async function fetchAppend(mk) {
     }
     // 断档日或当天新上市、老表里没有的代码
     for (const [d, g] of [[T, got], ...bf]) {
-      for (const [code, v] of Object.entries(g)) {
+      if (!fill.includes(d)) continue;          // got 为空时 T 不在轴里，别往别的日子写
+      for (const [code, v] of Object.entries(g || {})) {
         if (m.c[code]) continue;
         m.c[code] = new Array(m.d.length).fill(null);
         m.c[code][at.get(d)] = v;
