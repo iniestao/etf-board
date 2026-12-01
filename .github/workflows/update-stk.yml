@@ -101,7 +101,8 @@ jobs:
               n = v['ok'] + v['bad']
               lines.append(f"| {m} | {v['ok']} | {v['bad']} | {v['ok']/n*100:.1f}% |")
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
-              f.write(f"### 个股日线：{c['ok']}/{c['total']} = {c['cover']*100:.1f}%\n\n")
+              f.write(f"### 个股日线：{c['ok']}/{c['total']} = {c['cover']*100:.1f}%"
+                      f"（核心市场 A股+港股 {c['core']*100:.1f}%）\n\n")
               f.write('\n'.join(lines) + '\n')
               if c.get('fails'):
                   f.write('\n失败前 40：`' + ' '.join(c['fails'][:40]) + '`\n')
@@ -123,7 +124,7 @@ jobs:
             NEED_BASE=1
           fi
           if [ "$NEED_BASE" = "1" ] && [ "${{ steps.cov.outputs.low }}" = "1" ]; then
-            echo "::warning::覆盖率 ${{ steps.cov.outputs.cover }}% < 98%，跳过基线重建，本轮只发增量"
+            echo "::warning::有市场覆盖率低于 98%，跳过基线重建，本轮只发增量"
             NEED_BASE=0
           fi
           if [ "$NEED_BASE" = "1" ]; then

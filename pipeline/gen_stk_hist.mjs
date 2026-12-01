@@ -353,8 +353,17 @@ async function main() {
   } else {
     if (!existsSync(UNIVERSE)) throw new Error('缺 ' + UNIVERSE + '，先跑 --universe');
     const u = JSON.parse(readFileSync(UNIVERSE, 'utf8'));
-    list = [...(u.a || []), ...(u.hk || []), ...(u.us || []),
-      ...(u.ix || []), ...(u.ft || [])];
+    /* 顺序有讲究。东财跑到一定量之后会成片失败：2026-12-01 10:02 那轮，
+       前 6252 个请求（A 股 + 港股）100% 成功，后面的美股直接掉到 9.4%。
+       所以把「只有东财一个源」的放前面——指数 14 只、美股 830 只（腾讯的
+       美股日线只给首尾两根，撑不起 520 根）；A 股放最后，它有三个源，
+       东财挂了还有新浪兜底。 */
+    list = [
+      ...(u.ix || []), ...(u.ft || []),
+      ...(u.us || []),
+      ...(u.hk || []),
+      ...(u.a || []),
+    ];
   }
   const limAt = ARGV.indexOf('--limit');
   if (limAt >= 0) list = list.slice(0, +ARGV[limAt + 1] || 300);
@@ -418,29 +427,43 @@ async function main() {
     byMarket[m][failSet.has(x.s) ? 'bad' : 'ok']++;
   }
   const cover = (list.length - fails.length) / list.length;
+  const rate = (m) => {
+    const v = byMarket[m] || { ok: 0, bad: 0 };
+    const n = v.ok + v.bad;
+    return n ? v.ok / n : 1;
+  };
+  /* A 股和港股是核心：它们决定「点开一只票能不能看到 K 线」。
+     美股/指数是附加（隔夜面板），挂了只影响那几张卡，不该拖整轮下水。
+     美股没有第二个源——腾讯 usfqkline 只返回上市首日和最新一根，实测
+     两行，够不上 520 根——所以东财那边的美股后端一抖就是几十个点。 */
+  const coreRate = Math.min(rate('a'), rate('hk'));
+  const lowAny = ['a', 'hk', 'us', 'idx'].some((m) => rate(m) < 0.98);
   mkdirSync('dist/stk', { recursive: true });
   writeFileSync('dist/stk/coverage.json', JSON.stringify({
     total: list.length, ok: list.length - fails.length, bad: fails.length,
-    cover: +cover.toFixed(4), low: cover < 0.98, byMarket, fails: fails.slice(0, 500),
+    cover: +cover.toFixed(4), core: +coreRate.toFixed(4), low: lowAny,
+    byMarket, fails: fails.slice(0, 500),
   }));
 
   console.log('完成：成功', list.length - fails.length, '失败', fails.length,
-    '覆盖率', (cover * 100).toFixed(1) + '%', '耗时', ((Date.now() - t0) / 1000).toFixed(0) + 's');
+    '覆盖率', (cover * 100).toFixed(1) + '%',
+    '核心市场', (coreRate * 100).toFixed(1) + '%',
+    '耗时', ((Date.now() - t0) / 1000).toFixed(0) + 's');
   for (const [m, v] of Object.entries(byMarket)) {
     const n = v.ok + v.bad;
     console.log('  ' + m + '：' + v.ok + '/' + n + ' (' + (v.ok / n * 100).toFixed(1) + '%)'
       + (v.bad ? '  失败样本 ' + fails.filter((s) => marketOf(s) === m).slice(0, 8).join(' ') : ''));
   }
 
-  /* 90% 以下才判死：那才是上游整体挂了。90~98% 之间照常产出增量——没抓到的
-     标的在前端保留上一版，比整轮丢弃好得多；12-01 就是覆盖率 83.7% 把 5936 只
-     已经抓到的数据一起埋了。能不能重打基线由 workflow 读 coverage.json 决定。 */
-  if (cover < 0.90) {
-    console.error('::error::覆盖率 ' + (cover * 100).toFixed(1) + '% < 90%，本轮不产出');
+  /* 判死只看 A 股 + 港股：低于 85% 才是上游整体挂了。美股/指数再烂也只
+     发警告——2026-12-01 那两轮就是被美股拖到 89.3%、83.7%，把 A 股 100%
+     的数据一起埋了。能不能重打基线由 workflow 读 coverage.json 的 low 决定。 */
+  if (coreRate < 0.85) {
+    console.error('::error::A股/港股覆盖率 ' + (coreRate * 100).toFixed(1) + '% < 85%，本轮不产出');
     process.exit(2);
   }
-  if (cover < 0.98) {
-    console.log('::warning::覆盖率 ' + (cover * 100).toFixed(1) + '% < 98%，本轮只发增量、不重打基线');
+  if (lowAny) {
+    console.log('::warning::有市场覆盖率 < 98%，本轮只发增量、不重打基线');
   }
 }
 

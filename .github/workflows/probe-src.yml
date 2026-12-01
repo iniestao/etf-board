@@ -95,7 +95,22 @@ jobs:
               `https://searchapi.eastmoney.com/api/suggest/get?input=${code}&type=14&token=D43BF722C8E33BDC906FB84D85E326E8&count=5`,
               (b) => b.slice(0, 160));
 
-            for (const txCode of [sym, 'sz' + code, 'sh' + code]) {
+            const txCodes = sym.startsWith('gb_') ? ['us' + code.toUpperCase()]
+              : sym.startsWith('hk') ? [sym]
+              : [sym, 'sz' + code, 'sh' + code];
+            if (sym.startsWith('gb_')) {
+              await probe(`TX usfqkline us${code.toUpperCase()}`,
+                `https://ifzq.gtimg.cn/appstock/app/usfqkline/get?param=us${code.toUpperCase()},day,,,20,qfq`,
+                (b) => {
+                  try {
+                    const j = JSON.parse(b);
+                    const n = j?.data?.['us' + code.toUpperCase()];
+                    const rows = n?.qfqday || n?.day;
+                    return Array.isArray(rows) ? `rows=${rows.length} 尾=${rows.at(-1)?.[0]}` : 'no rows ' + JSON.stringify(Object.keys(j?.data || {}));
+                  } catch { return b.slice(0, 60); }
+                });
+            }
+            for (const txCode of txCodes) {
               await probe(`TX fqkline ${txCode}`,
                 `https://ifzq.gtimg.cn/appstock/app/fqkline/get?param=${txCode},day,,,20,qfq`,
                 (b) => {
