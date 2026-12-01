@@ -12,7 +12,10 @@ name: 更新个股日线
 
 on:
   schedule:
-    - cron: '20 9 * * 1-5'      # UTC 09:20 = 北京 17:20，主流水线（16:35）之后
+    # UTC 11:20 = 北京 19:20。原来定在 17:20，正好撞上主流水线（16:35 起、
+    # 常跑到 18:05）——两条线同时抓东财，配额互相挤，2026-11-30 两边一起
+    # 崩：主流水线 90 分钟被砍，这边 1160 只失败。晚上 19:20 上游也松一些。
+    - cron: '20 11 * * 1-5'
   workflow_dispatch:
     inputs:
       force_base:
@@ -30,7 +33,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: 检出代码
