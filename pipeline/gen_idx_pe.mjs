@@ -182,6 +182,29 @@ async function main() {
   // ETF 只数多的排前面：抓一半断掉时，覆盖的 ETF 数量也是最多的
   codes.sort((a, b) => (mapAll[b].e || 0) - (mapAll[a].e || 0));
 
+  /* 缺口优先（仅增量模式）。
+   *
+   * 每轮都从 codes[0] 开始，中证 WAF 在 30 个 403 后熔断，实际只放行三十几个请求——
+   * 于是永远只有最前面那批核心宽基能更新，后面 270 多只停在原地不动。
+   * 2026-11-28 起就是这个状态：38 只到 12-01，273 只停在 11-27，连续三天没挪过一格。
+   *
+   * 按本地曲线的最后日期升序排，欠账最久的先抓。同样旧的两只再按 ETF 只数降序，
+   * 保证被截断时覆盖的 ETF 数量仍然最多。全量模式（没带 --daily）保持原序。 */
+  if (DAILY) {
+    const tailOf = new Map();
+    for (const c of codes) {
+      const pts = readCurve(c);
+      tailOf.set(c, pts && pts.length ? pts[pts.length - 1].d : '00000000');
+    }
+    codes.sort((a, b) => {
+      const ta = tailOf.get(a), tb = tailOf.get(b);
+      if (ta !== tb) return ta < tb ? -1 : 1;
+      return (mapAll[b].e || 0) - (mapAll[a].e || 0);
+    });
+    console.error('缺口优先排序：最旧 ' + tailOf.get(codes[0]) + '，最新 '
+      + tailOf.get(codes[codes.length - 1]));
+  }
+
   console.error(`指数 ${codes.length} 个，窗口从 ${START} 起，并发 ${CONC}，间隔 ${GAP}ms`);
 
   // 旧结果先读进来：抓取失败的指数沿用上一版，不让一个 403 把整表打空
