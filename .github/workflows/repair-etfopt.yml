@@ -105,41 +105,7 @@ jobs:
             # 是基于启动时读到的那一版算的（raw 缓存哪怕绕过了，两次 clone 之间
             # 也可能有别的 run 推了新值）。逐格合并——线上有值的一律保留，
             # 只有线上是 null 且本地有值才写入。这样谁后发布都不会抹掉别人的成果。
-            python3 - <<'PY'
-            import json, sys
-            live = json.load(open('/tmp/pub/etfopt_hist.json'))
-            mine = json.load(open('dist/etfopt_hist.json'))
-            ld, md = live['d'], mine['d']
-            idx_live = {d: i for i, d in enumerate(ld)}
-            added = 0
-            for d in md:
-                if d not in idx_live:
-                    ld.append(d)
-            ld.sort()
-            idx_live = {d: i for i, d in enumerate(ld)}
-            for code, mv in mine['s'].items():
-                lv = live['s'].get(code)
-                if not lv:
-                    live['s'][code] = mv
-                    continue
-                for k in ('nb', 'na', 'nd', 'nm'):
-                    src = mv.get(k) or []
-                    dst = lv.get(k)
-                    if not isinstance(dst, list):
-                        dst = [None] * len(ld); lv[k] = dst
-                    if len(dst) < len(ld):
-                        dst.extend([None] * (len(ld) - len(dst)))
-                    for i, d in enumerate(md):
-                        if i >= len(src) or src[i] is None:
-                            continue
-                        j = idx_live[d]
-                        if dst[j] is None:
-                            dst[j] = src[i]; added += 1
-            live['d'] = ld
-            live['gen'] = mine.get('gen') or live.get('gen')
-            json.dump(live, open('/tmp/pub/etfopt_hist.json', 'w'), ensure_ascii=False)
-            print(f'合并：线上 {len(ld)} 天，补进 {added} 格')
-            PY
+            python3 tools/merge_etfopt.py /tmp/pub/etfopt_hist.json dist/etfopt_hist.json /tmp/pub/etfopt_hist.json
             cd /tmp/pub
             git config user.name "etf-board-bot"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
