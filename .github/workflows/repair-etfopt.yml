@@ -58,17 +58,23 @@ jobs:
           ETFOPT_ONLY: ${{ inputs.only }}
 
       - name: 自检空洞
+        env:
+          ONLY: ${{ inputs.only }}
         run: |
           python3 - <<'PY'
-          import json
+          import json, os
           h = json.load(open('dist/etfopt_hist.json'))
           d = h['d']
           print('新版日期轴', d[0], '~', d[-1], len(d), '天')
+          only = [x.strip() for x in os.environ.get('ONLY', '').split(',') if x.strip()]
+          # 只跑指定标的时，只对这几只负责——其余的是上一轮补的，线上还没有，
+          # 全量断言会把「本轮没跑」误判成「补失败」。
+          codes = only if only else list(h['s'].keys())
           hole = [x for x in ('2026-11-30', '2026-12-01') if x not in d]
           assert not hole, f'仍然缺 {hole}'
           for day in ('2026-11-30', '2026-12-01'):
               i = d.index(day)
-              miss = [c for c, o in h['s'].items() if o['nb'][i] is None]
+              miss = [c for c in codes if h['s'].get(c) and h['s'][c]['nb'][i] is None]
               print(f'  {day} 缺 {len(miss)} 只：{" ".join(miss) or "无"}')
               assert not miss, f'{day} 仍有空值：{miss}'
           PY
