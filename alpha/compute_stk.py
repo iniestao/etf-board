@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import struct
 import sys
 from pathlib import Path
 
@@ -50,6 +51,35 @@ def fnv1a(s: str) -> int:
 
 def shard_of(sym: str) -> int:
     return fnv1a(sym) % SHARDS
+
+
+def read_shard(path: Path) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """读回一个增量分片（STK1 格式，与 gen_stk_hist 落盘的结构一致）。
+
+    分片没有索引，是按标的顺序排列的：8 字节 symbol + 4 字节根数 +
+    根数×int32 日期 + 根数×17×float32 指标。读的时候必须严格按这个布局
+    走完整个文件，中途错一个字节后面全乱——所以末尾断言 offset == 文件长度。
+    """
+    b = path.read_bytes()
+    if b[:4] != b'STK1':
+        raise ValueError(f'{path} 不是 STK1')
+    n = struct.unpack('<I', b[4:8])[0]
+    nc = len(HIST_FIELDS)
+    off = 8
+    out = {}
+    for _ in range(n):
+        sym = b[off:off + 8].rstrip(b'\0').decode('ascii')
+        off += 8
+        m = struct.unpack('<I', b[off:off + 4])[0]
+        off += 4
+        ds = np.frombuffer(b, dtype='<i4', count=m, offset=off).astype(np.int32)
+        off += 4 * m
+        vs = np.frombuffer(b, dtype='<f4', count=m * nc, offset=off).astype(np.float32)
+        off += 4 * m * nc
+        out[sym] = (ds, vs.reshape(m, nc))
+    if off != len(b):
+        raise ValueError(f'{path} 长度对不上：{off} != {len(b)}')
+    return out
 
 
 def load(sym: str) -> pd.DataFrame | None:
@@ -188,14 +218,25 @@ def main() -> None:
 
         for k, items in buckets.items():
             items.sort(key=lambda x: x[0])
-            buf = bytearray(b'STK1')
-            buf += len(items).to_bytes(4, 'little')
+            f = INC / (realday + '-' + str(k) + '.bin')
+            # 发布是「按标的覆盖」：同一个交易日跑两轮时，本轮没抓到的标的
+            # 必须原样保留。2026-12-02 补美股时踩过——分片里只有 830 只美股，
+            # 直接整体覆盖就把上一轮的 5580 只 A 股、669 只港股全抹掉了。
+            # 覆盖率 90% 的轮次同理，会安静地丢 10%。读回来逐只合并，
+            # 新数据覆盖同名条目，谁先谁后都不会互相删除。
+            rows = read_shard(f) if f.exists() else {}
             for sym, n, ds, vs in items:
+                rows[sym] = (ds, vs)
+            buf = bytearray(b'STK1')
+            buf += len(rows).to_bytes(4, 'little')
+            for sym in sorted(rows):
+                ds, vs = rows[sym]
+                m = len(ds)
                 buf += sym.encode('ascii').ljust(8, b'\0')[:8]
-                buf += int(n).to_bytes(4, 'little')
+                buf += int(m).to_bytes(4, 'little')
                 buf += ds.astype('<i4').tobytes()
                 buf += vs.astype('<f4').tobytes()
-            (INC / (realday + '-' + str(k) + '.bin')).write_bytes(bytes(buf))
+            f.write_bytes(bytes(buf))
 
         merged = {**prev_state, **new_state}
         idxf = INC / 'index.json'
