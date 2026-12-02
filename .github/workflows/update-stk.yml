@@ -59,6 +59,13 @@ jobs:
             git show origin/data:stk/state.json > dist/stk/state.json 2>/dev/null || true
             git show origin/data:stk/inc/index.json > dist/stk/inc/index.json 2>/dev/null || true
             git show origin/data:stk/manifest.json > /tmp/stk_man.json 2>/dev/null || true
+            # 增量分片要按标的合并（compute_stk.py 的 read_shard），上一版必须
+            # 先落到本地，否则 runner 上 inc/ 是空的，合并成了空合并——又变成
+            # 整体覆盖。16 个分片总共几 MB，git show 走本地对象库，不额外联网。
+            for f in $(git ls-tree -r --name-only origin/data stk/inc 2>/dev/null | grep '\.bin$'); do
+              git show "origin/data:$f" > "dist/$f" 2>/dev/null || true
+            done
+            echo "带入上一版增量：$(ls dist/stk/inc/*.bin 2>/dev/null | wc -l) 个分片"
           fi
           echo "上一版基线：$(python3 -c "import json;print(json.load(open('/tmp/stk_man.json')).get('base',''))" 2>/dev/null || echo 无)"
 
