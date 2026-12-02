@@ -50,7 +50,7 @@ const CONC = 3;
 /* 和 gen_fut_daily.mjs 的 ETF_OPT、page.js 的 ETF_HP 三处必须同一份清单。
    早先这里只有 4 个（另 5 个当时判断「实时表够用」），结果基差历史那一栏的标签
    比上面实时表少 5 个，点不到 500ETF / 创业板 / 深100 的历史——补齐。 */
-const LIST = [
+const LIST_ALL = [
   ['1.510050', '510050', '50ETF'],
   ['1.510300', '510300', '300ETF'],
   ['1.510500', '510500', '500ETF'],
@@ -61,6 +61,27 @@ const LIST = [
   ['0.159915', '159915', '创业板'],
   ['0.159901', '159901', '深100'],
 ];
+
+/* 只跑指定的几只（逗号分隔的代码）。
+ *
+ * 为什么要这个口子：东财的限流是按「本轮累计请求数」算的，清单顺序又是沪市在前，
+ * 于是深市那 4 只永远排在队尾——2026-12-02 补 11-30 那轮，159922 只拿到 1/24 档、
+ * 159915 是 0/22，两只的 11-30 到现在还是 null。全量重跑 9 只要二十多分钟，
+ * 为了补两只不值当；指定代码单独跑一轮，两分钟就能把那一格钉上。 */
+const ONLY_CODES = (process.env.ETFOPT_ONLY || '').split(',').map((s) => s.trim()).filter(Boolean);
+/* 不指定代码时，深市四只排前面。
+ *
+ * 东财的配额是「本轮累计请求数」，越靠后越抓不到。深市合约在 push2his 上本来就
+ * 比沪市脆（2026-12-02 那轮：沪市 24/24、10/16，深市 1/24、0/22），排在队尾等于
+ * 每轮都把它们牺牲掉。沪市那五只放到后面，即使被截断，下一轮补也稳。 */
+const SZ_FIRST = ['159919', '159922', '159915', '159901'];
+const LIST = ONLY_CODES.length
+  ? LIST_ALL.filter((x) => ONLY_CODES.includes(x[1]))
+  : [...LIST_ALL].sort((a, b) => {
+    const ra = SZ_FIRST.indexOf(a[1]) < 0 ? 99 : SZ_FIRST.indexOf(a[1]);
+    const rb = SZ_FIRST.indexOf(b[1]) < 0 ? 99 : SZ_FIRST.indexOf(b[1]);
+    return ra - rb;
+  });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

@@ -11,6 +11,11 @@ name: 修补 ETF 期权历史空洞
 #   合并规则「只补空、不覆盖」，11-30 就会被补进去，已有值一个都不动。
 on:
   workflow_dispatch:
+    inputs:
+      only:
+        description: '只补这几只（逗号分隔代码，留空=全部 9 只）'
+        type: string
+        default: ''
 
 concurrency:
   group: etf-update
@@ -50,6 +55,7 @@ jobs:
         env:
           NODE_NO_WARNINGS: '1'
           ETFOPT_BUDGET_MS: '1500000'
+          ETFOPT_ONLY: ${{ inputs.only }}
 
       - name: 自检空洞
         run: |
