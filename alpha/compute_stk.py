@@ -145,14 +145,23 @@ def main() -> None:
             df = with_indicators(df)
             dates, vals = tail_rows(df)
             last_seen = max(last_seen, int(dates[-1]))
-            new_state[sym] = [int(dates[-1]), round(float(vals[-1, HIST_FIELDS.index('close')]), 4)]
             prev = state.get('s', {}).get(sym)
+            pdate, pclose = (int(prev[0]), float(prev[1])) if prev else (0, 0.0)
+            last_d = int(dates[-1])
+            # 本轮最后一根比 state 还旧：这只票在源侧停更了，或者换源拿回了
+            # 「同名不同股」——2026-12-02 补美股时，15 只跨境 ETF 成分（巴黎的
+            # 法农 ACA、法兰克福的巴斯夫 BAS）走了新浪，拿回来的是同名美股
+            # （Arcosa 149.15 顶掉法农 15.59），state 被从 11-27 拉回 10-22。
+            # 这种一律不认，宁可在旧值上停着。
+            if prev and last_d < pdate:
+                n_skip += 1
+                continue
+            new_state[sym] = [last_d, round(float(vals[-1, HIST_FIELDS.index('close')]), 4)]
             if not prev:
                 # 没有上一次的收盘就没有「补哪几根」的依据：整段塞进增量会让
                 # 一份补丁变成 187MB。新上市的等周六重打基线时自然进来。
                 n_skip += 1
                 continue
-            pdate, pclose = int(prev[0]), float(prev[1])
             hit = np.where(dates == pdate)[0]
             shifted = bool(len(hit)) and pclose > 0 and abs(
                 float(vals[hit[0], HIST_FIELDS.index('close')]) / pclose - 1) > SHIFT_TOL

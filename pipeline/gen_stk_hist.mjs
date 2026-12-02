@@ -265,6 +265,31 @@ function toShares(sym, bars) {
   return bars.map((b) => [b[0], b[1], b[2], b[3], b[4], b[5] * 100, b[6]]);
 }
 
+/* 上一版收盘，用来给「跨源兜底」设一道同名校验。模块加载时读一次。 */
+const STATE_S = (() => {
+  try { return JSON.parse(readFileSync('dist/stk/state.json', 'utf8')).s || {}; }
+  catch (e) { return {}; }
+})();
+
+/* 美股 ticker 是全球唯一性最差的一批：ACA 在纽交所是 Arcosa（149 美元），
+   在巴黎是法农信贷（15.59 欧元）；BAS 在美股是 Basic Energy，在法兰克福是
+   巴斯夫。这些跨境 ETF 成分走的是东财 185/186（德交所/欧交所），一旦东财挂了
+   换新浪，拿回来的就是同名美股——差一个量级，SHIFT_TOL 还会把它当「除权」
+   整段替换，把欧股历史全换成美股。
+   校验方式：拿新浪数据里 pdate 那天的收盘跟 state 里存的对一下，差 5% 以上
+   就认定不是同一只票，宁可这轮不更新。 */
+function sameInstrument(sym, bars) {
+  const v = STATE_S[sym];
+  if (!v || !v[1]) return true;
+  const pdate = Number(v[0]);
+  const hit = bars.find((b) => b[0] === pdate);
+  if (hit) return Math.abs(hit[4] / Number(v[1]) - 1) <= 0.05;
+  /* 源里连 pdate 都没有，而且最后一根比它还旧：这只票在新浪是停更状态，
+     拿回来只会把 state 往回拉。ACA 就是这种——state 里是巴黎法农 11-27 的
+     15.59，新浪的 ACA 是美国 Arcosa，10-22 之后就没数据了。 */
+  return bars[bars.length - 1][0] >= pdate;
+}
+
 /* 盘中抓到的当天 K 线是「还没收盘的快照」。增量只追加 dates > pdate，
    这根一旦写成收盘价就再也不会被修改——直到下周重打基线。2026-12-01
    上午手动补跑时实测：10:00 抓 bj920491，最后一根是 20261201，收 20.82。
@@ -340,14 +365,24 @@ async function grab(sym) {
   const tries = [
     ...(SKIP_EM ? [] : [{ f: () => fromEastmoney(sym), n: emTries, gap: 300 }]),
     { f: () => fromTencent(sym), n: 1, gap: 0 },
-    /* 美股走新浪专用接口，不是 A 股那个（域名、字段名、symbol 规则全不同） */
-    { f: () => (sym.startsWith('gb_') ? fromSinaUS(sym) : fromSina(sym)), n: 1, gap: 0 },
+    /* 美股走新浪专用接口，不是 A 股那个（域名、字段名、symbol 规则全不同）。
+       只有这个源要做同名校验——它是唯一可能拿回「同名不同股」的。 */
+    {
+      f: () => (sym.startsWith('gb_') ? fromSinaUS(sym) : fromSina(sym)),
+      n: 1,
+      gap: 0,
+      check: sym.startsWith('gb_'),
+    },
   ];
   for (const t of tries) {
     for (let k = 0; k < t.n; k++) {
       try {
         const bars = await t.f();
-        if (bars && bars.length) return dropUnclosed(sym, toShares(sym, bars));
+        if (bars && bars.length) {
+          const out = dropUnclosed(sym, toShares(sym, bars));
+          if (t.check && !sameInstrument(sym, out)) continue;
+          return out;
+        }
       } catch (e) { /* 换下一次 / 下一个源 */ }
       if (k + 1 < t.n) await sleep(t.gap * (k + 1));
     }
