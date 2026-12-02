@@ -197,6 +197,21 @@ export async function collect({ dir = null, ref = null, nowUtc = new Date() } = 
           const i = (o.d || []).length - 1;
           extra = { n: (o.d || []).length, zt: (o.zt || [])[i], touch: (o.touch || [])[i] };
         }
+        if (it.key === 'stk') {
+          /* base 只是 stk-data 那条 500 根滚动基线的最后一天，增量在另一个文件里。
+           * 只看 base 会天天误报「个股落后 1 天」：2026-12-01 收盘后增量已经发了
+           * 20261201 分片，base 还是 20261130（基线要等覆盖率 ≥98% 才重打）。
+           * 取两者较大的那天，才是前端真能看到的最后一天。 */
+          const baseYmd = String(last || '').replace(/-/g, '');
+          try {
+            const inc = await read('stk/inc/index.json');
+            const d = (inc.days || []).at(-1) || '';
+            if (d && d > baseYmd) last = `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6)}`;
+            extra = { base: baseYmd, inc: d };
+          } catch (e) {
+            extra = { base: baseYmd };
+          }
+        }
         if (it.key === 'etfopt') {
           /* 只看日期轴末端会漏东西：11-19 那轮日期轴到了 19 号，9 只里却有 3 只
              是 null（东财按 IP 限流，抓到第 6 只开始全拒）。体检显示「最新 16 天」
