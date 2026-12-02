@@ -128,6 +128,23 @@ async function fetchEMShares() {
  * 所以宁可翻 78 页（每页固定 10 行，传 PAGESIZE 无效）也要拿到。
  */
 async function fetchSZSE(day) {
+  /* 本地缓存优先。
+   *
+   * 2026-12-02 实测：深交所 1945 接口在 GitHub Actions 的 Azure 出口上是
+   * 整段 fetch failed（79 页一页都拿不到），但在办公网/沙箱里 79 页全通。
+   * 也就是说份额缺的根因不是「源没发布」，是「CI 到不了源」。
+   * 沙箱抓好后放 data/shares/cache/sz_<day>.json，这里直接读，
+   * 既不用改发布链路，也不影响 CI 能连通时的原路径。 */
+  const cacheF = path.join(ROOT, 'data/shares/cache', 'sz_' + day + '.json');
+  try {
+    const j = JSON.parse(await fs.readFile(cacheF, 'utf8'));
+    const n = j ? Object.keys(j).length : 0;
+    if (n >= 500) {
+      log(`    （深交所 ${day} 用本地缓存：${n} 只）`);
+      return j;
+    }
+  } catch (e) { /* 没缓存就走网络 */ }
+
   const bases = [
     'https://www.szse.cn/api/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID=1945&txtDate=' + day,
     'http://www.szse.cn/api/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID=1945&txtDate=' + day,
