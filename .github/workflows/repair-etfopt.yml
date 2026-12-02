@@ -1,0 +1,98 @@
+name: 修补 ETF 期权历史空洞
+
+# 一次性作业：把 etfopt_hist.json 日期轴上的空洞补回来。
+#
+# 为什么需要单独一条：
+#   etfopt_backfill.mjs 的 --only-missing 只判「目标日和轴上它的前一天」两格。
+#   2026-11-30 那轮主流水线被 job 上限砍死，EOD 没落、轴里也没写 11-30；
+#   接下来一轮的目标日是 12-01、前一天是 11-27，9 只全被判「已有值」跳过——
+#   11-30 从此不在轴上，谁也不会回头看它。
+#   不带 --only-missing 跑一次全量，one() 每只返回最近 20 个交易日，
+#   合并规则「只补空、不覆盖」，11-30 就会被补进去，已有值一个都不动。
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: etf-update
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 取上一版
+        run: |
+          mkdir -p dist
+          curl -sSfL --retry 3 \
+            "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/data/etfopt_hist.json" \
+            -o dist/etfopt_hist.json
+          curl -sSfL --retry 3 \
+            "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/data/etfopt_eod.json" \
+            -o dist/etfopt_eod.json
+          python3 - <<'PY'
+          import json
+          h = json.load(open('dist/etfopt_hist.json'))
+          print('旧版日期轴', h['d'][0], '~', h['d'][-1], len(h['d']), '天')
+          PY
+
+      - name: 全量回补（只补空，不覆盖已有值）
+        run: node pipeline/etfopt_backfill.mjs
+        env:
+          NODE_NO_WARNINGS: '1'
+          ETFOPT_BUDGET_MS: '1500000'
+
+      - name: 自检空洞
+        run: |
+          python3 - <<'PY'
+          import json
+          h = json.load(open('dist/etfopt_hist.json'))
+          d = h['d']
+          print('新版日期轴', d[0], '~', d[-1], len(d), '天')
+          hole = [x for x in ('2026-11-30', '2026-12-01') if x not in d]
+          assert not hole, f'仍然缺 {hole}'
+          for day in ('2026-11-30', '2026-12-01'):
+              i = d.index(day)
+              miss = [c for c, o in h['s'].items() if o['nb'][i] is None]
+              print(f'  {day} 缺 {len(miss)} 只：{" ".join(miss) or "无"}')
+              assert not miss, f'{day} 仍有空值：{miss}'
+          PY
+
+      - name: 发布
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          for try in 1 2 3; do
+            rm -rf /tmp/pub
+            git clone -q --depth 1 -b data \
+              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" /tmp/pub || exit 1
+            cp dist/etfopt_hist.json /tmp/pub/etfopt_hist.json
+            cd /tmp/pub
+            git config user.name "etf-board-bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            if git diff --cached --quiet; then
+              echo "期权历史与线上一致，不用提交"
+              exit 0
+            fi
+            git commit -q -m "etfopt: 补 2026-11-30 空洞（全量回补，只补空）"
+            if git push -q origin data; then
+              echo "已发布 $(git rev-parse --short HEAD)"
+              exit 0
+            fi
+            cd /
+            echo "第 ${try} 次推送被抢先，重来"
+            sleep 20
+          done
+          echo "::error::三次都没推上去，data 分支正被主流水线重建"
+          exit 1
