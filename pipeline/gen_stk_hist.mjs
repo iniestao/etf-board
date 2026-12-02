@@ -233,6 +233,28 @@ async function fromSina(sym) {
     .filter((b) => b[1] > 0 && b[4] > 0);
 }
 
+/* 新浪美股日线：US_MinKService.getDailyK 返回**上市至今的全量**（ABT 一万多根），
+   字段 d/o/h/l/c/v/a 齐全，成交额也有。2026-12-02 实测 830 只全通、零失败，
+   收盘价与东财前复权口径逐个吻合（718/830 分毫不差，其余是 1 美分舍入）。
+   这是美股唯一能用的第二源：腾讯 usfqkline 只给首尾两根，东财一挂整批停更——
+   12-01 那轮 370 只连停两天、260 只停了三天，就是没有兜底可走。 */
+async function fromSinaUS(sym) {
+  if (!sym.startsWith('gb_')) return null;
+  const code = sym.slice(3).toUpperCase();
+  const u = 'https://stock.finance.sina.com.cn/usstock/api/json_v2.php/US_MinKService.getDailyK?symbol='
+    + encodeURIComponent(code);
+  const r = await fetch(u, { headers: SINA_UA, signal: AbortSignal.timeout(15000) });
+  if (!r.ok) return null;
+  const txt = (await r.text()).trim();
+  /* 限流/出错时新浪回的是 HTML 或空串，JSON.parse 会抛，外层会当失败换源 */
+  if (!txt.startsWith('[')) return null;
+  const arr = JSON.parse(txt);
+  if (!Array.isArray(arr) || arr.length < 5) return null;
+  return arr.slice(-BARS).map((x) => [
+    +String(x.d).replace(/-/g, ''), +x.o, +x.h, +x.l, +x.c, +x.v, +x.a,
+  ]).filter((b) => b[1] > 0 && b[4] > 0);
+}
+
 /** A 股的量从「手」换成「股」，与 ETF bin 口径一致 */
 function toShares(sym, bars) {
   /* 指数和期货的量本来就是原值（指数是股、期货是手），没有 ×100 这回事。
@@ -264,6 +286,23 @@ const FT_NEVER_CLOSED = /^ft_/;   // 24 小时连续交易，当天那根永远�
 function dropUnclosed(sym, bars) {
   let closeAt = IDX_CLOSE[sym];
   if (FT_NEVER_CLOSED.test(sym)) closeAt = 2400;
+  else if (sym.startsWith('gb_')) {
+    /* 美股 K 线的日期是**美东**日期，套不进「日期 == 北京今天」那套判断。
+       北京 05:30（冬令时 05:00 收盘 + 半小时缓冲）之前，美东还停在昨天，
+       最后一根若是「北京昨天」就是盘中快照。19:20 的 cron 本来碰不到，
+       但 GitHub 的 schedule 在这个仓库能晚十几个小时，凌晨那轮正好落在
+       美股盘中——12-01 那根 10:40 的指数价就是这么写进去的，同一个坑。 */
+    const bj = new Date(Date.now() + 8 * 3600 * 1000);
+    const hhmm = bj.getUTCHours() * 100 + bj.getUTCMinutes();
+    if (hhmm >= 530) return bars;
+    const y = new Date(bj.getTime() - 24 * 3600 * 1000);
+    const ymd = y.getUTCFullYear() * 10000 + (y.getUTCMonth() + 1) * 100 + y.getUTCDate();
+    if (bars.length && bars[bars.length - 1][0] === ymd) {
+      const t = bars.slice(0, -1);
+      return t.length ? t : bars;
+    }
+    return bars;
+  }
   else if (!closeAt) {
     if (/^(sh|sz|bj)/.test(sym)) closeAt = 1505;      // 15:00 收盘，留 5 分钟
     else if (sym.startsWith('hk')) closeAt = 1615;    // 16:00 收市竞价，留 15 分钟
@@ -293,10 +332,16 @@ async function grab(sym) {
   /* 美股只给 1 次：内部已经枚举 5 个市场号，等于自带 5 次机会；外层再乘 3
      就是 15 发。A 股给 2 次，剩下的交给补抓轮。 */
   const emTries = idx ? 5 : (sym.startsWith('gb_') ? 1 : 2);
+  /* STK_SKIP_EM=1：整个跳过东财。东财是 IP 级封禁（2026-12-02 沙箱实测：
+     同一个 secid 前一刻还能返回，连打十来个之后 http=000 连接直接断，
+     BABA 这种正常票也一起挂），封着的时候每只还要空等 5×10 秒。
+     应急手动补数时关掉，直接走腾讯/新浪。 */
+  const SKIP_EM = process.env.STK_SKIP_EM === '1';
   const tries = [
-    { f: () => fromEastmoney(sym), n: emTries, gap: 300 },
+    ...(SKIP_EM ? [] : [{ f: () => fromEastmoney(sym), n: emTries, gap: 300 }]),
     { f: () => fromTencent(sym), n: 1, gap: 0 },
-    { f: () => fromSina(sym), n: 1, gap: 0 },
+    /* 美股走新浪专用接口，不是 A 股那个（域名、字段名、symbol 规则全不同） */
+    { f: () => (sym.startsWith('gb_') ? fromSinaUS(sym) : fromSina(sym)), n: 1, gap: 0 },
   ];
   for (const t of tries) {
     for (let k = 0; k < t.n; k++) {
@@ -375,11 +420,25 @@ async function main() {
        所以把「只有东财一个源」的放前面——指数 14 只、美股 830 只（腾讯的
        美股日线只给首尾两根，撑不起 520 根）；A 股放最后，它有三个源，
        东财挂了还有新浪兜底。 */
+    /* 缺口优先：同一市场内，state 里 pdate 老的排前面。东财对美股日线的
+       配额大约每轮 460 只（12-01 实测 460 成 / 370 挂），固定顺序下永远是
+       同一批倒霉——370 只连停两天、其中 260 只停了三天。欠账最久的先抓，
+       两三轮就能抹平，不会再越攒越多。指数/期货不进排序：只有东财一源，
+       而且必须每轮都新，排在绝对最前。 */
+    const st = (() => {
+      try { return JSON.parse(readFileSync('dist/stk/state.json', 'utf8')).s || {}; }
+      catch (e) { return {}; }
+    })();
+    const stale = (arr) => arr.slice().sort((x, y) => {
+      const a = st[x.s] ? st[x.s][0] : 0;
+      const b = st[y.s] ? st[y.s][0] : 0;
+      return a - b;
+    });
     list = [
       ...(u.ix || []), ...(u.ft || []),
-      ...(u.us || []),
-      ...(u.hk || []),
-      ...(u.a || []),
+      ...stale(u.us || []),
+      ...stale(u.hk || []),
+      ...stale(u.a || []),
     ];
   }
   const limAt = ARGV.indexOf('--limit');
