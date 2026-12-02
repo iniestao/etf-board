@@ -38,16 +38,25 @@ jobs:
       - name: 取上一版
         run: |
           mkdir -p dist
-          curl -sSfL --retry 3 \
-            "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/data/etfopt_hist.json" \
+          # 必须带 query 绕 CDN 缓存：raw.githubusercontent 的缓存约 5 分钟，
+          # 上一只刚发布的成果这一只读不到，发布时整体覆盖就把人家抹掉了
+          # （2026-12-02：510500 明明补上了 11-30，被后面 588000 那轮按旧版覆盖）。
+          TS=$(date +%s)
+          curl -sSfL --retry 3 -H 'Cache-Control: no-cache' \
+            "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/data/etfopt_hist.json?t=${TS}" \
             -o dist/etfopt_hist.json
-          curl -sSfL --retry 3 \
-            "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/data/etfopt_eod.json" \
+          curl -sSfL --retry 3 -H 'Cache-Control: no-cache' \
+            "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/data/etfopt_eod.json?t=${TS}" \
             -o dist/etfopt_eod.json
           python3 - <<'PY'
           import json
           h = json.load(open('dist/etfopt_hist.json'))
           print('旧版日期轴', h['d'][0], '~', h['d'][-1], len(h['d']), '天')
+          d = h['d']
+          if '2026-11-30' in d:
+              i = d.index('2026-11-30')
+              have = [c for c, o in h['s'].items() if o['nb'][i] is not None]
+              print('  旧版 11-30 已有', len(have), '只：', ' '.join(have))
           PY
 
       - name: 全量回补（只补空，不覆盖已有值）
