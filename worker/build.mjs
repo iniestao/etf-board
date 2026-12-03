@@ -246,14 +246,34 @@ const stk1 = readFileSync('src/stk1.js', 'utf8')
   .replace(/^export /gm, '')
   .trimEnd();
 
-const out = core
-  .replace("'__BUILD_V__'", "'" + BUILD + "'")
-  .replace(/^import \{ HTML \} from '\.\/page\.js';\n\n?/m, '')
-  .replace(/^import \{ stkPatchRows \} from '\.\/stk1\.js';\n/m, '')
+/* 这 5 个数据模块以前只 import、不内联。wrangler 走 src/index.js，由 esbuild
+   打包，所以线上一直没事；但 dist/worker.js 是「粘到 Dashboard」用的单文件，
+   里面留着 `import ... from './idx_data.js'` 就成了单文件带外部依赖——传上去
+   直接报 Could not resolve，或者编辑器里报 Cannot use import statement。
+   2026-12-03 的「部署不了」就栽在这：文件说是单文件，依赖不是。
+   全部按源码内联，去掉 export 前缀即可（它们之间没有互相 import）。 */
+const INLINE_DATA = ['idx_data.js', 'mkt_hist.js', 'mkt_ind.js', 'senti_hist.js', 'senti_base.js'];
+const data = INLINE_DATA.map(function (f) {
+  return readFileSync('src/' + f, 'utf8').replace(/^export /gm, '').trimEnd();
+}).join('\n\n');
+
+/* 拼接顺序很重要：这些内联块必须放在 core **前面**。原来是 import，ESM 会
+   提升，core 顶层（比如建索引的那几行）可以直接用；改成同文件 const 之后就
+   有了暂时性死区，放后面会直接抛 Cannot access 'IDX_GROUPS' before
+   initialization，Worker 一加载就 500。 */
+const out = '// ---- 内联的数据模块（由 build.mjs 生成，勿手改）----\n'
+  + data + '\n'
   + '\n// ---- 内联的 STK1 解析（由 build.mjs 生成，勿手改）----\n'
   + stk1 + '\n'
   + '\n// ---- 内联的前端页面（由 build.mjs 生成，勿手改）----\n'
-  + 'const HTML = `' + html + '`;\n';
+  + 'const HTML = `' + html + '`;\n'
+  + '\n// ---- Worker 主体 ----\n'
+  + core
+    .replace("'__BUILD_V__'", "'" + BUILD + "'")
+    /* 单文件里不能有任何本地模块 import。用通用正则一次清干净（兼容 CRLF——
+       Windows 上 core.autocrlf 会把换行变 \r\n，写死 \n 的正则会漏），
+       免得以后再加模块时又漏一行。 */
+    .replace(/^import .+ from '\.\/[^']+\.js';\r?\n/gm, '');
 
 mkdirSync('dist', { recursive: true });
 writeFileSync('dist/worker.js', out, 'utf8');

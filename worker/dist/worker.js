@@ -1,7702 +1,50 @@
-import { IDX_GROUPS } from './idx_data.js';
-import { MKT_HIST } from './mkt_hist.js';
-import { MKT_IND_NAMES, MKT_IND_OF, MKT_IND_MEM, MKT_STK_NAME } from './mkt_ind.js';
-import { SENTI_HIST } from './senti_hist.js';
-import { SENTI_BASE } from './senti_base.js';
-
-/**
- * ETF 全市场行情 API —— Cloudflare Worker
- * =========================================
- * 覆盖境内上市全部 ETF（1700+ 只，含跨境/债券/货币/商品）
- *
- * 【CPU 预算约束】
- * Cloudflare Workers 免费版只有 10ms CPU / 请求。实测在 Worker 里
- * JSON.parse 全量(0.6MB) 3.4ms + 分类1717次 10.3ms + 排序 1.2ms ≈ 15ms，
- * 必然触发 1102 错误。因此本 Worker 刻意「零解析」：
- *   - 只把上游 20 页文本拼成一个 JSON 数组字符串直接透传（实测 0.7ms）
- *   - 字段映射、分类、排序、筛选全部交给浏览器（浏览器没有 CPU 限制）
- *
- * 【多源竞速 + 自动降级】
- *   东财 push2delay（带 IOPV/溢价率） vs 新浪 etf_hq_fund（全量稳定）
- *   并发发起，先返回且条数有效的胜出，败者静默丢弃。
- *
- * 路由：
- *   GET  /                    前端页面（带 ETag，需口令）
- *   POST /__auth              口令登录，成功后种 Cookie（唯一免口令的入口）
- *   GET  /__out               退出登录，清 Cookie
- *   GET  /api/all             全市场原始数据（透传）
- *   GET  /api/quote?codes=    自选批量（东财 ulist，失败返回 ok:false）
- *   GET  /api/probe           多源自检
- *   GET  /api/hist?code=      单只历史二进制（R2 透传，需绑定 BUCKET）
- *   GET  /api/watch           读云端自选（需绑定 KV）
- *   POST /api/watch           写云端自选，body {"list":["510300",...]}
- *   GET  /api/status          部署自检：R2/KV 绑定状态、历史数据日期
- *
- * 【访问控制】除 /__auth 外全部需要口令（env.ACCESS_PASS），
- * 细节见下方「访问门禁」一节。没配 ACCESS_PASS 时整站拒绝服务，宁可不给也不裸奔。
- */
-
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-
-const TTL = 5;              // 边缘缓存秒数
-const EM_TIMEOUT = 2800;    // 东财竞速超时
-const SINA_PAGES = 20;      // 1717 只约需 18 页
-const MIN_ROWS = 100;       // 认定某源有效的最少条数（防止半页空响应被当成成功）
-const GOOD_ROWS = 1500;     // 超过这个数才算「完整快照」，先到可以直接采信
-const WAIT_TOTAL = 6000;    // 先到者不完整时，等另一个源的上限
-
-// ---- 全市场快照的三层缓存 ----
-// 起因：东财对机房 IP 直接 502，全部压力落到新浪；而新浪 20 页从 Cloudflare
-// 出口打过去实测要 43 秒（沙箱侧只要 2 秒），任何「一次请求内拉完」的写法都
-// 必然撞超时，页面就整块空白。现在改成：只用缓存回答，刷新放后台。
-const ALL_TTL = 60;                 // 边缘缓存有效期（秒）
-/* 「多久算新鲜」只该用来判断**兜底快照**还能不能直接端出去，不能拿来当主数据源。
-   曾经设成 12 分钟（想跟 10 分钟的写盘间隔对齐），结果 09:49 写过快照之后，
-   直到 10:01 每次缓存 miss 都把这份 12 分钟前的数据当新鲜货返回——盘中看到的是
-   十几分钟前的价格，这是致命的。
-   现在 90 秒：只要快照超过一个边缘缓存周期（60 秒），就一定会去抢一次上游。 */
-const ALL_FRESH_MS = 90 * 1000;
-// 为什么是 3 分钟而不是 60 秒：16:00 那次线上自检，新浪 20 页 6 秒内就回来了；
-// 17:50 再测要 43 秒。中间唯一的变量就是新加的 60 秒轮询把请求量放大了一个量级，
-// 撞上游限流。既然自选已经走腾讯 5 秒实时，全市场 3 分钟够用，先把压力降下来。
-const ALL_BUDGET = 22000;           // 冷启动时同步等上游的硬上限
-const ALL_KV = 'all-last-v1';       // KV 里最近一次成功快照
-const ALL_KV_GAP = 10 * 60 * 1000;  // KV 最少间隔 10 分钟写一次。
-// 原来 2 分钟 → 一天 720 次写，单它一项就吃掉免费额度（1000 写/天）的七成。
-// 这份快照只是「边缘缓存 miss 时的兜底」，常规访问走 60 秒的边缘缓存，10 分钟足够。
-const SINA_ABORT = 9000;            // 新浪单页超时
-const SINA_CONC = 6;                // 新浪并发页数（20 个并发会被对端限速）
-
-// ---------------------------------------------------------------- 东财全量
-async function emPage(pn) {
-  const qs = new URLSearchParams({
-    pn: String(pn), pz: '100', po: '1', np: '1',
-    ut: 'bd1d9ddb04089700cf9c27f6f7426281',
-    fltt: '2', invt: '2', wbp2u: '|0|0|0|web', fid: 'f12',
-    fs: 'b:MK0021,b:MK0022,b:MK0023,b:MK0024,b:MK0827',
-    fields: 'f2,f3,f6,f8,f10,f12,f14,f15,f16,f17,f18,f441',
-  });
-  const r = await fetch('https://push2delay.eastmoney.com/api/qt/clist/get?' + qs, {
-    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-  });
-  if (!r.ok) throw new Error('EM HTTP ' + r.status);
-  const j = await r.json();
-  const d = j && j.data;
-  if (!d || !d.diff) throw new Error('EM empty');
-  return { total: d.total || 0, diff: Array.isArray(d.diff) ? d.diff : Object.values(d.diff) };
-}
-
-async function fetchEM() {
-  const first = await emPage(1);
-  if (!first.diff.length) throw new Error('EM no rows');
-  const pages = Math.min(Math.ceil((first.total || 100) / 100), 24);
-  let all = first.diff;
-  if (pages > 1) {
-    /* 单页失败以前是 .catch(()=>[]) 静默吞掉：那份快照少 100 只，但条数仍在
-       GOOD_ROWS 之上，于是被当成「完整」端出去——用户看到的就是「同指数写着
-       10 只，点开只有 5 只」。先给每页两次重试，还失败就整份丢弃：
-       半份快照比旧快照更坑，旧快照至少是自洽的。 */
-    const rest = await Promise.all(
-      Array.from({ length: pages - 1 }, (_, i) =>
-        emPageRetry(i + 2).then((x) => x.diff).catch(() => null))
-    );
-    const holes = rest.filter((r) => r === null).length;
-    if (holes) throw new Error('EM ' + holes + '/' + pages + ' 页失败，整份丢弃');
-    for (const rs of rest) all = all.concat(rs);
-  }
-  // 透传格式：{src, ts, n, raw}，raw 为东财原始 diff 数组
-  return JSON.stringify({ src: 'eastmoney', n: all.length, raw: all });
-}
-
-/** 单页带退避重试。东财限流是「偶发 502/空响应」，原地重试一次多半就回来了 */
-async function emPageRetry(pn) {
-  let last;
-  for (let k = 0; k < 3; k++) {
-    try {
-      return await emPage(pn);
-    } catch (e) {
-      last = e;
-      if (k < 2) await new Promise((r) => setTimeout(r, 150 + k * 350));
-    }
-  }
-  throw last;
-}
-
-// ---------------------------------------------------------------- 新浪全量
-async function sinaPage(p) {
-  const url = 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/'
-    + 'Market_Center.getHQNodeData?page=' + p
-    + '&num=100&sort=symbol&asc=1&node=etf_hq_fund&symbol=&_s_r_a=page';
-  // 单页偶发失败会让总数少 100 只（1717 → 1617），而 1617 仍高于完整性阈值，
-  // 于是残缺结果被当成完整快照、静默上线。重试一次的成本远低于此，所以在这里堵住。
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const r = await fetch(url, {
-        headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
-        // 单页必须有超时：没有它，一页卡住会把整次刷新拖到 40 秒以上，
-        // 而 Worker 的请求是有墙钟上限的，超了连兜底逻辑都跑不到。
-        signal: AbortSignal.timeout(SINA_ABORT),
-      });
-      if (!r.ok) throw new Error('SINA HTTP ' + r.status);
-      const t = (await r.text()).trim();
-      // 空页是正常的（末页之后），不重试
-      if (!t || t === 'null' || t === '[]') return '';
-      return t.slice(1, -1);   // 去掉外层 []
-    } catch (e) {
-      if (attempt >= 2) throw e;   // 最多 3 次，退避 120/300ms
-      await new Promise((res) => setTimeout(res, attempt === 0 ? 120 : 300));
-    }
-  }
-}
-
-/** 并发上限 worker pool：20 页一次性打出去会被对端当成攻击，反而更慢 */
-async function mapLimit(items, limit, fn) {
-  const out = new Array(items.length);
-  let next = 0;
-  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    for (;;) {
-      const k = next++;
-      if (k >= items.length) return;
-      out[k] = await fn(items[k]).catch(() => '');
-    }
-  });
-  await Promise.all(runners);
-  return out;
-}
-
-async function fetchSina() {
-  const pages = Array.from({ length: SINA_PAGES }, (_, i) => i + 1);
-  const parts = await mapLimit(pages, SINA_CONC, sinaPage);
-  /* 末尾的空页是正常的（页数给多了），**中间**的空页说明那 100 只没拿到。
-     以前这种空洞被静默接受，快照条数只掉 100、仍过 GOOD_ROWS 闸门，
-     页面就少了一百只而且看不出来。有洞就整份丢弃，让上层用旧快照。 */
-  let last = -1;
-  for (let i = 0; i < parts.length; i++) if (parts[i]) last = i;
-  const holes = parts.slice(0, Math.max(last, 0)).filter((t) => !t).length;
-  if (holes) throw new Error('SINA ' + holes + ' 页空洞，整份丢弃');
-  const inner = parts.filter(Boolean).join(',');
-  if (!inner) throw new Error('SINA empty');
-  // 关键：不做 JSON.parse，直接拼成 {src,...,raw:[...]} 的文本
-  return '{"src":"sina","n":' + countRows(inner) + ',"raw":[' + inner + ']}';
-}
-
-// 粗略数条数（不算 CPU 大头的 JSON.parse）：每条记录以 '{"symbol"' 开头
-function countRows(s) {
-  let n = 0, i = 0;
-  while ((i = s.indexOf('{"symbol"', i)) !== -1) { n++; i += 9; }
-  return n;
-}
-
-// ---------------------------------------------------------------- 缓存适配
-/**
- * 跨运行时缓存层。
- *   Cloudflare Workers : caches.default（全局默认缓存）
- *   Deno Deploy        : caches.open(name)（只有命名缓存，没有 default）
- * 两者都是 Web Cache API，match/put 语义一致，所以适配一层即可。
- * 都不可用时返回 null，代码退化为「仅进程内 L1 缓存」。
- */
-let _cacheP = null;
-function getCache() {
-  if (typeof caches === 'undefined') return Promise.resolve(null);
-  if (!_cacheP) {
-    _cacheP = (async () => {
-      try {
-        if (caches.default) return caches.default;                    // Cloudflare
-        if (typeof caches.open === 'function') return await caches.open('etf-board-v1'); // Deno
-      } catch (e) { /* 降级到无缓存 */ }
-      return null;
-    })();
-  }
-  return _cacheP;
-}
-
-// ---------------------------------------------------------------- 竞速
-let L1 = { ts: 0, body: null };
-
-async function loadAll() {
-  const now = Date.now();
-  if (L1.body && now - L1.ts < TTL * 1000) return L1.body;
-
-  // 两个源同时打，不串行——串行会让首屏白等一个源的往返
-  const emP = fetchEM().catch(() => null);
-  const snP = fetchSina().catch(() => null);
-
-  // 先到者只有在「看起来是完整快照」时才直接采信。
-  //
-  // 之前只要 >= MIN_ROWS 就先到先赢，结果东财被限流、只回了 600 条时
-  // 也能秒杀新浪的 1717 条，页面直接少三分之二标的。机房 IP 下几乎必现。
-  // 现在改成：不完整就继续等另一个源，最后取条数多的；都等不到才退而求其次。
-  const early = await withTimeout(Promise.race([emP, snP]), EM_TIMEOUT);
-
-  let body = null;
-  if (early && rowsOf(early) >= GOOD_ROWS) {
-    body = early;
-  } else {
-    const both = await withTimeout(Promise.all([emP, snP]), WAIT_TOTAL);
-    body = pickBest(both) || (rowsOf(early) >= MIN_ROWS ? early : null);
-  }
-
-  if (!body) throw new Error('所有行情源均不可用');
-  L1 = { ts: now, body };
-  return body;
-}
-
-// ---------------------------------------------------------------- 全市场：缓存优先
-// 快照外层加 ts（毫秒），前端据此显示「数据时间」并判断是不是旧数据。
-// 用字符串拼接而不是 JSON.parse：600KB 解析在 Worker 里是实打实的 CPU 开销。
-function withMeta(body, ts, stale) {
-  return '{' + '"ts":' + ts + (stale ? ',"stale":1' : '') + ',' + body.slice(1);
-}
-function tsOf(body) {
-  const m = /^\{"ts":(\d+)/.exec(body || '');
-  return m ? +m[1] : 0;
-}
-
-const ALL_CACHE_KEY = 'https://etf.internal/all-v1';
-
-async function kvGetAll(env) {
-  try {
-    if (!env || !env.WATCH) return null;
-    return await env.WATCH.get(ALL_KV);
-  } catch (e) { return null; }
-}
-async function kvPutAll(env, body) {
-  try {
-    if (env && env.WATCH && kvWriteAllowed('all-snap')) await env.WATCH.put(ALL_KV, body);
-  } catch (e) { /* KV 写失败不影响本次响应 */ }
-}
-
-function allResp(body, stale) {
-  return new Response(body, {
-    headers: {
-      ...CORS,
-      'X-All-Stale': stale ? '1' : '0',
-      'Cache-Control': 'public, max-age=' + (stale ? 5 : ALL_TTL),
-    },
-  });
-}
-
-/** 后台刷新：拉一次全量，写 KV（限频）和边缘缓存。失败时静默，旧的继续用 */
-async function refreshAll(env, cache) {
-  const body = await loadAll();
-  const ts = Date.now();
-  const out = withMeta(body, ts, false);
-  const prev = await kvGetAll(env);
-  if (!prev || ts - tsOf(prev) > ALL_KV_GAP) await kvPutAll(env, out);
-  if (cache) {
-    try {
-      await cache.put(ALL_CACHE_KEY, new Response(out, {
-        headers: { ...CORS, 'Cache-Control': 'public, max-age=' + ALL_TTL },
-      }));
-    } catch (e) { /* 缓存写入失败不影响主流程 */ }
-  }
-  return out;
-}
-
-async function serveAll(env, ctx) {
-  const cache = await getCache();
-  const now = Date.now();
-
-  // 1. 边缘缓存：60 秒内的请求直接命中，不打上游
-  if (cache) {
-    try {
-      const hit = await cache.match(ALL_CACHE_KEY);
-      if (hit) return hit;
-    } catch (e) { /* 缓存不可用时降级 */ }
-  }
-
-  // 2. KV 里最近一次成功快照（跨 isolate、跨实例，冷启动也有货）
-  const last = await kvGetAll(env);
-  const age = last ? now - tsOf(last) : Infinity;
-
-  if (last && age < ALL_FRESH_MS) return allResp(last, false);
-
-  // 3. 有旧数据但过期：先给后台刷新 5 秒的机会，抢到新的就直接给新的；
-  //    抢不到（上游慢/挂）立刻回落旧的，绝不让用户为一个 43 秒的上游干等。
-  if (last) {
-    const job = refreshAll(env, cache).catch(() => null);
-    const fresh = await Promise.race([
-      job,
-      new Promise((res) => setTimeout(() => res(null), 5000)),
-    ]);
-    if (fresh) return allResp(fresh, false);
-    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(job);
-    else await job;
-    return allResp(withMeta(last, tsOf(last), true), true);
-  }
-
-  // 4. 一份都没有（全新部署/首次访问）：只能同步等，但要设上限
-  try {
-    const body = await withTimeout(refreshAll(env, cache), ALL_BUDGET);
-    if (!body) throw new Error('行情源响应超时');
-    return allResp(body, false);
-  } catch (e) {
-    // retry:1 让前端知道「过一会儿重试」比「数据有问题」更准确
-    return json({ ok: false, error: String(e.message || e), retry: 1 });
-  }
-}
-
-// ---------------------------------------------------------------- 板块成交额日档
-/* 为什么需要它：板块地图只显示「今天谁强」，回答不了「钱是在进还是在出」。
-   要看后者必须跟昨天比，而盘中拿今天的累计额直接比昨天全天，是被时间进度污染的
-   ——10:30 的 3 亿跟昨天的 8 亿不是一回事。
-
-   为什么不用分钟线自己算昨日同期：新浪 minline 只有当天（kind=min 无日期参数），
-   东财 trends2 在本项目里实测连不通（见 fetchMin 的注释）。没有历史分钟数据，
-   「昨日同一时刻」这条路就堵死了。
-
-   所以改用占比口径：板块成交额 ÷ 当日行业板块成交额合计。分子分母同时被时间进度
-   放大，比值基本抵消掉。它衡量的不是「放了多大成交量」，而是「钱有多集中在这条线」。
-
-   为什么让前端 POST 存档而不是服务端自己解析：全量快照是 600KB 的原始 JSON，
-   在 Worker 里 parse 一次要吃掉不少 CPU；而且板块划分（SEC_DEF 关键词表）在
-   page.js 里，服务端再复制一份就会两边漂移。前端算完只 POST 三十几个数字，成本可忽略。
-   代价是「当天没人打开页面就缺一天」，5 日均值缺一两天不影响结论。
-
-   2026-11-07 从 v1 升到 v2：板块成员变了（科创半导体/芯片/创新药 这类主题原先
-   被 '科创' 前缀判成宽基，整块不进分子），半导体一天差 170 多亿。口径变了，
-   旧记录不能混进均值，直接换 key 重新攒。
-
-   同日再升到 v3：板块成交额改成「每个跟踪指数只算代表标的」，不再把同指数
-   克隆的成交额相加（克隆倍数 1.1×~2.3×，半导体 39.8%→42.8%）。
-
-   同日再升到 v4：板块从 12 格重划成 16 格（申万骨架 + 港股单列），键不一样了。
-
-   同日再升到 v5：板块分成 A股/港股/跨境 三组，各组独立分母，键改成「组码/板块名」
-   （A股和港股都有「医药」「消费」，只用板块名会互相覆盖）。 */
-
-const SEC_DAILY_KEY = 'sec-daily-v6';
-const SEC_DAILY_KEEP = 12;
-
-/* /api/mkt 的 KV 快照从这一版起又回来了，但换了个用途：不再是「板块接口抽风」的
-   兜底（那时上游是东财板块列表），而是「盘中逐只聚合断了」的兜底——给 5 分钟内
-   算出来的那个数，比退回上一交易日收盘强。键叫 mkt-live-v1，见 serveMkt。 */
-
-/**
- * 每日板块成交额日档。
- *
- * 曾经只有 KV 一份：前端收盘后打开页面才写一条，「今天没人开页面」就等于没记录。
- * 漏一天，资金箭头就跨两天比；漏几天，箭头直接消失。
- *
- * 现在主来源换成 data 分支的 sec_daily.json——GitHub Actions 每天 16:35 拉完全市场
- * 日线后顺手回算 90 天（pipeline/gen_sec_hist.mjs），不依赖任何人打开页面。
- * KV 退成兜底：Actions 挂了、文件还没发布时，至少还有前端现场记的那几条。
- */
-async function loadSecDaily(env) {
-  try {
-    if (histSource(env)) {
-      const a = await readAsset(env, 'sec_daily.json');
-      if (a) {
-        const j = JSON.parse(await a.text());
-        if (j && Array.isArray(j.days) && j.days.length) {
-          // 半小时边缘缓存：一天只变一次，没必要每次都穿透到 GitHub
-          return json({ ok: true, days: j.days, src: 'data', last: j.last_trade_date }, 1800);
-        }
-      }
-    }
-  } catch (e) { /* 源文件读不到，往下走 KV */ }
-
-  try {
-    const raw = env && env.WATCH ? await env.WATCH.get(SEC_DAILY_KEY) : null;
-    const days = raw ? JSON.parse(raw) : [];
-    return json({ ok: true, days: Array.isArray(days) ? days : [], src: 'kv' }, 60);
-  } catch (e) {
-    return json({ ok: false, error: String(e.message || e) });
-  }
-}
-
-async function saveSecDaily(request, env) {
-  if (!env || !env.WATCH) return json({ ok: false, error: 'kv_not_bound' });
-  let body;
-  try {
-    body = await request.json();
-  } catch (e) {
-    return json({ ok: false, error: 'bad_json' });
-  }
-  const d = String((body && body.d) || '');
-  const s = body && body.s;
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return json({ ok: false, error: 'bad_date' });
-  if (!s || typeof s !== 'object' || Array.isArray(s)) return json({ ok: false, error: 'bad_sectors' });
-
-  // 键名与成交额都做一次清洗：这个接口在前端跑，挡不住有人手搓。
-  // 上限 64 个：分三组后是 18+8+约 6 格，键名形如「hk/港股互联网」（组码/板块名）。
-  const clean = {};
-  let n = 0;
-  for (const k in s) {
-    if (n++ > 64) break;
-    const v = +s[k];
-    if (!k || !isFinite(v) || v < 0) continue;
-    clean[k.slice(0, 20)] = Math.round(v);
-  }
-  if (!Object.keys(clean).length) return json({ ok: false, error: 'empty' });
-
-  try {
-    const prev = await env.WATCH.get(SEC_DAILY_KEY);
-    let days = prev ? JSON.parse(prev) : [];
-    if (!Array.isArray(days)) days = [];
-    // 同一天多次 POST 取最后一次：收盘后成交额只会增不会减，后到的更完整
-    days = days.filter((x) => x && x.d !== d);
-    const rec = { d, t: String((body && body.t) || '').slice(0, 5), s: clean };
-    // 集中度/宽度（千分位）是可选的：老客户端不传，也就没有这两个字段，
-    // 前端读到缺字段的日档会跳过——四象限的散点云少一个点，不影响别的。
-    const cv = Math.round(+body.c), bv = Math.round(+body.b);
-    if (isFinite(cv) && cv > 0 && cv <= 1000) rec.c = cv;
-    if (isFinite(bv) && bv >= 0 && bv <= 1000) rec.b = bv;
-    days.push(rec);
-    days.sort((a, b) => (a.d < b.d ? -1 : 1));
-    if (days.length > SEC_DAILY_KEEP) days = days.slice(-SEC_DAILY_KEEP);
-    await env.WATCH.put(SEC_DAILY_KEY, JSON.stringify(days));
-    return json({ ok: true, days: days.length });
-  } catch (e) {
-    return json({ ok: false, error: String(e.message || e) });
-  }
-}
-
-// 只解析头部元信息，不解析 raw（避免 CPU 开销）
-function safeParse(b) {
-  if (typeof b !== 'string') return null;
-  const m = b.match(/^\{"src":"(\w+)","n":(\d+),"raw":\[/);
-  return m ? { src: m[1], n: parseInt(m[2], 10) } : null;
-}
-
-/** 给 promise 套一个上限；超时返回 fallback 而不是抛错（这里超时不算异常，只算「没等到」）*/
-async function withTimeout(p, ms, fallback = null) {
-  let t;
-  try {
-    return await Promise.race([
-      p,
-      new Promise((res) => { t = setTimeout(() => res(fallback), ms); }),
-    ]);
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/** 只看条数，不建对象 */
-function rowsOf(b) {
-  const j = b ? safeParse(b) : null;
-  return j ? j.n : 0;
-}
-
-/** 多源候选里挑条数最多的；不足 MIN_ROWS 的一律丢弃 */
-function pickBest(list) {
-  let best = null, bestN = 0;
-  for (const b of list || []) {
-    const n = rowsOf(b);
-    if (n >= MIN_ROWS && n > bestN) { best = b; bestN = n; }
-  }
-  return best;
-}
-
-// ---------------------------------------------------------------- 自选批量（东财 ulist）
-async function fetchQuote(codes) {
-  const secids = codes.map((c) => (c[0] === '5' || c[0] === '6' ? '1.' : '0.') + c).join(',');
-  const qs = new URLSearchParams({
-    secids, ut: 'bd1d9ddb04089700cf9c27f6f7426281', fltt: '2', invt: '2',
-    fields: 'f2,f3,f6,f8,f12,f14,f15,f16,f17,f18,f441',
-  });
-  const r = await fetch('https://push2delay.eastmoney.com/api/qt/ulist.np/get?' + qs, {
-    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-  });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const j = await r.json();
-  const d = j && j.data;
-  if (!d || !d.diff) throw new Error('empty');
-  const diff = Array.isArray(d.diff) ? d.diff : Object.values(d.diff);
-  return diff;
-}
-
-// ---------------------------------------------------------------- 历史数据源
-/**
- * 历史数据有两个落脚点，优先级 R2 > GitHub 仓库：
- *
- *   R2     ：快，但开通要绑卡验身份（额度内不扣费，只是这道门槛）
- *   GitHub ：Actions 把 dist/hist 推到 data 分支，Worker 从 raw 读。
- *            完全免费、零配置，代价是回源慢一点，靠边缘缓存兜住
- *
- * 两者都没有时返回 null，页面把历史面板标成「未启用」，其余功能不受影响。
- */
-function histSource(env) {
-  if (env && env.BUCKET) return 'r2';
-  if (env && env.HIST_BASE) return 'gh';
-  return null;
-}
-
-/** 抹平 R2Object 与 fetch Response 的差异，只暴露 body / text / etag */
-async function readAsset(env, key) {
-  if (env && env.BUCKET) {
-    const o = await env.BUCKET.get(key);
-    if (!o) return null;
-    return { body: o.body, text: () => o.text(), etag: o.httpEtag || null };
-  }
-  // 私有仓库：raw.githubusercontent.com 对匿名请求一律 404，必须走 API 取原始字节。
-  // 配了令牌就走这条，没配说明仓库是公开的，走下面的 raw 直连。
-  if (env.GITHUB_TOKEN) {
-    try {
-      const hit = await getViaApi(env, key);
-      if (hit !== undefined) return hit;
-    } catch (e) { /* 令牌失效或限流，降级到公开路径 */ }
-  }
-
-  const base = String(env.HIST_BASE).replace(/\/+$/, '');
-  try {
-    return await getFrom(base, key);
-  } catch (e) {
-    // raw.githubusercontent.com 在部分网络下会被阻断。jsDelivr 是同内容镜像，
-    // 地址规则不同（gh/{owner}/{repo}@{branch}），能推导出来就自动切一次。
-    const mirror = mirrorOf(base);
-    if (!mirror) throw e;
-    return await getFrom(mirror, key);
-  }
-}
-
-/**
- * 用 GitHub Contents API 取原始字节。
- *
- * Accept: application/vnd.github.raw 让接口直接返回文件内容，
- * Worker 只做字节透传，不做 base64 解码——否则 36KB 的文件解一遍
- * 就要吃掉几十毫秒 CPU，免费版（10ms）直接超限。
- *
- * 返回 null 表示文件不存在，undefined 表示这条路径不适用（地址推不出 owner/repo）。
- */
-async function getViaApi(env, key) {
-  const base = String(env.HIST_BASE).replace(/\/+$/, '');
-  const m = base.match(/^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)$/);
-  if (!m) return undefined;
-  const url = 'https://api.github.com/repos/' + m[1] + '/' + m[2]
-    + '/contents/' + key + '?ref=' + m[3];
-  const r = await fetch(url, {
-    headers: {
-      Authorization: 'Bearer ' + env.GITHUB_TOKEN,
-      Accept: 'application/vnd.github.raw',
-      'User-Agent': 'etf-board-worker',
-    },
-    signal: AbortSignal.timeout(6000),
-    cf: { cacheTtl: 1800, cacheEverything: true },
-  });
-  if (r.status === 404) return null;
-  if (!r.ok) throw new Error('GitHub API ' + r.status);
-  return { body: r.body, text: () => r.text(), etag: r.headers.get('etag') };
-}
-
-async function getFrom(base, key) {
-  const r = await fetch(base + '/' + key, {
-    // 3 秒还没下来就别等了，交给镜像
-    signal: AbortSignal.timeout(3000),
-    // 让 Cloudflare 边缘再兜一层，减少对上游的依赖
-    cf: { cacheTtl: 1800, cacheEverything: true },
-  });
-  if (r.status === 404) return null;   // 确实没有这个文件，不用再试镜像
-  if (!r.ok) throw new Error('上游 HTTP ' + r.status);
-  return { body: r.body, text: () => r.text(), etag: r.headers.get('etag') };
-}
-
-/**
- * raw → jsDelivr 的地址换算：
- *   https://raw.githubusercontent.com/owner/repo/data
- *   → https://cdn.jsdelivr.net/gh/owner/repo@data
- * 不是 raw 地址就返回 null（比如用户直接填了 jsDelivr，就不需要再切）。
- */
-function mirrorOf(base) {
-  const m = base.match(/^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)$/);
-  if (!m) return null;
-  return 'https://cdn.jsdelivr.net/gh/' + m[1] + '/' + m[2] + '@' + m[3];
-}
-
-// ---------------------------------------------------------------- 历史数据
-/**
- * 取单只 ETF 的精简历史二进制。
- *
- * 为什么不在 Worker 里解 Parquet：单只 2.27MB / 165 列，zstd 解压这一步
- * 就会吃掉几百毫秒，而免费版只有 10ms CPU。所以 Actions 侧另导了一份
- * 定长二进制（近 500 天 × 17 字段，约 36KB），Worker 只做原样透传，
- * 解析交给浏览器——那边没有 CPU 配额。
- *
- * 缓存 6 小时：历史数据一天只变一次，没必要每次回源。
- */
-async function serveHist(code, env, ctx) {
-  if (!histSource(env)) {
-    return json({ ok: false, code: 'NO_HIST', error: '未配置历史数据源' });
-  }
-
-  const KEY = 'hist-v1/' + code;
-  const cache = await getCache();
-  if (cache) {
-    try {
-      const hit = await cache.match(KEY);
-      if (hit) return hit;
-    } catch (e) { /* 无缓存继续回源 */ }
-  }
-
-  let obj;
-  try {
-    obj = await readAsset(env, 'hist/' + code + '.bin');
-  } catch (e) {
-    return json({ ok: false, code: 'HIST_ERR', error: '读取历史数据失败: ' + (e.message || e) });
-  }
-  if (!obj) return json({ ok: false, code: 'NOT_FOUND', error: '无此标的的历史数据' });
-
-  const h = new Headers();
-  if (obj.etag) h.set('ETag', obj.etag);
-  h.set('Content-Type', 'application/octet-stream');
-  h.set('Cache-Control', 'public, max-age=21600');
-  h.set('Access-Control-Allow-Origin', '*');
-
-  const resp = new Response(obj.body, { headers: h });
-  if (cache) {
-    try {
-      const p = cache.put(KEY, resp.clone());
-      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
-      else await p;
-    } catch (e) { /* 写缓存失败不影响本次响应 */ }
-  }
-  return resp;
-}
-
-// ---------------------------------------------------------------- 个股日线（成分穿透）
-/*
- * 成分面板里点一只票 → 看它的日 K。数据是提前算好的 ETH1 bin（与 ETF 同格式），
- * 这里只做两件事：把 bin 原样透传（/api/stkhist）、把基座之后新增的那几根补上
- * （/api/stkpatch）。合并放在前端——500×17 的数组在 Worker 里没有任何好处，
- * 而免费版只有 10ms CPU。
- *
- * 分发是「历史包 + 每日增量」：全量 5900 只约 210MB，每天整包推 data 分支
- * 会把仓库和网络都拖死；所以每周六重打一次 Release 基线包（沙箱首启下一次），
- * 平时每天只产一份几百 KB 的增量。
- */
-const STK_SYM_RE = /^(?:sh|sz|bj)\d{6}$|^hk\d{5}$|^gb_[a-z][a-z0-9_]{0,7}$|^ix_[a-z0-9]{2,10}$|^ft_[a-z0-9]{2,10}$/;
-
-/** 与 alpha/compute_stk.py 的 shard_of 必须完全一致：同一套 FNV-1a + 16 分片 */
-function stkShard(sym) {
-  let h = 2166136261;
-  for (let i = 0; i < sym.length; i++) {
-    h ^= sym.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return (h >>> 0) % 16;
-}
-
-async function serveStkHist(code, env, ctx) {
-  const sym = String(code || '').toLowerCase();
-  if (!STK_SYM_RE.test(sym)) return json({ ok: false, code: 'BAD_SYM', error: '代码格式不对' });
-  if (!histSource(env)) {
-    return json({ ok: false, code: 'NO_HIST', error: '未配置历史数据源' });
-  }
-  const KEY = 'stk-hist-v1/' + sym;
-  const cache = await getCache();
-  if (cache) {
-    try {
-      const hit = await cache.match(KEY);
-      if (hit) return hit;
-    } catch (e) { /* 无缓存继续回源 */ }
-  }
-
-  let obj;
-  try {
-    obj = await readStkAsset(env, 'stk/' + sym + '.bin', sym + '.bin');
-  } catch (e) {
-    return json({ ok: false, code: 'HIST_ERR', error: '读取个股日线失败: ' + (e.message || e) });
-  }
-  if (!obj) {
-    return json({
-      ok: false, code: 'NOT_FOUND',
-      error: '该股日线还没生成（新上市或未收录），次周随基线包补齐；分时不受影响',
-    });
-  }
-
-  const h = new Headers();
-  if (obj.etag) h.set('ETag', obj.etag);
-  h.set('Content-Type', 'application/octet-stream');
-  h.set('Cache-Control', 'public, max-age=21600');
-  h.set('Access-Control-Allow-Origin', '*');
-
-  const resp = new Response(obj.body, { headers: h });
-  if (cache) {
-    try {
-      const p = cache.put(KEY, resp.clone());
-      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
-      else await p;
-    } catch (e) { /* 写缓存失败不影响本次响应 */ }
-  }
-  return resp;
-}
-
-/**
- * 个股日线的文件单独放一个分支（stk-data）。
- *
- * 不能塞进 data 分支：那份是每天 force push 重建的，5571 个 bin 共 187MB，
- * 天天整包上传会把 Actions 和仓库都拖死。所以 bin 每周推到 stk-data 一次，
- * 每天的增量（457KB）仍走 data 分支——小文件不心疼。
- * 绑了 R2 时照旧优先 R2（dist 目录结构一致，路径都是 stk/...）。
- *
- * key 和 remote 是两套写法，不能合并：R2/本地按 dist 的目录结构存（stk/hk00700.bin），
- * 而 stk-data 分支是拿 mktemp 目录直接 git init 推上去的，bin 全在**分支根目录**
- * （hk00700.bin）。混用的后果是线上永远 NOT_FOUND、本地一切正常——2026-11-28
- * 就是带着这个 bug 部署的，接口返回 200 + 「该股日线还没生成」，看着像数据没跑。
- */
-async function readStkAsset(env, key, remote) {
-  if (env && env.BUCKET) return readAsset(env, key);
-  if (!env || !env.STK_BASE) return null;
-  const base = String(env.STK_BASE).replace(/\/+$/, '');
-  const rk = remote || key;
-  try {
-    return await getFrom(base, rk);
-  } catch (e) {
-    const mirror = mirrorOf(base);
-    if (!mirror) throw e;
-    return await getFrom(mirror, rk);
-  }
-}
-
-/* STK1 的解析搬去 stk1.js 了：那段布局约定出过一次线上事故（见文件头注释），
-   放在这里没法单测——测试要起一个 Worker 才能跑到它。 */
-async function serveStkPatch(code, from, env, ctx) {
-  const sym = String(code || '').toLowerCase();
-  if (!STK_SYM_RE.test(sym)) return json({ ok: false, code: 'BAD_SYM', error: '代码格式不对' });
-  if (!histSource(env)) return json({ ok: false, code: 'NO_HIST', error: '未配置历史数据源' });
-
-  /* v2：v1 的响应是按错位布局拼出来的（见 stk1.js 文件头），缓存里全是
-     坏行。改 key 让旧条目自然过期，否则修完还得等 3600s 才生效。 */
-  const KEY = 'stk-patch-v2/' + sym + '/' + (from || '0');
-  const cache = await getCache();
-  if (cache) {
-    try {
-      const hit = await cache.match(KEY);
-      if (hit) return hit;
-    } catch (e) { /* 忽略 */ }
-  }
-
-  let idx = null;
-  try {
-    const o = await readAsset(env, 'stk/inc/index.json');
-    if (o) idx = JSON.parse(await o.text());
-  } catch (e) { /* 没有增量就返回空 */ }
-  if (!idx || !Array.isArray(idx.days) || !idx.days.length) {
-    return json({ ok: true, code: sym, rows: [], full: false, n: 0 });
-  }
-
-  // 基线包最多一周重打一次，所以补丁最多 7~8 天；多取几个只是保险
-  const days = idx.days.filter((d) => !from || d > from).slice(-10);
-  const k = stkShard(sym);
-  const rows = [];
-  let full = false;
-  for (const d of days) {
-    let buf;
-    try {
-      const o = await readAsset(env, 'stk/inc/' + d + '-' + k + '.bin');
-      if (!o) continue;
-      buf = await new Response(o.body).arrayBuffer();
-    } catch (e) { continue; }
-    const got = stkPatchRows(buf, sym);
-    if (!got) continue;
-    if (got.n >= 400) full = true;         // 整段替换（复权基座变了）
-    for (const r of got.rows) rows.push(r);
-    if (full) break;
-  }
-
-  const res = json({ ok: true, code: sym, rows, full, n: rows.length, days: days.length }, 3600);
-  if (cache) {
-    try {
-      const p = cache.put(KEY, res.clone());
-      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
-      else await p;
-    } catch (e) { /* 忽略 */ }
-  }
-  return res;
-}
-
-// ---------------------------------------------------------------- 自选同步（KV）
-/**
- * 云端自选：一个 key，几 KB。
- *
- * 故意用 PUT 覆盖而不是合并：合并需要知道「删除」意图，只靠并集会
- * 让删掉的自选复活。由前端保证提交的是完整列表。
- */
-const WATCH_KEY = 'watch:list';
-const WATCH_MAX = 80;
-
-/**
- * 每份自选按 uid 分桶。
- *
- * 一个 key 存所有人意味着：陌生人打开这个网址，看到的是你的自选，
- * 他一按「+」就把你的覆盖掉。uid 由前端生成存在 localStorage，
- * 想把自选带到另一台设备，就把链接加上 ?u=<同步码> 打开。
- */
-function watchKey(url) {
-  const raw = (url.searchParams.get('u') || 'default');
-  const uid = raw.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24);
-  if (!uid || uid === 'default') return WATCH_KEY;   // 老链接/无 uid 沿用原有那份
-  return WATCH_KEY + ':' + uid;
-}
-
-async function serveWatch(request, env) {
-  if (!env || !env.WATCH) {
-    return json({ ok: false, code: 'NO_KV', error: '未绑定 KV，自选仅存本地' });
-  }
-  const KEY = watchKey(new URL(request.url));
-  if (request.method === 'GET') {
-    try {
-      // 必须区分「没写过」和「写了空数组」：前者要用本地列表初始化云端，
-      // 后者代表用户主动清空了自选，其他设备必须跟着清空。
-      // 只返回 list 的话两者都是 []，清空操作会在另一台设备上被"复活"。
-      const raw = await env.WATCH.get(KEY);
-      let list = [];
-      if (raw) {
-        try { list = JSON.parse(raw); } catch (e) { list = []; }
-      }
-      return json({ ok: true, exists: raw != null, list: Array.isArray(list) ? list : [] });
-    } catch (e) {
-      return json({ ok: false, error: String(e.message || e) });
-    }
-  }
-  // POST
-  let body;
-  try {
-    body = await request.json();
-  } catch (e) {
-    return json({ ok: false, error: 'body 不是合法 JSON' });
-  }
-  const list = (Array.isArray(body && body.list) ? body.list : [])
-    .filter((c) => typeof c === 'string' && /^\d{6}$/.test(c))
-    .slice(0, WATCH_MAX);
-  try {
-    await env.WATCH.put(KEY, JSON.stringify(list));
-    return json({ ok: true, n: list.length });
-  } catch (e) {
-    return json({ ok: false, error: String(e.message || e) });
-  }
-}
-
-/**
- * 当天的因子研究数据（IC 检验 + 样本外回测）。
- *
- * 页面里内嵌的是「部署那一刻的快照」，data 分支上的是每天 Actions 重算的。
- * 这里只负责把远端那份吐出去；拿不到就返回 ok:false，让前端继续用内嵌的——
- * 不把「没数据」包装成错误，页面才不会因为一次请求失败而空掉。
- */
-/**
- * 全市场异动快照。
- *
- * 数据由 alpha/events.py 在收盘后算好，跟着 hist 目录发布到 data 分支——
- * 之所以放在 hist/ 下面，是因为发布流水线只整目录复制 dist/hist，
- * 单独复制一个顶层文件要改 workflow，而当前 token 没有 workflow 权限。
- *
- * 26KB，边缘缓存 30 分钟。它一天只变一次，缓存成本可以忽略。
- */
-/* ---------------------------------------------------------------- 隔夜行情
-   盘前 8:30 打开页面，第一个问题是「隔夜发生了什么、对哪些 A 股 ETF 有影响」。
-   这条接口只管行情本身：美股收盘 + 外盘期货，赛道到 ETF 的映射在前端做——
-   页面上本来就有 1717 只的名单和 IDX_GROUPS 映射，服务端再解析一份 600KB
-   快照纯浪费 CPU，而且映射表跟界面同源，永远不会两边漂移。
-
-   数据源分工（都实测过）：
-   - 美股/美股指数：腾讯 qt.gtimg.cn，v_usXXX 一批全量返回。a[3] 现价、
-     a[4] 昨收、a[30] 时间、a[32] 涨跌幅%——和 A 股同一套下标，解析函数共用。
-     美股此时已收盘，a[1] 就是最近一个完整交易日的收盘价。
-   - 外盘期货：东财 push2delay 批量（103.NQ00Y 纳指 / 104.CN00Y A50 /
-     101.GC00Y 黄金 / 102.CL00Y 原油），f3 直接就是涨跌幅%，与全量快照同一条
-     链路——新浪 hq.sinajs.cn 对部分数据中心出口 IP 直接 403（workbuddy 发布
-     平台实测中招），腾讯对 hf_ 返回 200 空体，所以东财当主源，新浪降级备源，
-     两边都挂才空，前端隐藏期货行不挡美股主数据。
-   - 汇率/夜期恒指这类字段不稳定（fx_ 偶发 403），v1 不接，宁缺毋滥。
-
-   美股收盘时间：美东 16:00 = 北京 04:00（冬令时 05:00）。盘前看这个数，
-   看到的就是「昨晚美股收盘」。edge 缓存 10 分钟：期货整夜在动，美股不动。 */
-const ON_US_SYMS = ['usNVDA','usAMD','usAVGO','usTSM','usMRVL','usAMAT','usLRCX',
-  'usKLAC','usASML','usANET','usCOHR','usCIEN','usLITE','usFN','usMSFT','usGOOG',
-  'usAMZN','usMETA','usORCL','usSNOW','usADBE','usCRM','usNOW','usPLTR','usAPP',
-  'usVST','usCEG','usTLN','usNRG','usGEV','usAAPL','usDELL','usSMCI','usTSLA',
-  'usUBER','usBABA','usJD','usPDD','usBIDU','usNTES','usLLY','usMRK','usAZN',
-  'usNVO','usPFE','usNDX','usINX','usDJI'];
-/* 亚太行：和美股/期货同一批 ulist 拉回来。A股三大指数 + 恒生科技是「今天正在
-   交易」的市场，日经/KOSPI 开盘更早——A股开盘前，它们已经是「今天」的了，
-   和隔夜（还没开盘的美股）正好互补。代码来自东财搜索接口：
-   MktNum 100 = 全球指数、124 = 港股指数、1/0 = 沪/深 A 股指数。 */
-const ON_ASIA_SECIDS = [
-  ['1.000001', '上证指数'], ['1.000688', '科创50'], ['0.399006', '创业板指'],
-  ['124.HSTECH', '恒生科技'], ['100.N225', '日经225'], ['100.KS11', '韩国KOSPI'],
-];
-
-const ON_FUT_SECIDS = [
-  ['103.NQ00Y', 'hf_NQ', '纳指期货'],
-  ['104.CN00Y', 'hf_CHA50CFD', '富时A50期货'],
-  ['101.GC00Y', 'hf_GC', 'COMEX黄金'],
-  ['102.CL00Y', 'hf_CL', 'NYMEX原油'],
-];
-
-/** 期货主源：东财 push2delay（和全量快照同链路，数据中心出口不被 403） */
-/* 东财 ulist 偶发空返回/短超时（实测沙箱与 Worker 都遇到过，一次重试基本必中）。
-   这两个函数都是纯读取，重试无害。 */
-function emRetry(fn, wait) {
-  return fn().catch((e1) => new Promise((res, rej) => setTimeout(() => {
-    fn().then(res, (e2) => rej(e2 instanceof Error ? e2 : e1));
-  }, wait || 400)));
-}
-
-async function fetchFutEm() {
-  const qs = ON_FUT_SECIDS.map((x) => x[0]).join(',');
-  const r = await fetch('https://push2delay.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2'
-    + '&secids=' + qs + '&fields=f2,f3,f12,f14', {
-    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!r.ok) throw new Error('FUT(EM) HTTP ' + r.status);
-  const j = await r.json();
-  const rows = j && j.data && j.data.diff;
-  if (!rows || !rows.length) throw new Error('FUT(EM) empty');
-  const out = {};
-  for (const row of (Array.isArray(rows) ? rows : Object.values(rows))) {
-    const hit = ON_FUT_SECIDS.find((x) => x[0].split('.')[1] === row.f12);
-    if (!hit || !isFinite(+row.f3)) continue;
-    out[hit[1]] = { n: hit[2], p: +row.f2, chg: +row.f3 };
-  }
-  if (!Object.keys(out).length) throw new Error('FUT(EM) unparseable');
-  return out;
-}
-
-/** 亚太指数：和期货同一个 ulist 批量接口，一组 secid 一次拿完
- *  ms 由调用方按剩余预算给：这条链路最坏要走主源+备源+兜底，各自 8 秒加起来
- *  能把隔夜卡拖到十几秒，卡着不动比少几只更难受。 */
-async function fetchAsia(ms) {
-  const qs = ON_ASIA_SECIDS.map((x) => x[0]).join(',');
-  const r = await fetch('https://push2delay.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2'
-    + '&secids=' + qs + '&fields=f2,f3,f12,f14', {
-    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-    signal: AbortSignal.timeout(ms || 9000),
-  });
-  if (!r.ok) throw new Error('ASIA HTTP ' + r.status);
-  const j = await r.json();
-  const rows = j && j.data && j.data.diff;
-  if (!rows) throw new Error('ASIA empty');
-  const out = [];
-  for (const row of (Array.isArray(rows) ? rows : Object.values(rows))) {
-    const hit = ON_ASIA_SECIDS.find((x) => x[0].split('.')[1] === row.f12);
-    // 名称固定用配置里的写法：东财对同一个指数会给出「恒生科技指数」「恒生科技」
-    // 两种叫法，换源时名字一跳，看着像换了标的
-    if (hit && isFinite(+row.f3)) out.push({ sid: hit[0], n: hit[1], p: +row.f2, chg: +row.f3 });
-  }
-  // 按配置顺序输出，不给上游排序自由
-  out.sort((a, b) => ON_ASIA_SECIDS.findIndex((x) => x[0] === a.sid) - ON_ASIA_SECIDS.findIndex((x) => x[0] === b.sid));
-  return out;
-}
-
-/* 亚太备源。
-   主源是东财 ulist，一次请求拿 6 个 secid，好处是一致性好，坏处是**全有或全无**：
-   同出口短时间连打会被直接断连（实测同一 IP 连打 20 次只成功 1 次），一次失败
-   整批为空，前端那张卡就整块消失——这就是「亚太偶尔丢掉」的表现。
-   备源刻意换厂商，避免跟主源同生共死：
-     上证/科创50/创业板/恒生科技 → 腾讯 qt.gtimg（和美股那条链路同一个源）
-     日经225                      → 新浪 int_nikkei（int_ 系列里唯一稳定给值的）
-     韩国KOSPI                    → 东财单只 stock/get（ulist 挂了它通常还活着）
-   涨跌幅一律用「现价 ÷ 昨收」自算，不赌上游的字段下标——腾讯 A 股 88 项、
-   港股 78 项，靠下标取涨幅会搞错。 */
-async function fetchAsiaBackup(sids, ms) {
-  const want = new Set(sids);
-  const to = Math.max(500, ms || 8000);
-  const out = [];
-
-  /* KOSPI/日经的第三档：CNBC 报价。KOSPI 前面只有东财单只一条路，
-     东财一抽就整只消失（亚太行少一个格子），而 CNBC 的 .KS11 一直活着。
-     这个接口实测 2 秒才回（比前面几档慢一个数量级），所以**在函数开头就发出**，
-     末尾再收——挂在后面串行等的话，前面四只已经好了还要再多等两秒。 */
-  const cnbcP = fetchCnbcAsia(want, 4500).catch(() => []);
-
-  const TX = [
-    ['sh000001', '1.000001'], ['sh000688', '1.000688'],
-    ['sz399006', '0.399006'], ['hkHSTECH', '124.HSTECH'],
-  ];
-  const txq = TX.filter((x) => want.has(x[1])).map((x) => x[0]);
-  if (txq.length) {
-    try {
-      const r = await fetch('https://qt.gtimg.cn/q=' + txq.join(','), {
-        headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
-        signal: AbortSignal.timeout(to),
-      });
-      if (r.ok) {
-        const t = new TextDecoder('gbk').decode(await r.arrayBuffer());
-        const re = /v_(\S+?)="([^"]*)"/g;
-        let m;
-        while ((m = re.exec(t))) {
-          const f = m[2].split('~');
-          const hit = TX.find((x) => x[0].toLowerCase() === m[1].toLowerCase());
-          if (!hit || f.length < 6) continue;
-          const p = +f[3], prev = +f[4];
-          if (!(p > 0) || !(prev > 0)) continue;
-          // 名字取配置里的写法，不用上游的：腾讯叫「恒生科技指数」、东财叫「恒生科技」，
-          // 源一换名字就跳，看着像换了标的
-          const nm = (ON_ASIA_SECIDS.find((x) => x[0] === hit[1]) || [])[1] || f[1] || hit[1];
-          out.push({ sid: hit[1], n: nm, p, chg: (p / prev - 1) * 100 });
-        }
-      }
-    } catch (e) { /* 腾讯也挂了就走下面两个 */ }
-  }
-
-  /* 开头那笔 CNBC 请求到这里收。日经/KOSPI 优先用 CNBC：分时图也是它给的，
-     报价和图的基准同源，卡片写 -0.70%、图上也是 -0.70%，不会出现「图上写着
-     -0.70%、卡片写着 -0.90%」这种让人怀疑数据坏了的画面。
-     （新浪 int_nikkei 与 CNBC 在这两只上差 0.2 个百分点，价格差 35%——
-     哪个对先不论，同一张卡上不能同时出现两套数。） */
-  for (const x of await cnbcP) {
-    if (!out.some((o) => o.sid === x.sid)) out.push(x);
-  }
-
-  if (want.has('100.N225') && !out.some((x) => x.sid === '100.N225')) {
-    try {
-      const r = await fetch('https://hq.sinajs.cn/list=int_nikkei', {
-        headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
-        signal: AbortSignal.timeout(to),
-      });
-      if (r.ok) {
-        const t = new TextDecoder('gbk').decode(await r.arrayBuffer());
-        const m = /"([^"]*)"/.exec(t);
-        const f = m ? m[1].split(',') : [];
-        const p = +f[1], chg = +f[3];
-        // 名字用配置里的固定写法：新浪叫「日经指数」、东财叫「日经225」，
-        // 不统一的话源一换名字就跳，看着像换了标的
-        if (p > 0 && isFinite(chg)) out.push({ sid: '100.N225', n: '日经225', p, chg });
-      }
-    } catch (e) { /* 日经缺了就先不显示这一只 */ }
-  }
-
-  if (want.has('100.KS11')) {
-    /* KOSPI 没有腾讯/新浪的可用代码（腾讯 pv_none_match、新浪 int_kospi 空壳），
-       只能留在东财。但 ulist 挂的时候单只 stock/get 往往还活着——两个域名都试，
-       单只接口比批量接口轻得多，限流阈值不在一个档上。
-       紧跟主源失败之后再打同一域名容易被连坐，所以给一轮 350ms 的退避重试。 */
-    for (let round = 0; round < 2 && !out.some((x) => x.sid === '100.KS11'); round++) {
-      if (round) await new Promise((r) => setTimeout(r, 350));
-      for (const host of ['push2delay', 'push2']) {
-        if (out.some((x) => x.sid === '100.KS11')) break;
-        try {
-          const r = await fetch('https://' + host + '.eastmoney.com/api/qt/stock/get?secid=100.KS11'
-            + '&fields=f43,f58,f169,f170', {
-            headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-            signal: AbortSignal.timeout(Math.max(400, Math.round(to / 2))),
-          });
-          if (!r.ok) continue;
-          const j = await r.json();
-          const d = j && j.data;
-          // 单只接口不传 fltt 时给的是放大 100 倍的整数
-          const p = d ? +d.f43 / 100 : 0;
-          const chg = d ? +d.f170 / 100 : NaN;
-          if (p > 0 && isFinite(chg)) out.push({ sid: '100.KS11', n: '韩国KOSPI', p, chg });
-        } catch (e) { /* 换下一个域名 */ }
-      }
-    }
-  }
-
-  /* 开头那笔 CNBC 请求到这里收：前面几档没补上的才用它。
-     逐个 symbol 请求——多 symbol 拼在一个 URL 里返回的是嵌套结构，
-     解析要按两种形状分支，不如多打一次省掉这层判断。 */
-
-  return out;
-}
-
-/* CNBC 亚太报价：.N225 / .KS11。last/prev 都带千分位逗号（"44,946.64"），
-   parseFloat 直接吃会得到 44——这一条差点把日经报价写成两位数。 */
-async function fetchCnbcAsia(want, ms) {
-  const LIST = [['.KS11', '100.KS11', '韩国KOSPI'], ['.N225', '100.N225', '日经225']]
-    .filter((x) => want.has(x[1]));
-  const rows = await Promise.all(LIST.map(async ([sym, sid, nm]) => {
-    try {
-      const r = await fetch('https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol'
-        + '?symbols=' + encodeURIComponent(sym) + '&requestMethod=itv&noform=1&partnerId=2'
-        + '&fund=1&exthrs=1&output=json&events=1', {
-        headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
-        signal: AbortSignal.timeout(ms || 4500),
-      });
-      if (!r.ok) return null;
-      const j = await r.json();
-      const q0 = j && j.FormattedQuoteResult && j.FormattedQuoteResult.FormattedQuote;
-      const row = Array.isArray(q0) ? q0[0] : (q0 && q0.FormattedQuote);
-      const num = (v) => parseFloat(String(v == null ? '' : v).replace(/[,%]/g, ''));
-      const p = num(row && row.last);
-      const prev = num(row && row.previous_day_closing);
-      const chg = num(row && row.change_pct);
-      if (!(p > 0)) return null;
-      return { sid, n: nm, p, chg: isFinite(chg) ? chg : (prev > 0 ? (p / prev - 1) * 100 : NaN) };
-    } catch (e) { return null; }
-  }));
-  return rows.filter(Boolean);
-}
-
-/* 把主源已有的和备源补上的拼一起，按 ON_ASIA_SECIDS 的顺序输出，主源优先。 */
-function mergeAsia(primary, backup) {
-  const map = new Map();
-  for (const x of backup || []) map.set(x.sid, x);
-  for (const x of primary || []) map.set(x.sid, x);
-  const out = [];
-  for (const [sid] of ON_ASIA_SECIDS) if (map.has(sid)) out.push(map.get(sid));
-  return out;
-}
-
-/** 期货备源：新浪 hf_（f0 现价、f7 昨结算，涨跌基准是昨结算——期货的规矩） */async function fetchFutSina() {
-  const UA2 = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-    + '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-  const r = await fetch('https://hq.sinajs.cn/list=' + ON_FUT_SECIDS.map((x) => x[1]).join(','), {
-    headers: { 'User-Agent': UA2, Referer: 'https://finance.sina.com.cn/' },
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!r.ok) throw new Error('FUT HTTP ' + r.status);
-  const text = new TextDecoder('gbk').decode(await r.arrayBuffer());
-  const out = {};
-  const re = /var hq_str_(\S+?)="([^"]*)"/g;
-  let m;
-  while ((m = re.exec(text))) {
-    const f = m[2].split(',');
-    const p = +f[0], base = +f[7];
-    if (!(p > 0) || !(base > 0)) continue;
-    const hit = ON_FUT_SECIDS.find((x) => x[1] === m[1]);
-    out[m[1]] = { n: hit ? hit[2] : (f[13] || m[1]), p, chg: (p / base - 1) * 100 };
-  }
-  return out;
-}
-
-/* 期货第三档：用外盘期货分钟线的最后一点当现价。
-   `hq.sinajs.cn/list=hf_*` 挂了的时候，`stock2` 这条（同一家的另一套接口）
-   往往还活着——分时的最后一根就是此刻的价，配日线昨收算涨跌幅。
-   四个品种各两次请求（分时 + 日线），只在前两档全空时才走到这里。 */
-async function fetchFutSinaMinQuote() {
-  const out = {};
-  await Promise.all(ON_FUT_SECIDS.map(async ([sid, key, nm]) => {
-    try {
-      const m = await fetchSinaFutMin(sid);
-      if (!m || !m.pts.length || !(m.pre > 0)) return;
-      const p = m.pts[m.pts.length - 1][1];
-      if (!(p > 0)) return;
-      out[key] = { n: nm, p, chg: (p / m.pre - 1) * 100 };
-    } catch (e) { /* 这一只缺就先不显示 */ }
-  }));
-  return out;
-}
-
-/* 亚太最近一次成功的快照，主备源都挂时拿出来顶着。
-   和板块地图那份一个思路：宁给几分钟前的数，也不让整块内容凭空消失。
-   KV 键只存 6 个指数的数，几百字节，写也要节流（写额度是共享的）。 */
-const ASIA_KV = 'on-asia-v1';
-const ASIA_SNAP_GAP = 5 * 60 * 1000;   // 至少 5 分钟写一次
-let asiaSnapAt = 0;
-let asiaSnapSig = '';
-
-async function asiaSnapFromKV(env) {
-  if (!env || !env.WATCH) return null;
-  try {
-    const raw = await env.WATCH.get(ASIA_KV);
-    if (!raw) return null;
-    const j = JSON.parse(raw);
-    if (!j || !Array.isArray(j.a) || !j.a.length) return null;
-    return j;
-  } catch (e) { return null; }
-}
-
-/* 费城半导体（.SOX）走东财，不进上面那批腾讯代码——腾讯这一档没有它：
-   usSOX / usPHLX 都回 pv_none_match，只有 usSOXX（iShares 半导体 ETF）和
-   usSMH（VanEck 半导体 ETF）。不拿 ETF 顶替是指数口径问题：ETF 有跟踪误差和
-   折溢价，昨夜 SOX −2.41%、SOXX −2.75%，差 0.34 个百分点，摆在道指旁边会被
-   读成「半导体比大盘惨得多」，而这个差值本身只是产品溢价。同一时刻新浪
-   gb_sox 也是 9419.72 / −2.41%，两家对得上。
-   市场号 251 = 纳斯达克国际指数，费半、SOXQ 这类都挂在这一档。 */
-const SOX_SECID = '251.SOX';
-
-/* 东财那一档（原来唯一的一档）。2026-11-20 沙箱实测：push2delay / push2his /
-   push2 三个域对 251.SOX 同时空回，而 searchapi 还能查到代码——说明是 IP 限流，
-   不是代码失效。限流期间整个费半那格消失，所以往下再挂两档。 */
-async function fetchSoxEm() {
-  const r = await fetch('https://push2delay.eastmoney.com/api/qt/stock/get?fltt=2&invt=2'
-    + '&secid=' + SOX_SECID + '&fields=f43,f58,f60,f170,f86', {
-    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-    signal: AbortSignal.timeout(3000),
-  });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const j = await r.json();
-  const d = j && j.data;
-  if (!d || !(+d.f43 > 0) || !isFinite(+d.f170)) throw new Error('空壳');
-  /* d 只留日期：前端从 a[30]（腾讯的 "2026-11-19 16:59:13"）里 slice(5,10)
-     取「美东哪天收盘」，给 "2026-11-19" 取出来一样是 "11-19"。
-     f86 是 UTC 秒，而美东 16:00 收盘对应 UTC 20:00~21:00，仍在同一日期，
-     所以直接用 UTC 日期不会跨天。 */
-  const t = d.f86 ? new Date(d.f86 * 1000) : null;
-  const day = t && !isNaN(t) ? t.toISOString().slice(0, 10) : '';
-  return { s: 'SOX', n: '费城半导体', p: +d.f43, chg: +d.f170, d: day };
-}
-
-/* 新浪：gb_sox 是这一档里唯一有费半的实时接口，数值和东财逐位一致
-   （9419.7224 / −2.41% / 昨收 9652.7966）。它的问题在出口——hq.sinajs.cn
-   对数据中心 IP 常常直接 403，所以不能当主源，只能排在后面。
-   字段位：[1] 最新价 [2] 涨跌幅% [3] 北京时间更新时刻 … [26] 昨收。 */
-async function fetchSoxSina() {
-  const r = await fetch('https://hq.sinajs.cn/list=gb_sox', {
-    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
-    signal: AbortSignal.timeout(6000),
-  });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const text = new TextDecoder('gbk').decode(await r.arrayBuffer());
-  const m = /hq_str_gb_sox="([^"]*)"/.exec(text);
-  const a = m && m[1] ? m[1].split(',') : null;
-  if (!a || !(a.length > 5)) throw new Error('空壳');
-  const p = +a[1], chg = +a[2];
-  if (!(p > 0) || !isFinite(chg)) throw new Error('数值非法');
-  return { s: 'SOX', n: '费城半导体', p, chg, d: usDateOfBjStamp(a[3]) };
-}
-
-/* Nasdaq 官方报价。指数页的 primaryData 里 lastSalePrice / percentageChange /
-   lastTradeTimestamp 一次给全，字段名是死的，不会随页面改版变。
-   它和另外两家同一个上游（费城交易所），9919.72 这种数不会出现口径差。 */
-async function fetchSoxNasdaqOnce() {
-  const r = await fetch('https://api.nasdaq.com/api/quote/SOX/info?assetclass=index', {
-    headers: { 'User-Agent': UA, Accept: 'application/json' },
-    signal: AbortSignal.timeout(7000),
-  });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const j = await r.json();
-  const d = j && j.data && j.data.primaryData;
-  if (!d) throw new Error('空壳');
-  const p = parseFloat(String(d.lastSalePrice || '').replace(/,/g, ''));
-  const chg = parseFloat(String(d.percentageChange || '').replace('%', ''));
-  if (!(p > 0) || !isFinite(chg)) throw new Error('数值非法');
-  return { s: 'SOX', n: '费城半导体', p, chg, d: usDateOfText(d.lastTradeTimestamp) };
-}
-
-/* 一次抖动就重试一次。这一档是数据中心出口唯一稳定的源（东财对 251.SOX 基本
-   必空、新浪对机房 IP 常年 403），而一次失败会让卡片上的费半格消失整整 55 秒
-   ——响应是带 Cache-Control 缓存的。多打一个请求换「不再整格消失」很划算。 */
-async function fetchSoxNasdaq(tries = 2) {
-  let last;
-  for (let i = 0; i < tries; i++) {
-    try { return await fetchSoxNasdaqOnce(); } catch (e) {
-      last = e;
-      if (i + 1 < tries) await new Promise((r) => setTimeout(r, 250));
-    }
-  }
-  throw last;
-}
-
-/* 东财和 Nasdaq 同时发，谁先给出有效值用谁；两家都挂才试新浪。
-   原来的串行版本看起来更省请求，其实一点没省：东财对数据中心出口几乎每次都
-   立刻断（实测 0.09 秒空回复），所以每轮本来也会打到 Nasdaq。串行唯一的后果是
-   Nasdaq 那一档的耗时被东财白白垫高，遇到它自己抖一下就整格消失。 */
-async function fetchSox() {
-  const errs = [];
-  const race = (name, p) => p.then((v) => {
-    if (!(v && v.p > 0)) throw new Error('空值');
-    return { ...v, src: name };
-  }).catch((e) => {
-    errs.push(name + ':' + String((e && e.message) || e).slice(0, 24));
-    throw e;
-  });
-
-  try {
-    return await Promise.any([race('em', fetchSoxEm()), race('nasdaq', fetchSoxNasdaq())]);
-  } catch (e) { /* 两家都失败，往下走新浪 */ }
-  try {
-    const v = await fetchSoxSina();
-    if (v && v.p > 0) return { ...v, src: 'sina' };
-  } catch (e) {
-    errs.push('sina:' + String((e && e.message) || e).slice(0, 24));
-  }
-  throw new Error('费半三源均不可用（' + errs.join(' / ') + '）');
-}
-
-/* 北京时刻串 → 美东日期。新浪的 [3] 是「标的最末更新的北京时间」，
-   转成绝对时刻再减美东偏移，得到「这颗数属于美东哪一天」。
-   例：北京 11-20 09:16 → UTC 01:16 → 美东 11-19 20:16 → 2026-11-19。 */
-function usDateOfBjStamp(s) {
-  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{1,2})/.exec(String(s || ''));
-  if (!m) return '';
-  const y = +m[1], mo = +m[2], da = +m[3];
-  const utc = Date.UTC(y, mo - 1, da, +m[4] - 8, +m[5]);
-  const t = new Date(utc - (usDst(y, mo, da) ? 4 : 5) * 3600e3);
-  return isNaN(t) ? '' : t.toISOString().slice(0, 10);
-}
-
-/* "Nov 19, 2026" → "2026-11-19"。Nasdaq 只给这种人类可读格式。 */
-const US_MONTHS = { Jan: 1, Feb: 2, Mar: 3, Apr: 4, May: 5, Jun: 6,
-  Jul: 7, Aug: 8, Sep: 9, Oct: 10, Nov: 11, Dec: 12 };
-function usDateOfText(s) {
-  const m = /([A-Z][a-z]{2})[a-z]*\s+(\d{1,2}),?\s*(\d{4})/.exec(String(s || ''));
-  if (!m || !US_MONTHS[m[1]]) return '';
-  const p2 = (n) => (n < 10 ? '0' + n : '' + n);
-  return m[3] + '-' + p2(US_MONTHS[m[1]]) + '-' + p2(+m[2]);
-}
-
-async function serveOvernight(env, ctx) {
-  const UA2 = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-    + '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-
-  const usP = fetch('https://qt.gtimg.cn/q=' + ON_US_SYMS.join(','), {
-    headers: { 'User-Agent': UA2, Referer: 'https://gu.qq.com/' },
-    signal: AbortSignal.timeout(9000),
-  }).then(async (r) => {
-    if (!r.ok) throw new Error('US HTTP ' + r.status);
-    const text = new TextDecoder('gbk').decode(await r.arrayBuffer());
-    const out = {};
-    const re = /v_([A-Za-z0-9_]+)="([^"]*)"/g;
-    let m;
-    while ((m = re.exec(text))) {
-      const a = m[2].split('~');
-      if (a.length < 35 || m[1].slice(0, 2).toLowerCase() !== 'us') continue;
-      const p = +a[3], prev = +a[4], chg = +a[32];
-      if (!(p > 0) || !isFinite(chg)) continue;    // 上游对不认识的代码返回 200 空壳
-      out[m[1].toLowerCase()] = { s: m[1].slice(2).toUpperCase(), n: a[1], p, chg, d: a[30] || '' };
-    }
-    if (!Object.keys(out).length) throw new Error('US empty');
-    return out;
-  });
-
-  /* 和上面那批腾讯代码并行发，但走另一个域：东财挂了只丢这一格，
-     不连累三大指数；反过来腾讯整批空壳时它照样出数。 */
-  const soxP = fetchSox().catch(() => null);
-
-  const futP = emRetry(fetchFutEm)
-    .catch(() => fetchFutSina())
-    /* 第三档：新浪的两个接口是分开挂的。`hq.sinajs.cn/list=hf_*` 对数据中心出口
-       常常直接 403，而同一家的 `stock2.finance.sina.com.cn` 外盘期货接口一直活着
-       ——它给的是分钟线，最后一个点就是现价，配上日线昨收就能算出涨跌幅。
-       多花 8 个子请求，换的是「东财一抽，隔夜卡上四个期货全消失」不再发生。 */
-    .then((r) => (r && Object.keys(r).length ? r : fetchFutSinaMinQuote()))
-    .catch(() => ({}));   // 期货整体失败允许：返回空对象，前端隐藏该行
-
-  /* 亚太三档：主源 → 备源（换厂商）→ 上次成功的那份（KV）。
-     主源一次失败就是整批空，而这张卡只有「有数组」和「整块隐藏」两种状态，
-     空着等于凭空少一块信息，所以不能像期货那样允许它空。 */
-  const asiaP = (async () => {
-    const t0 = Date.now();
-    /* 整条链路给 3.6 秒总预算：最坏情况主源超时 + 备源三个源再各超时，能把隔夜卡
-       拖到十几秒，卡着不动比少几只难受得多。超预算就用手上的 + KV 补。 */
-    const left = (cap) => Math.max(400, Math.min(cap, 3600 - (Date.now() - t0)));
-    let rows = [];
-    /* 主源只给 1.8 秒且不重试：同一个接口连打两次的命中率提升有限，却会把预算吃光，
-       让「换厂商的备源」根本轮不上——而备源才是真正能救命的那档。 */
-    try { rows = await fetchAsia(left(1800)); } catch (e) { rows = []; }
-    // 预算判断必须用「纯剩余量」。之前写成 left(0) > 600，而 left 有个 400 的保底，
-    // 结果恒等 400，备源一次都没跑过——主源一挂就直接掉到 KV。
-    if (rows.length < ON_ASIA_SECIDS.length && 3600 - (Date.now() - t0) > 600) {
-      const have = new Set(rows.map((x) => x.sid));
-      const miss = ON_ASIA_SECIDS.map((x) => x[0]).filter((sid) => !have.has(sid));
-      try {
-        const more = await fetchAsiaBackup(miss, left(1600));
-        if (more.length) rows = mergeAsia(rows, more);
-      } catch (e) { /* 备源也挂，往下看 KV */ }
-    }
-    /* 还缺个别项（KOSPI 只有一个源，它挂了就缺这一只）时，用 KV 里这一只最近的
-       值补上，标 old——整行标红说「源端无响应」太重，5 只新的陪 1 只旧的，
-       只要把那只标出来就够了。超过 30 分钟的不补：那时候它已经不是「刚才的价」。 */
-    if (rows.length && rows.length < ON_ASIA_SECIDS.length) {
-      const snap0 = await asiaSnapFromKV(env);
-      const fresh = Date.now() - 30 * 60 * 1000;
-      if (snap0) {
-        const have0 = new Set(rows.map((x) => x.sid));
-        const fill = snap0.a
-          .filter((x) => !have0.has(x.sid) && (x.t || snap0.t || 0) >= fresh)
-          .map((x) => ({ sid: x.sid, n: x.n, p: x.p, chg: x.chg, old: true, t: x.t || snap0.t }));
-        if (fill.length) rows = mergeAsia(rows, fill);
-      }
-    }
-    if (rows.length >= 4) {
-      const sig = rows.map((x) => x.sid + ':' + x.p.toFixed(2)).join('|');
-      const nowMs = Date.now();
-      if (env && env.WATCH && sig !== asiaSnapSig && nowMs - asiaSnapAt >= ASIA_SNAP_GAP
-          && kvWriteAllowed('on-asia')) {
-        asiaSnapAt = nowMs;
-        asiaSnapSig = sig;
-        // 每条带上自己的时间：补进来的旧值保留原时间，否则下一次会被当成刚抓的
-        const keep = { a: rows.map((x) => ({ sid: x.sid, n: x.n, p: x.p, chg: x.chg,
-          t: x.old ? (x.t || nowMs) : nowMs })), t: nowMs };
-        const put = env.WATCH.put(ASIA_KV, JSON.stringify(keep), { expirationTtl: 259200 });
-        if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(Promise.resolve(put).catch(() => {}));
-        else await Promise.resolve(put).catch(() => {});
-      }
-      return { a: rows, stale: false, ts: nowMs };
-    }
-    const snap = await asiaSnapFromKV(env);
-    if (snap) return { a: snap.a, stale: true, ts: snap.t };
-    return { a: rows, stale: false, ts: Date.now() };
-  })();
-
-  const [us, fut, asiaR, sox] = await Promise.all([usP, futP, asiaP, soxP]);
-  /* 费半只塞进 us 这一层，key 写成 'ussox'：前端是按 'us' + 大写代码的小写
-     去取的（ON.us['us' + 'SOX'.toLowerCase()]），这样它和三大指数走同一套
-     渲染与点击分时，不用给前端加特例。取不到就不塞，卡片少一格而已。 */
-  if (sox) us.ussox = sox;
-  /* 55 秒，不是 600。原先按「美股收盘后一整天都不动」设的 10 分钟，可亚太那张卡
-     和它共用这份响应：日经、KOSPI、恒生在盘中每分钟都在动，10 分钟才换一次，
-     跟旁边 60 秒一刷的板块地图差着两个数量级，看着就像卡死了。
-     55 秒和全站其余接口同一档（比前端的 60 秒轮询短 5 秒，保证每轮都命中新的）。 */
-  return json({
-    ok: true, us, fut,
-    asia: asiaR.a, asiaStale: asiaR.stale, asiaTs: asiaR.ts,
-    ts: Date.now(),
-  }, 55);
-}
-
-/* ------------------------------------------------------------ 十年美债收益率
-   隔夜卡的最后一块拼图：美股为什么涨、成长股为什么杀估值，那个早上最直接的
-   解释变量就是它。两个口径上的讲究：
-     - 数值用收益率本身（4.99%），不是债券价格——价格涨=收益率跌，混着看必错；
-     - 变动用 bp（1bp = 0.01 个百分点）。「从 4.99 涨到 5.02」说「涨 0.6%」
-       在债券里没人这么讲，说「+3bp」才是行话。
-   源：CNBC 的 US10Y（Tradeweb 行情，带前收和变动两个字段，不用自己减）。
-   东财也有这只（100.UST10Y），但 100 号段最近连分时都不给，先只挂验证过的源；
-   300 秒缓存：收益率日内动得慢，没必要跟着 55 秒的隔夜卡一起刷。 */
-async function serveBond() {
-  const cache = await getCache();
-  const key = new Request('https://etf.internal/bond/v1', { method: 'GET' });
-  if (cache) {
-    try {
-      const hit = await cache.match(key);
-      if (hit) return hit;
-    } catch (e) { /* 降级直连 */ }
-  }
-  let out = null;
-  try {
-    const r = await fetch('https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol'
-      + '?symbols=US10Y&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json&events=1', {
-      headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!r.ok) throw new Error('美债 HTTP ' + r.status);
-    const j = await r.json();
-    const q0 = j && j.FormattedQuoteResult && j.FormattedQuoteResult.FormattedQuote;
-    const q = Array.isArray(q0) ? q0[0] : (q0 && q0.FormattedQuote);
-    const p = parseFloat(String((q && q.last) || '').replace('%', ''));
-    const prev = parseFloat(String((q && q.previous_day_closing) || '').replace('%', ''));
-    const d = parseFloat(q && q.change);
-    if (p > 0.2 && p < 20) {
-      out = {
-        p, prev: isFinite(prev) ? prev : 0,
-        // change 是百分点（+0.003），乘 100 换成 bp，前端只负责加单位
-        bp: isFinite(d) ? d * 100 : (isFinite(prev) ? (p - prev) * 100 : 0),
-        t: String((q && q.last_time) || ''),
-        src: 'cnbc',
-      };
-    }
-  } catch (e) {
-    return json({ ok: false, error: '美债上游取不到：' + String((e && e.message) || e) });
-  }
-  if (!out) return json({ ok: false, error: '美债解析为空' });
-  const res = json({ ok: true, ...out, ts: Date.now() }, 300);
-  if (cache) {
-    try { await cache.put(key, res.clone()); } catch (e) { /* 忽略 */ }
-  }
-  return res;
-}
-
-/* 分时代理：隔夜/亚太条目点开画的线。东财 trends2，ndays=1 取最近一个
-   完整交易时段——美股指数/期货拿到的是昨晚那场，亚太拿到的是今天（或最近
-   半场）。secid 白名单限定全球/港股指数 + A 股指数 + 外盘期货市场号，
-   不给任意转发。 */
-/* A 股指数精确白名单：只放行亚太行用到的几个（直接对齐 ON_ASIA_SECIDS，
-   防止 6 位数字规则把个股也放进来——个股走 K 线面板，不给任意转发）。
-   105/106/107 是美股三个市场号：105=NASDAQ、106=NYSE、107=AMEX。隔夜卡的
-   赛道成分股（英伟达、台积电这些）点开看分时/日线走的是这一档，前缀本身就是
-   白名单粒度——和上面 100~104 放行「任一代码」是同一个口径，域固定为东财
-   行情接口，不存在任意转发。市场号不能靠规则猜：45 只实测 25 只在 105、
-   20 只在 106，同名代码换个前缀就查不到，所以前端带的是逐只探测过的全码。 */
-/* 251 单列：东财的「纳斯达克国际指数」市场号，费城半导体 251.SOX 挂在这里。
-   它和 100 号段（全球指数）不是一套服务，但同样是「不止一个代码」的一档，
-   按前缀放行任一代码，和 100~104 的口径一致。 */
-const OV_SID_RE = /^(100|101|102|103|104|105|106|107|124|251)\.[A-Za-z0-9]{1,12}$/;
-function isOvSid(sid) {
-  return OV_SID_RE.test(sid) || ON_ASIA_SECIDS.some((x) => x[0] === sid);
-}
-
-/** 东财 secid → 腾讯代码。腾讯这套分钟接口对 A 股（sh/sz）、港股（hk）、
- *  美股（us，不带 .OQ 后缀也认）都通；日经、韩国和中金所期货没有对应代码，
- *  那几类只能留在东财。市场号 105/106/107 都是美股，实测统一用 us 即可。 */
-function txCodeOf(sid) {
-  const m = /^(\d+)\.([A-Za-z0-9.]+)$/.exec(String(sid || ''));
-  if (!m) return null;
-  const mkt = m[1], code = m[2];
-  /* 100 号段（东财全球指数）在腾讯是另一套代码，一只只对出来的：
-     NDX100=纳指100（28374，和卡片同值）、SPX=标普500、DJIA=道指、
-     NDX=纳斯达克综合。别拿「NDX」去顶「纳斯达克100」——那是综合指，
-     价格差 10%，图上涨跌幅和旁边卡片对不上，这种错最难发现。 */
-  if (mkt === '100') return OV_TX_ALIAS[code] || null;
-  if (mkt === '1') return 'sh' + code;
-  if (mkt === '0') return 'sz' + code;
-  if (mkt === '124') return 'hk' + code;
-  if (mkt === '105' || mkt === '106' || mkt === '107') return 'us' + code;
-  return null;
-}
-/* 东财全球指数代码 → 腾讯代码。日经、韩国、A50、外盘期货不在表里：
-   腾讯对它们要么 pv_none_match，要么返回空体，写了也是白写。 */
-const OV_TX_ALIAS = { NDX100: 'usNDX', SPX: 'usINX', DJIA: 'usDJI', NDX: 'usIXIC' };
-
-/* ------------------------------------------------------------ 东财域名分流
-   东财把行情拆在几个域上，同一个路径换个域就是另一套服务：
-     push2his   实时历史（A 股、港股、美股、大部分指数）——K 线、分时的正主
-     push2delay 延迟行情（全球指数、外盘期货、外汇、债券收益率）15 分钟延迟
-     push2      实时快照（ulist 那类批量接口）
-   2026-11-12 实测：secid 用错域不会回空 JSON，而是 TLS 握手后被直接断连，
-   Worker 侧只看到 `fetch failed`——和「整个东财挂了」长得一模一样，
-   于是隔夜卡上的纳指/标普/道指/四个期货点开全是「分时上游取不到」，
-   而同一时刻 105.NDX、1.000001、124.HSTECH 都正常出图。
-   前缀就是域的路由依据：100~104 是延迟行情（全球指数 100、黄金 101、
-   原油 102、期货 103、外汇/CFD 104），其余走实时域。两边都留作兜底：
-   延迟版好过空白，但只能排在首选之后。 */
-const EM_DELAY_RE = /^(100|101|102|103|104)\./;
-function emHostOrder(sid) {
-  return EM_DELAY_RE.test(sid)
-    ? ['push2delay', 'push2his', 'push2']
-    : ['push2his', 'push2delay', 'push2'];
-}
-
-/** 按 emHostOrder 逐个域尝试，第一个「有内容」的就返回。
- *  pick(j) 返回 falsy 表示这个域回了 200 但没数据（空壳），继续试下一个——
- *  对 100.* 这类 secid，空壳和断连都出现过，不能只按 HTTP 状态判断。
- *  budget：整条链的总墙钟上限。三个域各等 7 秒最坏 21 秒，点开弹窗等到
- *  用户关页面都出不来，所以按剩余时间递减，见底就收手报错。 */
-async function emTryHosts(sid, path, pick, budget) {
-  const t0 = Date.now();
-  const tried = [];
-  for (const h of emHostOrder(sid)) {
-    const left = (budget || 9000) - (Date.now() - t0);
-    if (left < 800) { tried.push(h + ':预算耗尽'); break; }
-    try {
-      const r = await fetch('https://' + h + '.eastmoney.com' + path, {
-        headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-        signal: AbortSignal.timeout(Math.min(left, 7000)),
-      });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      const v = pick(await r.json());
-      if (v) return { v, host: h, tried };
-      tried.push(h + ':空');
-    } catch (e) {
-      tried.push(h + ':' + String((e && e.message) || e).slice(0, 40));
-    }
-  }
-  const err = new Error(tried.join(' / ') || '东财不可达');
-  err.tried = tried;
-  throw err;
-}
-
-/* 新浪外盘期货分时：（东财对 101/102/103/104 号段不提供 trends2，
-   push2his/push2delay/push2 三个域全是握手后被断连，实测 2026-11-12 多次复现。）
-   新浪这套 symbol 和东财的 secid 是两套命名，一只只对出来的：
-     NQ   纳指期货     GC   COMEX 黄金
-     CL   NYMEX 原油   CHA50CFD  富时 A50（新加坡）
-   返回的 minLine_1d 有两种行长：首条带日期/交易所/开盘（10 字段），
-   之后是 6 字段的 [时间, 价格, 量, 量, 均价, '完整日期时间']。
-   统一只认**最后一个字段的完整日期时间**和**第二个字段的价格**——
-   按位置数下标会在首条和后续两种行长之间错位，画出来就是首点乱飞。 */
-const SINA_FUT = {
-  '103.NQ00Y': 'NQ', '101.GC00Y': 'GC', '102.CL00Y': 'CL', '104.CN00Y': 'CHA50CFD',
-};
-
-async function fetchSinaFutMin(sid) {
-  const sym = SINA_FUT[sid];
-  if (!sym) return null;
-  const r = await fetch('https://stock2.finance.sina.com.cn/futures/api/openapi.php/'
-    + 'GlobalFuturesService.getGlobalFuturesMinLine?symbol=' + sym, {
-    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
-    signal: AbortSignal.timeout(7000),
-  });
-  if (!r.ok) throw new Error('新浪期货分时 HTTP ' + r.status);
-  const j = await r.json();
-  const rows = j && j.result && j.result.data && j.result.data.minLine_1d;
-  if (!Array.isArray(rows) || !rows.length) throw new Error('新浪期货分时为空');
-
-  const pts = [];
-  const seen = new Set();
-  for (const row of rows) {
-    if (!Array.isArray(row)) continue;
-    const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})/.exec(String(row[row.length - 1] || ''));
-    const px = +row[1];
-    if (!m || !(px > 0)) continue;
-    const t = m[2] + '-' + m[3] + ' ' + m[4] + ':' + m[5];
-    if (seen.has(t)) continue;      // 首条和后续可能给同一个分钟
-    seen.add(t);
-    pts.push([t, px]);
-  }
-  if (pts.length < 2) throw new Error('新浪期货分时解析为空');
-
-  /* 昨收：分时首点是「电子盘开盘价」，不等于昨收（隔夜跳空全在这一点上），
-     拿它当 0 轴画出来，涨跌幅永远从 0 开始，和卡片上的 -0.91% 对不上。
-     日线接口的收盘价才是昨收；只读尾部 800 字节，不为两个数解析 340KB。 */
-  let pre = 0;
-  try {
-    const rd = await fetch('https://stock2.finance.sina.com.cn/futures/api/openapi.php/'
-      + 'GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=' + sym, {
-      headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
-      signal: AbortSignal.timeout(7000),
-    });
-    if (rd.ok) {
-      const tail = (await rd.text()).slice(-1200);
-      const all = tail.match(/"date":"[^"]+","open":"[^"]+","high":"[^"]+","low":"[^"]+","close":"[^"]+"/g) || [];
-      // 倒数第二根就是「上一个完整交易日」，最后一根是今天（可能还没收）
-      for (let i = all.length - 1; i >= 0 && !pre; i--) {
-        const mm = /"date":"(\d{4}-\d{2}-\d{2})".*?"close":"([\d.]+)"/.exec(all[i]);
-        if (!mm) continue;
-        const today = pts[0][0].slice(0, 5);
-        if (mm[1].slice(5) === today && i === all.length - 1) continue;
-        if (+mm[2] > 0) pre = +mm[2];
-      }
-    }
-  } catch (e) { /* 拿不到就交给前端退回「较本时段开盘」的口径 */ }
-  return { pre, pts };
-}
-
-/* 分时快照兜底：所有源都挂时，回放这只标的最近一次成功的那份，标明时间。
-   断网五分钟和断网五小时，对读图的人来说是两件事，所以超过 3 天的直接不用。 */
-const OV_SNAP_KV = 'ovmin-snap/v1/';
-const ovSnapDay = {};      // sid → 已写入的交易日，省掉每 35 秒一次的重复写
-
-async function ovSnapPut(env, sid, pre, pts) {
-  if (!env || !env.WATCH || !pts.length) return;
-  const day = String(pts[0][0] || '').slice(0, 5);
-  if (ovSnapDay[sid] === day) return;
-  ovSnapDay[sid] = day;
-  try {
-    await env.WATCH.put(OV_SNAP_KV + sid, JSON.stringify({ pre, pts, ts: Date.now() }));
-  } catch (e) { ovSnapDay[sid] = ''; }
-}
-
-async function ovSnapGet(env, sid) {
-  if (!env || !env.WATCH) return null;
-  try {
-    const raw = await env.WATCH.get(OV_SNAP_KV + sid);
-    if (!raw) return null;
-    const o = JSON.parse(raw);
-    if (!o || !Array.isArray(o.pts) || !o.pts.length) return null;
-    if (Date.now() - (o.ts || 0) > 3 * 86400e3) return null;
-    return o;
-  } catch (e) { return null; }
-}
-
-/* 日经 225 / 韩国 KOSPI 的分时：CNBC 的图表接口。
-   这两只是整张隔夜卡上最难的——东财对 100 号段（全球指数）连 trends2 都不给，
-   腾讯 pv_none_match，新浪的全球指数分时接口（GlobalService.getMinLine）
-   已经下线（线上实测返回 Service not found），Yahoo 在这个出口上稳定 429。
-   CNBC 的 ts-api 一次给 1 个交易日窗口的分钟 bar，实测覆盖 .N225 / .KS11，
-   顺带也覆盖 .NDX / .SPX / .DJI / @GC.1 / @CL.1 / US10Y。
-   两个坑：
-     1) tradeTime 是「美东时区表达的绝对时刻」——日经 09:00（东京）标成 19:00，
-        所以必须按美东→北京换算（+13h 冬令时），直接当时钟用会把横轴错 14 小时；
-     2) 1D 窗口是最近 24 小时，日经/韩股这种带午休的市场会带回前一个交易日的尾巴，
-        所以从最后一根往前回溯，遇到大于 3 小时的间隔就停，切出「当前这一场」。 */
-const CNBC_MIN = { '100.N225': '.N225', '100.KS11': '.KS11', '251.SOX': '.SOX' };
-
-/* 美股指数的 1D 会带盘前盘后：11-19 实测 bar 一直拖到 17:15，而指数在 16:00
-   收盘后价格不再变，尾巴是一长串同一个价。图上看着像「尾盘横盘一小时」，
-   容易被读成「最后没有波动」。按常规时段截断。
-   日经/韩国不进这张表：它们的 1D 只有本国时段，靠「间隔 > 3 小时」切段就够，
-   而它们的「常规时段」换算成美东是个跨午夜的区间，用同一套截断反而会切错。 */
-const CNBC_REGULAR = { '.SOX': [930, 1600] };
-
-function cnbcMs(ts) {
-  const s = String(ts || '');
-  if (!/^\d{14}$/.test(s)) return 0;
-  return Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8),
-    +s.slice(8, 10), +s.slice(10, 12), +s.slice(12, 14));
-}
-
-async function fetchCnbcMin(sid) {
-  const sym = CNBC_MIN[sid];
-  if (!sym) return null;
-  const r = await fetch('https://ts-api.cnbc.com/harmony/app/charts/1D.json?symbol='
-    + encodeURIComponent(sym), {
-    headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!r.ok) throw new Error('CNBC 分时 HTTP ' + r.status);
-  const j = await r.json();
-  const bars = j && j.barData && j.barData.priceBars;
-  if (!Array.isArray(bars) || bars.length < 10) throw new Error('CNBC 分时为空');
-
-  /* 先按常规时段筛，再切「当前这一场」——顺序反了的话盘后那段平线会被当成
-     连续行情的一部分，回溯停在盘前，横轴上就多出一截收盘后几小时的空走。 */
-  const reg = CNBC_REGULAR[sym];
-  const rows = [];
-  for (const b of bars) {
-    const s = String((b && b.tradeTime) || '');
-    const px = +b.close;
-    if (!/^\d{14}$/.test(s) || !(px > 0)) continue;
-    if (reg) {
-      const hm = +s.slice(8, 10) * 100 + +s.slice(10, 12);
-      if (hm < reg[0] || hm > reg[1]) continue;
-    }
-    rows.push({ s, px, ms: cnbcMs(s) });
-  }
-  if (rows.length < 10) throw new Error('CNBC 分时为空（筛常规时段后）');
-
-  let i = rows.length - 1;
-  while (i > 0 && rows[i].ms - rows[i - 1].ms <= 180 * 60000) i--;
-  const pts = [];
-  for (let k = i; k < rows.length; k++) {
-    const s = rows[k].s;
-    pts.push([etClockToBj(s.slice(0, 8), +s.slice(8, 10), +s.slice(10, 12)), rows[k].px]);
-  }
-  if (pts.length < 10) throw new Error('CNBC 分时解析为空');
-
-  // 昨收：CNBC 报价接口里的 previous_day_closing，和分时同一套数据源
-  let pre = 0;
-  try {
-    const rq = await fetch('https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol'
-      + '?symbols=' + encodeURIComponent(sym) + '&requestMethod=itv&noform=1&partnerId=2'
-      + '&fund=1&exthrs=1&output=json&events=1', {
-      headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
-      signal: AbortSignal.timeout(6000),
-    });
-    if (rq.ok) {
-      const q = await rq.json();
-      const q0 = q && q.FormattedQuoteResult && q.FormattedQuoteResult.FormattedQuote;
-      const row = Array.isArray(q0) ? q0[0] : (q0 && q0.FormattedQuote);
-      const v = parseFloat(String((row && row.previous_day_closing) || '').replace(/,/g, ''));
-      if (v > 0) pre = v;
-    }
-  } catch (e) { /* 拿不到就用本时段首点当基准，前端会标注 */ }
-
-  /* CNBC 的 previous_day_closing 对 .SOX 是错的：返回 9419.722，和当日收盘
-     一模一样。拿它当基准，整条分时线会贴在 0% 附近，而卡片写的是 −2.41%，
-     两个数字互相打脸，看图的人会以为图表坏了。
-     识别方式是「它等于最新价」。这时从 1D 序列里取上一交易日的最后一根收盘
-     ——那段本来就在这次响应里，不用多发一次请求，也不会转去问别家。 */
-  const lastPx = pts.length ? pts[pts.length - 1][1] : 0;
-  if (pre > 0 && lastPx > 0 && Math.abs(pre / lastPx - 1) < 1e-4) pre = 0;
-  if (!pre && i > 0) pre = rows[i - 1].px;
-
-  return { pre, pts };
-}
-
-/* 北京日期（YYYY-MM-DD）。CNBC 的 tradeTime 一律是「美东时区表达的绝对时刻」，
-   分钟 bar 的日期要按北京算才不会在 23:00 之后串到前一天。 */
-function bjYmd(ts) {
-  const s = String(ts || '');
-  if (!/^\d{14}$/.test(s)) return '';
-  const y = +s.slice(0, 4), mo = +s.slice(4, 6), da = +s.slice(6, 8);
-  const t = new Date(Date.UTC(y, mo - 1, da, +s.slice(8, 10), +s.slice(10, 12))
-    + (usDst(y, mo, da) ? 12 : 13) * 3600e3);
-  return t.toISOString().slice(0, 10);
-}
-
-function bjToday() {
-  return new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
-}
-
-/* 美东今天。
-   美股的交易日必须按美东日期切：北京 11-20 凌晨 04:30 那一刻，美东还是
-   11-19 15:30，用 bjToday() 会把 11-19 后半场算成「今天」，日线于是多出
-   一根假蜡烛——开盘价是昨天中午的、最低价是昨天的最低，收盘却是昨天的收盘，
-   OHLC 四个数来自两个不同交易日，肉眼完全看不出错。 */
-function usToday() {
-  const now = new Date();
-  const off = usDst(now.getUTCFullYear(), now.getUTCMonth() + 1, now.getUTCDate()) ? 4 : 5;
-  return new Date(now.getTime() - off * 3600e3).toISOString().slice(0, 10);
-}
-
-/** CNBC 日线：日经 225 与韩国 KOSPI 用。
- *
- *  这两只在腾讯那边没有代码（`pv_none_match`），新浪的外盘日线也不认它们，
- *  分时补了 CNBC，日线就同源同家地补——两处数字必须一套，否则图上收在
- *  A、卡片写着 B。
- *
- *  range 用 `3M`：名字和实际窗口不一致（实测 485 根、约两年），但 1M 只有
- *  240 根，而 /api/ovk 最多要 300 根，不够。按根数取尾部，不信 range 名字。
- *
- *  tradeTime 在日粒度上是 `YYYYMMDD000000`，日期部分就是本地交易日，不做时区
- *  换算——换算（+13h）虽然也落在同一天，但没必要绕。
- *
- *  当天这根日线要等收盘后几小时才进序列，盘中打开日线会缺今天、和分时末点
- *  对不上。所以末根不是今天就再拉一次 5D 分钟 bar，把今天聚成一根接上。 */
-async function fetchCnbcDaily(sid, lim) {
-  const sym = CNBC_MIN[sid];
-  if (!sym) return null;
-  const r = await fetch('https://ts-api.cnbc.com/harmony/app/charts/3M.json?symbol='
-    + encodeURIComponent(sym), {
-    headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!r.ok) throw new Error('CNBC 日线 HTTP ' + r.status);
-  const j = await r.json();
-  const rows = j && j.barData && j.barData.priceBars;
-  if (!Array.isArray(rows) || rows.length < 20) throw new Error('CNBC 日线为空');
-
-  const bars = [];
-  for (const b of rows) {
-    const s = String((b && b.tradeTime) || '');
-    if (!/^\d{8}000000$/.test(s)) continue;      // 只要日粒度；5D 那档是分钟 bar
-    const o = +b.open, h = +b.high, l = +b.low, c = +b.close;
-    if (!(o > 0 && h > 0 && l > 0 && c > 0)) continue;
-    bars.push([s.slice(0, 4) + '-' + s.slice(4, 6) + '-' + s.slice(6, 8),
-      o, h, l, c, +(b.volume || 0)]);
-  }
-  if (bars.length < 20) throw new Error('CNBC 日线解析为空');
-
-  /* 交易日的切法按符号分两套：美股用 tradeTime 自带的日期（它本来就是美东
-     表达，日期部分就是交易日）；日经/韩国要先转北京——东京 11-20 09:00 在
-     CNBC 里标成 11-19 19:00，直接取日期会整体错一天。 */
-  const reg = CNBC_REGULAR[sym];
-  const today = reg ? usToday() : bjToday();
-  const dayOf = (s) => (reg
-    ? String(s).slice(0, 4) + '-' + String(s).slice(4, 6) + '-' + String(s).slice(6, 8)
-    : bjYmd(s));
-
-  if (bars[bars.length - 1][0] !== today) {
-    /* 先试报价接口：open/high/low/last/volume 一次给全，比把分钟 bar 聚成
-       一根省一次 RTT。只用 last_time 就是今天的——休市日（周末、当地假期）
-       报价里是上一个交易日的数，照补就会多出一根假蜡烛。
-       美股跳过这一档：盘前时段它给的 open/high/low 还是昨天的，配今天的
-       last 会拼出一根自相矛盾的蜡烛（实测 11-20 盘前补出 O 9772.855 /
-       L 9412.19 / C 9419.722，四个数来自两个交易日）。 */
-    let added = false;
-    if (!reg) {
-      try {
-        const rq = await fetch('https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol'
-          + '?symbols=' + encodeURIComponent(sym) + '&requestMethod=itv&noform=1&partnerId=2'
-          + '&fund=1&exthrs=1&output=json&events=1', {
-          headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
-          signal: AbortSignal.timeout(6000),
-        });
-        if (rq.ok) {
-          const jq = await rq.json();
-          const q0 = jq && jq.FormattedQuoteResult && jq.FormattedQuoteResult.FormattedQuote;
-          const row = Array.isArray(q0) ? q0[0] : (q0 && q0.FormattedQuote);
-          const num = (v) => parseFloat(String(v == null ? '' : v).replace(/[,%]/g, ''));
-          const qt = String((row && row.last_time) || '').slice(0, 10);   // '2026-11-12'
-          const o = num(row && row.open), h = num(row && row.high);
-          const l = num(row && row.low), c = num(row && row.last);
-          if (qt === today && o > 0 && c > 0) {
-            /* volume 要 ×1000：报价接口给的是「千股」（KOSPI 实测 233,733，
-               同一交易日的日线是 233,733,000，正好差一千倍），直接写进去
-               图上今天那根量柱会矮到看不见，像当天没成交。 */
-            bars.push([today, o, h > 0 ? h : Math.max(o, c), l > 0 ? l : Math.min(o, c),
-              c, (num(row && row.volume) || 0) * 1000]);
-            added = true;
-          }
-        }
-      } catch (e) { /* 退到分钟聚合 */ }
-    }
-
-    if (!added) {
-      try {
-        const rd = await fetch('https://ts-api.cnbc.com/harmony/app/charts/5D.json?symbol='
-          + encodeURIComponent(sym), {
-          headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
-          signal: AbortSignal.timeout(7000),
-        });
-        if (rd.ok) {
-          const jd = await rd.json();
-          const mins = (jd && jd.barData && jd.barData.priceBars) || [];
-          let o = 0, h = 0, l = 0, c = 0, v = 0;
-          for (const b of mins) {
-            const s = String((b && b.tradeTime) || '');
-            if (/^\d{8}000000$/.test(s) || dayOf(s) !== today) continue;
-            /* 只收常规时段：盘前盘后的 bar 会把「开盘价」拉到盘前第一笔，
-               而那天其实还没开盘。收盘后再补一根也一样是假的。 */
-            if (reg) {
-              const hm = +s.slice(8, 10) * 100 + +s.slice(10, 12);
-              if (hm < reg[0] || hm > reg[1]) continue;
-            }
-            const px = +b.close;
-            if (!(px > 0)) continue;
-            if (!o) o = +b.open > 0 ? +b.open : px;
-            h = Math.max(h, +b.high > 0 ? +b.high : px);
-            l = l ? Math.min(l, +b.low > 0 ? +b.low : px) : (+b.low > 0 ? +b.low : px);
-            c = px;
-            v += +(b.volume || 0);
-          }
-          if (o > 0 && c > 0) bars.push([today, o, h, l, c, v]);
-        }
-      } catch (e) { /* 补不上今天就先只到昨天，不至于整条链失败 */ }
-    }
-  }
-
-  if (bars.length > lim) bars.splice(0, bars.length - lim);
-  return bars;
-}
-
-/** 腾讯分时兜底：东财几个域都不可达时用。 *
- *  A 股/港股走 minute/query，美股走 usMinute/query，返回都是
- *  "0930 4.145 42868 …" 这种以空格分隔的行——第三列是累计成交量，不是
- *  分钟量，所以只取前两列（价格），别照东财 trends2 的列序去理解。
- *
- *  域名必须是 proxy.finance.qq.com：同一套路径放在 web.ifzq.gtimg.cn 上
- *  会被腾讯 WAF 拦成 501 拦截页（实测冷却后仍然拦），换域名就正常。
- *
- *  这个接口只在东财失败后才走，且外层有 120 秒缓存，打不到腾讯限流的频率。 */
-async function fetchTxMin(sid) {
-  const code = txCodeOf(sid);
-  if (!code) return null;
-  const us = code.slice(0, 2) === 'us';
-  const url = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/'
-    + (us ? 'usMinute' : 'minute') + '/query?code=' + code;
-  const r = await fetch(url, {
-    headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
-    signal: AbortSignal.timeout(7000),
-  });
-  if (!r.ok) throw new Error('腾讯分时 HTTP ' + r.status);
-  const j = await r.json();
-  const node = j && j.data && j.data[code];
-  const rows = node && node.data && node.data.data;
-  if (!Array.isArray(rows) || !rows.length) throw new Error('腾讯分时为空');
-
-  // 日期用响应里带的（美股是美东日期，和本地日期不是一回事）
-  const dd = String((node.data && node.data.date) || '');
-  const md = dd.length === 8 ? dd.slice(4, 6) + '-' + dd.slice(6, 8) : '';
-  const pts = [];
-  for (const s of rows) {
-    const a = String(s).split(' ');
-    const hm = a[0];
-    const p = +a[1];
-    if (!/^\d{4}$/.test(hm) || !(p > 0)) continue;
-    let t = (md ? md + ' ' : '') + hm.slice(0, 2) + ':' + hm.slice(2);
-    /* 腾讯给美股打的是**美东**钟点（09:31~16:00），东财给同一只打的是北京时间
-       （22:31~05:00）。两个源共用一个弹窗、一根横轴，不换算的话切一次源
-       整张图的时间就平移 13 小时——形状全对、时间全错，比空图更容易误读。 */
-    if (us && /^\d{8}$/.test(dd)) t = etClockToBj(dd, +hm.slice(0, 2), +hm.slice(2));
-    pts.push([t, p]);
-  }
-  if (!pts.length) throw new Error('腾讯分时解析为空');
-
-  // 昨收：qt 节点里是「~」分隔的快照，第 5 个字段是昨收。拿不到就交给前端
-  // 退回「较本时段开盘」的口径，不硬编一个假的 0 轴。
-  let pre = 0;
-  const qt = node && node.qt && node.qt[code];
-  if (Array.isArray(qt) && +qt[4] > 0) pre = +qt[4];
-  return { pre, pts };
-}
-
-/* 美东钟点 → 北京「MM-DD HH:MM」。
-   美东 09:30 = 北京 22:30（冬令时）/ 21:30（夏令时），美股一个交易日的分时
-   在横轴上正好跨过零点，所以日期必须跟着一起进位，不能只加小时。 */
-function etClockToBj(dd, hh, mm) {
-  const y = +dd.slice(0, 4), mo = +dd.slice(4, 6), da = +dd.slice(6, 8);
-  // 当作纯钟表时刻算（Date.UTC），再加时差；夏令时 +12h、冬令时 +13h
-  const t = new Date(Date.UTC(y, mo - 1, da, hh, mm) + (usDst(y, mo, da) ? 12 : 13) * 3600e3);
-  const p2 = (n) => (n < 10 ? '0' + n : '' + n);
-  return p2(t.getUTCMonth() + 1) + '-' + p2(t.getUTCDate()) + ' '
-    + p2(t.getUTCHours()) + ':' + p2(t.getUTCMinutes());
-}
-
-/* 美东是否在夏令时：3 月第二个周日 02:00 起，11 月第一个周日 02:00 止。
-   只按日期算，不精确到小时——分时横轴上差一小时只在换时令那两天出现，
-   而那两天本来就没有分时数据。 */
-function usDst(y, mo, da) {
-  if (mo < 3 || mo > 11) return false;
-  if (mo > 3 && mo < 11) return true;
-  const nthSun = (m, n) => {
-    const first = new Date(Date.UTC(y, m - 1, 1)).getUTCDay();
-    return 1 + ((7 - first) % 7) + (n - 1) * 7;
-  };
-  return mo === 3 ? da >= nthSun(3, 2) : da < nthSun(11, 1);
-}
-
-/* 美股代码的交易所后缀（AAPL.OQ 这种）。腾讯的日线接口不认裸代码：
-   给 usAAPL 只会回「上市首日 + 最新」两条，加后缀才是完整序列。
-   后缀从 qt 快照的第 3 个字段取，一只只查过一次就记下来。 */
-const TX_US_SUFFIX = {};
-async function txUsSuffix(code) {
-  if (TX_US_SUFFIX[code]) return TX_US_SUFFIX[code];
-  try {
-    const r = await fetch('https://qt.gtimg.cn/q=us' + code, {
-      headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
-      signal: AbortSignal.timeout(6000),
-    });
-    if (!r.ok) return null;
-    const t = new TextDecoder('gbk').decode(await r.arrayBuffer());
-    const m = /="([^"]*)"/.exec(t);
-    const f = m ? m[1].split('~') : [];
-    const full = f[2] || '';
-    if (full.indexOf('.') > 0) { TX_US_SUFFIX[code] = full; return full; }
-  } catch (e) { /* 下一轮再试 */ }
-  return null;
-}
-
-/** 腾讯日线兜底。A 股/港股走 newfqkline 的 qfqday，美股走 day（无复权）。
- *  两边列序一致：日期,开,收,高,低,量 —— 和东财那边重排后的 o/h/l/c 正好对得上。 */
-async function fetchTxKline(sid, lim) {
-  let sym = txCodeOf(sid);
-  if (!sym) return null;
-  const isUs = sym.slice(0, 2) === 'us';
-  if (isUs) {
-    /* 个股必须带交易所后缀（AAPL.OQ），裸代码只回「上市首日 + 最新」两条；
-       指数反过来——usNDX/usINX/usDJI 裸代码就是完整序列，而快照里给的后缀是
-       「.NDX」这种点开头的串，拼成 us.NDX 多一层不确定性，不要。 */
-    const suf = await txUsSuffix(sym.slice(2));
-    if (suf) sym = 'us' + suf;
-  }
-  const url = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get'
-    + '?param=' + sym + ',day,,,' + lim + ',qfq';
-  const r = await fetch(url, {
-    headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!r.ok) throw new Error('腾讯 K 线 HTTP ' + r.status);
-  const j = await r.json();
-  const node = j && j.data && (j.data[sym] || j.data[Object.keys(j.data)[0]]);
-  const rows = node && (node.qfqday || node.day);
-  if (!Array.isArray(rows) || !rows.length) throw new Error('腾讯 K 线为空');
-  const bars = rows.map((a) => [a[0], +a[1], +a[3], +a[4], +a[2], +a[5]])
-    .filter((b) => b[1] > 0 && b[4] > 0);
-  // 裸代码的历史接口只给两条（首日 + 最新），那不是 K 线，别拿它充数
-  if (!bars.length || (isUs && bars.length < 10)) throw new Error('腾讯 K 线解析为空');
-  return bars;
-}
-
-/* 新浪外盘期货日线：四个期货标的的 K 线兜底。接口一次吐全历史（340KB），
-   只要最后 lim 根，所以按尾部字符串切，不做整份 JSON.parse——
-   Worker 免费版 10ms 的 CPU 预算，解析 340KB 会把它吃光。 */
-async function fetchSinaFutKline(sid, lim) {
-  const sym = SINA_FUT[sid];
-  if (!sym) return null;
-  const r = await fetch('https://stock2.finance.sina.com.cn/futures/api/openapi.php/'
-    + 'GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=' + sym, {
-    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!r.ok) throw new Error('新浪期货日线 HTTP ' + r.status);
-  const txt = await r.text();
-  const rows = txt.match(/"date":"\d{4}-\d{2}-\d{2}","open":"[\d.]+","high":"[\d.]+","low":"[\d.]+","close":"[\d.]+"/g) || [];
-  const bars = [];
-  for (const s of rows.slice(-lim)) {
-    const m = /"date":"([\d-]+)","open":"([\d.]+)","high":"([\d.]+)","low":"([\d.]+)","close":"([\d.]+)"/.exec(s);
-    if (!m) continue;
-    bars.push([m[1], +m[2], +m[3], +m[4], +m[5], 0]);
-  }
-  if (!bars.length) throw new Error('新浪期货日线解析为空');
-  return bars;
-}
-
-async function serveOvProbe(url) {
-  /* ?trial=1：日经/KOSPI 的分时源试打。这两只没有腾讯/新浪期货的对应代码，
-     唯一可能是新浪的全球指数接口——但它在当前出口上到底通不通、返回什么结构，
-     在部署环境里打一发比猜快。只放白名单 URL，不做通用转发。 */
-  if (url.searchParams.get('trial') === '1') {
-    const LIST = [
-      ['sina_json_v2', 'https://quotes.sina.cn/global/api/json_v2.php/GlobalService.getMinLine?symbol=int_nikkei'],
-      ['sina_openapi', 'https://quotes.sina.cn/global/api/openapi.php/GlobalService.getMinLine?symbol=int_nikkei'],
-      ['sina_jsonp', 'https://quotes.sina.cn/global/api/jsonp_v2.php/var%20t=/GlobalService.getMinLine?symbol=int_nikkei'],
-      ['sina_kline', 'https://quotes.sina.cn/global/api/openapi.php/GlobalService.getKLine?symbol=int_nikkei&day=1'],
-      ['sina_hq', 'https://hq.sinajs.cn/list=int_nikkei'],
-      ['sina_kospi', 'https://hq.sinajs.cn/list=int_kospi'],
-      /* Yahoo 是唯一一个同时覆盖日经、KOSPI、外盘期货、美债的免费源。
-         沙箱出口实测 429（Edge: Too Many Requests），线上出口未必同样待遇，
-         所以放到部署环境里打一发——通了就能一次性替掉四五个单点。 */
-      ['yahoo_n225', 'https://query1.finance.yahoo.com/v8/finance/chart/%5EN225?interval=1m&range=1d'],
-      ['yahoo_ks11', 'https://query1.finance.yahoo.com/v8/finance/chart/%5EKS11?interval=1m&range=1d'],
-      ['yahoo_nq', 'https://query2.finance.yahoo.com/v8/finance/chart/NQ%3DF?interval=1m&range=1d'],
-      ['yahoo_tnx', 'https://query1.finance.yahoo.com/v8/finance/chart/%5ETNX?interval=1m&range=1d'],
-    ];
-    const rows = await Promise.all(LIST.map(async ([k, u]) => {
-      const t0 = Date.now();
-      try {
-        const r = await fetch(u, {
-          headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
-          signal: AbortSignal.timeout(7000),
-        });
-        const t = await r.text();
-        return { k, s: r.status, ms: Date.now() - t0, bytes: t.length, head: t.slice(0, 260) };
-      } catch (e) {
-        return { k, s: 0, ms: Date.now() - t0, err: String((e && e.message) || e).slice(0, 60) };
-      }
-    }));
-    return json({ ok: true, mode: 'trial', rows });
-  }
-  const snap = String(url.searchParams.get('snap') || '').trim();
-  if (snap) {
-    const sids = snap.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 20);
-    if (!sids.length) return json({ ok: false, error: 'snap 为空' });
-    const out = [];
-    for (const host of ['push2delay', 'push2']) {
-      const t0 = Date.now();
-      try {
-        const r = await fetch('https://' + host + '.eastmoney.com/api/qt/ulist.np/get'
-          + '?fltt=2&invt=2&secids=' + sids.join(',')
-          + '&fields=f2,f3,f4,f12,f13,f14', {
-          headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-          signal: AbortSignal.timeout(7000),
-        });
-        const j = await r.json().catch(() => null);
-        const diff = (j && j.data && j.data.diff) || [];
-        out.push({
-          host, s: r.status, ms: Date.now() - t0,
-          rows: (Array.isArray(diff) ? diff : Object.values(diff))
-            .map((x) => ({ secid: (x.f13 != null ? x.f13 + '.' : '') + x.f12, n: x.f14, p: x.f2, chg: x.f3, d: x.f4 })),
-        });
-      } catch (e) {
-        out.push({ host, s: 0, ms: Date.now() - t0, err: String((e && e.message) || e).slice(0, 80) });
-      }
-    }
-    return json({ ok: true, mode: 'snap', out });
-  }
-
-  const sids = String(url.searchParams.get('sids') || '').split(',')
-    .map((s) => s.trim()).filter((s) => isOvSid(s)).slice(0, 6);
-  if (!sids.length) return json({ ok: false, error: 'sids 需为逗号分隔的 secid（最多 6 个）' });
-  const hosts = String(url.searchParams.get('hosts') || 'push2his,push2delay,push2')
-    .split(',').map((s) => s.trim()).filter((h) => /^push2[a-z]*$/.test(h)).slice(0, 3);
-  const vs = String(url.searchParams.get('v') || '1,3')
-    .split(',').map((s) => +s).filter((n) => n >= 1 && n <= 4).slice(0, 4);
-
-  /* 变体：
-     1 trends2 原样（A 股/美股这条一直通）
-     2 trends2 + ut（缺 token 被拒时会回 200 空体，不报错，所以要和大写一起看）
-     3 kline klt=1 分钟线——分时拿不到时的替代路径，前端按点画折线即可
-     4 kline klt=101 日线（K 线弹窗同源） */
-  const PATHS = {
-    1: (s) => '/api/qt/stock/trends2/get?secid=' + s
-      + '&fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=f51,f53&iscr=0&ndays=1',
-    2: (s) => '/api/qt/stock/trends2/get?secid=' + s
-      + '&ut=fa5fd1943c7b386f172d6893dbfba10b&fields1=f1,f2,f3,f4,f5,f6,f7,f8'
-      + '&fields2=f51,f53&iscr=0&iscca=0&ndays=1',
-    3: (s) => '/api/qt/stock/kline/get?secid=' + s + '&klt=1&fqt=1&lmt=400'
-      + '&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57',
-    4: (s) => '/api/qt/stock/kline/get?secid=' + s + '&klt=101&fqt=1&lmt=60'
-      + '&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57',
-  };
-
-  const jobs = [];
-  for (const sid of sids) {
-    for (const host of hosts) {
-      for (const v of vs) {
-        jobs.push((async () => {
-          const t0 = Date.now();
-          try {
-            const r = await fetch('https://' + host + '.eastmoney.com' + PATHS[v](sid), {
-              headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-              signal: AbortSignal.timeout(6000),
-            });
-            const j = await r.json().catch(() => null);
-            const arr = (j && j.data && (j.data.trends || j.data.klines)) || null;
-            const ref = v === 3 ? j && j.data && j.data.preClose : null;
-            return {
-              sid, host, v, s: r.status, ms: Date.now() - t0,
-              n: Array.isArray(arr) ? arr.length : 0,
-              pre: ref || (j && j.data && (j.data.preClose || j.data.preSettlement)) || 0,
-              head: Array.isArray(arr) && arr.length ? String(arr[arr.length - 1]).slice(0, 24) : '',
-            };
-          } catch (e) {
-            return { sid, host, v, s: 0, ms: Date.now() - t0, err: String((e && e.message) || e).slice(0, 50) };
-          }
-        })());
-      }
-    }
-  }
-  const rows = await Promise.all(jobs);
-  // 汇总成「每只一行、域×变体一列」的矩阵，比按请求顺序滚一遍好读
-  const bySid = {};
-  for (const r of rows) {
-    const k = r.host.replace('push2', 'p') + '/v' + r.v;
-    (bySid[r.sid] = bySid[r.sid] || []).push(
-      r.n ? k + '=' + r.n : (r.err ? k + '=✗' : k + '=[s' + r.s + ']'));
-  }
-  return json({ ok: true, mode: 'trends', rows, summary: bySid });
-}
-
-/* 隔夜/亚太条目的 K 线：同一个 secid，换成东财的日线接口。
-   分时回答「今天怎么走」，K 线回答「现在这个位置算高还是低」——
-   隔夜卡上那几个指数（纳指、金价、A50）价格在什么区间里，光看一根分时看不出来。
-   前复权（fqt=1）：指数无所谓，但期货连续合约换月会跳空，不复权就是一根假缺口。
-   缓存 5 分钟：日线一天只变一次，点开时才请求，不值得为它做秒级。 */
-async function serveShares(url, env, ctx) {
-  const code = String(url.searchParams.get('code') || '').trim();
-  const isIx = url.searchParams.get('ix') === '1';
-  if (code && !/^\d{6}$/.test(code)) return json({ ok: false, error: 'code 非法' }, 60);
-  const key = code ? 'shares/' + code + '.json' : (isIx ? 'shares/ix.json' : 'shares/last.json');
-  const ttl = code || isIx ? 1800 : 300;
-
-  const cache = await getCache();
-  const ck = new Request('https://etf-board.internal/' + key, { method: 'GET' });
-  if (cache) {
-    try {
-      const hit = await cache.match(ck);
-      if (hit) return hit;
-    } catch (e) { /* 缓存读失败继续回源 */ }
-  }
-
-  let obj;
-  try {
-    obj = await readAsset(env, key);
-  } catch (e) {
-    // 失败只缓存 60 秒：pipeline 一旦补上数据，页面不用再等半小时
-    return json({ ok: false, code: 'SHARES_ERR', error: '读取份额数据失败: ' + (e.message || e) }, 60);
-  }
-  if (!obj) return json({ ok: false, code: 'NO_SHARES', error: '份额数据还没生成' }, 60);
-
-  const h = new Headers();
-  if (obj.etag) h.set('ETag', obj.etag);
-  h.set('Content-Type', 'application/json; charset=utf-8');
-  h.set('Cache-Control', 'public, max-age=' + ttl);
-  h.set('Access-Control-Allow-Origin', '*');
-  const resp = new Response(obj.body, { headers: h });
-  if (cache) {
-    try {
-      const p = cache.put(ck, resp.clone());
-      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
-      else await p;
-    } catch (e) { /* 忽略 */ }
-  }
-  return resp;
-}
-
-/* ================================================================
- * 全 A 市场结构：集中度 × 宽度
- * ================================================================
- * 口径：TOP3 三级行业成交额 ÷ 全 A 个股成交额，行业取 EM2016（244 个三级）。
- * 一只股票只归一个三级行业，互不重叠；没有三级归属的（极少数）只进分母。
- *
- * 两条取数路，同一个口径：
- *   盘中 —— 拉一次全 A 列表（f12/f3/f6），按 MKT_IND_OF 归行业现算
- *   其余 —— 读 mkt_hist.json（管线每天 16:35 回算的 250 天）
- *
- * 为什么不用东财板块接口现算了：那张表是申万口径（名字带 Ⅱ/Ⅲ），和 EM2016
- * 的 244 个三级名只重合 89 个，筛不全就抛错，整块卡片跟着挂。
- */
-const MKT_CVER = 'em2016-l3';
-const MKT_LIVE_KEY = 'mkt-live-v1';    // 最近一次成功的盘中快照
-const MKT_LIVE_GAP = 5 * 60 * 1000;    // 5 分钟写一次：一天 60 来次，够“最近”，也不吃 KV 额度
-
-/* 沪深主板 + 创业板 + 科创板。北交所在历史回算里就剔了，这里保持一致，
-   否则盘中 c 的分母比历史大 1% 左右，点会整体往下飘。
-   分四段是为了 pz 被限流时能逐段重试——比按页翻 53 次省得多。 */
-const MKT_FS = ['m:1+t:2', 'm:1+t:23', 'm:0+t:6', 'm:0+t:80'];
-const MKT_FS_ALL = MKT_FS.join(',');
-
-/* 北京时间的「现在是哪一段」。
- *   live   09:15–15:05  每 30 秒重算
- *   settle 15:05–20:00  收盘值已成定局，但静态文件要等管线 16:35 才更新，
- *                       这段仍然现算，缓存放宽到 120 秒
- *   closed 其余         直接读静态
- * 不判节假日：休市日 clist 回来的是上一交易日的数据，由 f124 验日拦掉，
- * 自然落到静态。集合竞价（09:15–09:25）成交额还没起来，也会被 n>=1500 拦掉。 */
-function mktClock() {
-  const bj = new Date(Date.now() + 8 * 3600e3);
-  const wd = bj.getUTCDay();
-  const mins = bj.getUTCHours() * 60 + bj.getUTCMinutes();
-  const day = bj.toISOString().slice(0, 10);
-  const hhmm = String(bj.getUTCHours()).padStart(2, '0') + ':'
-    + String(bj.getUTCMinutes()).padStart(2, '0');
-  const workday = wd >= 1 && wd <= 5;
-  const phase = !workday ? 'closed'
-    : (mins >= 555 && mins < 905) ? 'live'
-      : (mins >= 905 && mins < 1200) ? 'settle'
-        : 'closed';
-  return { phase, day, mins, hhmm, workday };
-}
-
-/* 250 天历史。isolate 内缓存 60 秒：盘中的 live 路径每次都要借它当 hist，
-   不缓存就变成每分钟读一遍 30KB 的 JSON。 */
-let _mktBase = { at: 0, h: null };
-async function mktBase(env) {
-  if (_mktBase.h && Date.now() - _mktBase.at < 60000) return _mktBase.h;
-  let h = null;
-  try {
-    if (histSource(env)) {
-      const a = await readAsset(env, 'mkt_hist.json');
-      if (a) {
-        const j = JSON.parse(await a.text());
-        /* 只认自家口径。data 分支上那份是上一次发布留下的，换口径的当天它还是旧的，
-           不校验就会拿旧口径的 c 配新口径的点云，当天的点直接被甩到云最顶上。 */
-        if (j && Array.isArray(j.d) && j.d.length >= 60 && j.cVer === MKT_CVER) h = j;
-      }
-    }
-  } catch (e) { /* 读不到就走内联那份，卡片不能因此空掉 */ }
-  // 内联那份是部署时固化的，只作兜底：它的「最新一天」会随着不重新部署越来越旧
-  if (!h && MKT_HIST && Array.isArray(MKT_HIST.d) && MKT_HIST.d.length >= 60) h = MKT_HIST;
-  if (h) _mktBase = { at: Date.now(), h };
-  return h;
-}
-
-/** 把一份 250 天的历史压成「最新一天 + 全量历史」。c/b 存的是千分位整数，
- *  出口统一换成百分数，页面直接显示。 */
-function mktPack(h, src) {
-  const i = h.d.length - 1;
-  const u = h.u[i] || 0, w = h.w[i] || 0;
-  return {
-    ok: true, mode: 'close', d: h.d[i], asOf: h.d[i], snapAt: '',
-    cVer: h.cVer || MKT_CVER,
-    c: h.c[i] / 10, b: h.b[i] / 10,
-    // 页面历史上用 stockUp/stockDn/stockN 这三个名字，保持兼容
-    stockUp: u, stockDn: w, stockN: (u + w) || h.n[i] || 0,
-    n: h.n[i] || 0, p5: (h.p5 && h.p5[i] / 10) || 0,
-    amt: (h.a && h.a[i]) || 0,
-    top3: h.t3 || [], inds: h.inds || (h.ind || []).length,
-    /* TOP3 是成交额前三，不是涨幅前三，所以名字后面必须跟当天的涨幅：
-       只给名字的「额前三」在普跌的日子会被读成「这三个在涨」。
-       存的是「百分数 ×100」的整数（−292 = −2.92%），出口还原成小数。 */
-    t3p: (h.t3p && h.t3p[i]) ? h.t3p[i].map((v) => v / 100) : [],
-    t3a: (h.t3a && h.t3a[i]) || [],
-    src,
-    // 点散点时要用 t/ind 回答「那天钱压在哪条线」，光两个数字不够
-    hist: { d: h.d, c: h.c, b: h.b, n: h.n, u: h.u, w: h.w, a: h.a,
-      t3: h.t3 || [], t: h.t, ind: h.ind, p5: h.p5, cVer: h.cVer || '',
-      t3p: h.t3p || [] },
-  };
-}
-
-async function serveMktStatic(env, ctx, note) {
-  const cache = await getCache();
-  const key = new Request('https://etf-board.internal/mkt/static/v3', { method: 'GET' });
-  // 带 note 的是诊断请求：不吃缓存，否则永远看不到这次失败的原因
-  if (!note && cache) {
-    try {
-      const hit = await cache.match(key);
-      if (hit) return hit;
-    } catch (e) { /* 缓存读失败不影响主流程 */ }
-  }
-  const h = await mktBase(env);
-  if (!h) return json({ ok: false, code: 'NO_MKT', error: '市场结构数据还没有生成' }, 60);
-  const out = mktPack(h, h === MKT_HIST ? 'inline' : 'file');
-  // note 只在盘中现算失败时出现，页面不显示，留给 /api/mktprobe?t=kv 和排查用
-  if (note) out.note = String(note).slice(0, 200);
-  const res = json(out, 120);
-  if (cache && ctx && typeof ctx.waitUntil === 'function') {
-    ctx.waitUntil(cache.put(key, res.clone()).catch(() => {}));
-  }
-  return res;
-}
-
-/** 一次 clist：pn=1 + 大 pz。字段只要代码/涨跌幅/成交额/时间戳，别的一律不带——
- *  5200 只 × 4 个字段约 250KB，多带 f14（名字）这份就要 600KB，白烧 CPU。 */
-async function mktClist(host, fs, pz) {
-  const qs = new URLSearchParams({
-    pn: '1', pz: String(pz), po: '0', np: '1', fltt: '2', invt: '2',
-    ut: 'bd1d9ddb04089700cf9c27f6f7426281', fid: 'f12',
-    fs, fields: 'f12,f3,f6,f124',
-  });
-  const r = await fetch('https://' + host + '.eastmoney.com/api/qt/clist/get?' + qs, {
-    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-    signal: AbortSignal.timeout(6000),
-  });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const j = await r.json();
-  const d = j && j.data;
-  if (!d || !d.diff) throw new Error('空壳');
-  return { rows: Array.isArray(d.diff) ? d.diff : Object.values(d.diff), total: d.total || 0 };
-}
-
-/* 一批 700 只。线上探针实测（?t=sina）：700 只 169KB / 1.4 秒正常，
-   900 只 URL 顶到 8.1KB 直接被新浪回 431，所以 700 是稳的上界。
-   8 批 3 并发，约 4~5 秒。 */
-const MKT_BATCH = 700;
-const MKT_CONC = 3;
-
-/** 一次批量报价。返回 {rows, day}，rows 的形状与东财 clist 对齐（f12/f3/f6/f124），
- *  下游 aggLive 不用区分来源。
- *
- *  为什么用新浪 hq：东财 ulist 连打 11 批会被限流（第 1 组就 502，快速失败不是超时）；
- *  新浪这个是老接口，全网行情软件在用，限流宽得多，而且一次能带 700 只。
- *  返回 GBK，按 utf-8 解出来中文是乱码——不管它：只需要 昨收/现价/成交额/日期
- *  四个位置，GBK 双字节不会落在 0x2C（逗号）和 0x22（引号）上，分隔符安全。 */
-async function mktSinaBatch(codes) {
-  const q = codes.map((c) => (c[0] === '6' ? 'sh' : 'sz') + c).join(',');
-  const r = await fetch('https://hq.sinajs.cn/list=' + q, {
-    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn' },
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const txt = new TextDecoder('utf-8').decode(await r.arrayBuffer());
-  const re = /hq_str_(?:sh|sz)(\d{6})="([^"]*)"/g;
-  const rows = [];
-  let day = '', m;
-  while ((m = re.exec(txt))) {
-    const f = m[2].split(',');
-    if (f.length < 32) continue;
-    if (!day && /^\d{4}-\d{2}-\d{2}$/.test(f[30])) day = f[30];
-    const prev = +f[2], last = +f[3];
-    rows.push({
-      f12: m[1],
-      // 停牌时现价为 0：算成平盘，成交额也是 0，aggLive 会把它排除在 n 之外
-      f3: (prev > 0 && last > 0) ? (last - prev) / prev * 100 : 0,
-      f2: last,     // 现价。全 A 聚合用不上，行业成分股那张表要显示，顺手带着
-      f6: +f[9] || 0,
-      f124: 0,      // 下面按批统一填，见 dsec
-      /* ---- 涨跌停判定要的四列（只有 /api/senti 用，aggLive 不读）----
-         东财 clist 有对应列的沿用真编号，盘口这两列东财没有，用显式名。
-         注意 f20/f21 在东财是市值，绝不能借来当买一价/卖一价。 */
-      f15: +f[4] || 0,   // 最高（东财 clist f15 = 最高）
-      f16: +f[5] || 0,   // 最低（东财 clist f16 = 最低）：判一字板要用
-      f17: +f[1] || 0,   // 今开（东财 clist f17 = 今开）：判 T 字板要用
-      f18: prev,         // 昨收（东财 clist f18 = 昨收）
-      b1: +f[6] || 0,    // 买一价
-      b1v: +f[10] || 0,  // 买一量（股）
-      a1: +f[7] || 0,    // 卖一价（封死为 0）
-      // GBK 中文解成 utf-8 之后是乱码，但 ST 是 ASCII 字节，能完好保留
-      st: /^\*?ST/.test(f[0]) ? 1 : 0,
-    });
-  }
-  const dsec = day ? Date.parse(day + 'T00:00:00+08:00') / 1000 : 0;
-  for (const x of rows) x.f124 = dsec;
-  return { rows, day };
-}
-
-/** 拿全 A 的当日快照。
- *
- * 为什么不是 clist：它的 pz 被硬卡在 100（要 6000 只也只回 100 条，而且直接 502），
- * 5564 只按 100 翻页要 56 个子请求，免费版 50 就爆了。
- * 新浪批量 700 只一次，5223 只分 8 批。
- *
- * 已知偏差：表是每周刷新的，当期新上市的几只不在里面，不进分母（占比影响 <0.1pt）。
- * 北交所本来就不在表里，历史回算也剔了它，口径一致。
- *
- * 任一批失败就整份丢弃——半份列表会让集中度凭空偏低，比拿不到更糟。 */
-async function fetchAAll() {
-  const codes = Object.keys(MKT_IND_OF);
-  const batches = [];
-  for (let i = 0; i < codes.length; i += MKT_BATCH) batches.push(codes.slice(i, i + MKT_BATCH));
-
-  const rows = [];
-  const t0 = Date.now();
-  for (let i = 0; i < batches.length; i += MKT_CONC) {
-    const part = await Promise.all(batches.slice(i, i + MKT_CONC).map((b) =>
-      mktSinaBatch(b).catch(() => mktSinaBatch(b).catch(() => null))));
-    const bad = part.findIndex((x) => !x || !x.rows.length);
-    if (bad >= 0) {
-      const err = new Error('批量报价缺第 ' + (i + bad + 1) + '/' + batches.length + ' 组'
-        + '（已取 ' + rows.length + ' 只）');
-      err.tried = ['sina ' + batches.length + ' 批'];
-      throw err;
-    }
-    for (const x of part) rows.push(...x.rows);
-  }
-  return { rows, tried: ['sina ' + batches.length + ' 批 / ' + rows.length + ' 只 / ' + (Date.now() - t0) + 'ms'] };
-}
-
-/** 纯聚合：一次遍历出 c / b / n / amt，再排一次出 p5。
- *  不建中间对象、不 split、不写正则——5200 只要压在几毫秒里。
- *  返回 day 是这批数据归属的交易日（按 f124 取众数），调用方拿它跟今天比对。 */
-function aggLive(rows) {
-  const NI = MKT_IND_NAMES.length;
-  const indAmt = new Float64Array(NI);
-  /* 行业的「今天涨了多少」，按成交额加权（一只票成交越大，说的话越算数）。
-     之前 top3 只有名字，卡片上顺手写成「领涨 集成电路、电子元件、通信传输设备」，
-     但那三个是成交额前三，跌的时候也是它们三个——名字后面不带数字，
-     读者只能自己去猜，普跌的日子里就变成了明显的错话。 */
-  const indPv = new Float64Array(NI);
-  const amts = new Float64Array(rows.length);
-  // f124 只会落在少数几天里（活跃股今天、停牌股停牌前），用 8 格线性表数众数
-  const dayKey = [], dayCnt = [];
-  let n = 0, up = 0, dn = 0, amt = 0, k = 0;
-
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
-    if (!r) continue;
-    const t = r.f124;
-    if (t > 0) {
-      const dk = Math.floor((t + 8 * 3600) / 86400);
-      const at = dayKey.indexOf(dk);
-      if (at >= 0) dayCnt[at]++;
-      else if (dayKey.length < 8) { dayKey.push(dk); dayCnt.push(1); }
-    }
-    const a = +r.f6;
-    // 停牌、未上市、当日无成交：不进 n、不进成交额、不进 p5 分母
-    if (!(a > 0)) continue;
-    n++; amt += a; amts[k++] = a;
-    const p = +r.f3;                       // fltt=2 时停牌给 '-'，转成 NaN，两边都不计
-    if (p > 0) up++; else if (p < 0) dn++;
-    const ix = MKT_IND_OF[r.f12];          // 没有三级归属的只进分母，与历史口径一致
-    if (ix != null) {
-      indAmt[ix] += a;
-      if (p === p) indPv[ix] += a * p;     // 停牌那条 f3 是 '-'，NaN 不进分子
-    }
-  }
-  if (!n) return null;
-
-  // 众数日：取计数最大的那格
-  let best = -1, bc = 0;
-  for (let i = 0; i < dayKey.length; i++) if (dayCnt[i] > bc) { bc = dayCnt[i]; best = dayKey[i]; }
-  const day = best < 0 ? '' : new Date(best * 86400e3).toISOString().slice(0, 10);
-
-  // TOP3 一次遍历：不排序 244 个数，只维护三个槽
-  let i0 = -1, i1 = -1, i2 = -1, v0 = 0, v1 = 0, v2 = 0;
-  for (let i = 0; i < NI; i++) {
-    const v = indAmt[i];
-    if (v <= 0) continue;
-    if (v > v0) { v2 = v1; i2 = i1; v1 = v0; i1 = i0; v0 = v; i0 = i; }
-    else if (v > v1) { v2 = v1; i2 = i1; v1 = v; i1 = i; }
-    else if (v > v2) { v2 = v; i2 = i; }
-  }
-  const t3i = [i0, i1, i2].filter((x) => x >= 0);
-  const top3 = t3i.map((x) => MKT_IND_NAMES[x]);
-  /* 名字后面必须跟数字。只给名字的「成交额前三」，在普跌的日子里会被读成
-     「这三个在涨」——加涨幅（加权）和成交额，是涨是跌一眼就看出来。 */
-  const top3p = t3i.map((x) => (indAmt[x] > 0 ? +(indPv[x] / indAmt[x]).toFixed(2) : 0));
-  const top3a = t3i.map((x) => +(indAmt[x] / 1e8).toFixed(1));
-
-  // 前 5% 个股成交额占比。typed array 的 sort 是纯数值排序，比普通数组快一个量级
-  const sub = amts.subarray(0, k).sort();
-  let cut = Math.max(1, Math.round(k * 0.05)), tail = 0;
-  for (let i = k - cut; i < k; i++) tail += sub[i];
-
-  return {
-    day,
-    c: amt > 0 ? (v0 + v1 + v2) / amt * 100 : 0,
-    b: (up + dn) > 0 ? up / (up + dn) * 100 : 0,
-    u: up, w: dn, n,
-    amt: Math.round(amt / 1e8),
-    p5: amt > 0 ? tail / amt * 100 : 0,
-    top3, top3p, top3a,
-  };
-}
-
-/* ---------------------------------------------------------------- 情绪取数
-   5223 行的全 A 快照 /api/mkt 和 /api/senti 都要。不共用就是 16 个子请求，
-   免费版子请求上限 50，一次抖动就可能超。所以这里做 isolate 级单飞 memo：
-   30 秒 TTL、并发时共用同一个 promise、失败不入 memo（否则一次抖动会被
-   钉死 30 秒，而那正好是盘中要看的 30 秒）。
-
-   内存：5223 × 12 属性 ≈ 1 MB/isolate，远低于 128 MB 上限。
-   ?t=raw / ?t=sentiraw 刻意不走 memo——诊断要看到真实的上游耗时。 */
-let _aAllAt = 0, _aAllVal = null, _aAllWait = null;
-async function aAllMemo() {
-  if (_aAllVal && Date.now() - _aAllAt < 30000) return _aAllVal;
-  if (_aAllWait) return _aAllWait;
-  const p = fetchAAll()
-    .then((v) => { _aAllVal = v; _aAllAt = Date.now(); return v; })
-    .catch((e) => { _aAllVal = null; throw e; })
-    .finally(() => { if (_aAllWait === p) _aAllWait = null; });
-  _aAllWait = p;
-  return p;
-}
-
-/* 涨跌幅限制。20cm 是 688/300/301/302 —— 科创、创业板的 ST 仍是 20%；
-   只有「主板 + ST/*ST」才是 5%。
-   与 pipeline/gen_mkt_hist.mjs 里那份必须一致，否则盘中的「今天」和历史
-   「那一刻」不是同一把尺子。（管线那边刻意忽略 isSt，因为历史 ST 状态不可回溯，
-   而这里用的是当天简称，是准的——两边差异只影响几只 ST 票，且方向一致。） */
-function sentiRate(code, isSt) {
-  const s3 = code.slice(0, 3);
-  if (s3 === '688' || s3 === '300' || s3 === '301' || s3 === '302') return 0.20;
-  return isSt ? 0.05 : 0.10;
-}
-
-/** 中位数。入参就地排序，调用方别复用原数组。空样本返回 null 而不是 0——
- *  「样本没有」和「中位数恰好是 0」在盘面上是两件完全不同的事。 */
-function medOf(a) {
-  if (!a || !a.length) return null;
-  a.sort((x, y) => x - y);
-  const n = a.length;
-  return +((n % 2) ? a[(n - 1) >> 1] : (a[n / 2 - 1] + a[n / 2]) / 2).toFixed(2);
-}
-
-/** 情绪聚合：单遍扫 5223 行，三类指标一次出。
- *
- *  A 类（昨日涨停池今日表现）：样本 N 在盘中固定不变，这是它 09:35 就能定调的
- *    根本原因——红盘率偏差 ≤10pt、大面率二元性极强（0% vs 16~30%）。
- *  B 类（封板率）：分子分母同为「到此刻」的累积量，比值抗时间，可直接看绝对值。
- *  C 类（涨停 / 炸板 / 跌停家数）：单向累积，盘中绝对值没有意义，只能同刻对标。
- *
- *  yzt / ydt 是「昨日」的两个池（来自 senti_hist.js）。传空就是样本不足，
- *  此时 A 类整块为 null —— 绝不填 0，0 会被读成「冰点」，是完全相反的信息。
- *
- *  wantList 时才拼三份名单：默认不拼，免费版 CPU 只有 10ms。
- */
-function aggSenti(rows, yzt, ydt, wantList, useSt) {
-  const ymap = yzt instanceof Map ? yzt : new Map(yzt || []);
-  const yset = ydt instanceof Set ? ydt : new Set(ydt || []);
-  const ps = [];                    // 昨涨停池成员的今日涨跌幅，用于中位数
-  let n = 0, halt = 0, zt = 0, touch = 0, dtN = 0, diag = 0;
-  let pn = 0, pRed = 0, pBig = 0, pPromo = 0, pTouch = 0;
-  let dn = 0, dRed = 0, dStill = 0;
-  let mx = 0;
-  const tiers = [0, 0, 0, 0, 0, 0, 0, 0];   // 1..7 板，index 7 = 8 板及以上
-  /* 涨停的三种形态：一字（开盘即封，买不到）/ T 字（开过口又回封）/ 换手（盘中
-     才封上）。同一批涨停里一字多还是换手多，决定「这波你能不能参与」——
-     一字板再多也和你没关系。判定要用最低价和开盘价，所以 sina 那批多带 f16/f17。 */
-  let ztYz = 0, ztTz = 0, ztHs = 0;
-  let zbHold = 0;                            // 炸板后现价仍 ≥ +7%：炸而未崩
-  /* 昨日涨停池按板数分层。整体红盘率会被「池子大小」加权：一波首板普涨日里
-     首板占九成，龙头那几只的表现被稀释。分开看才知道是「接力资金撤了」
-     还是「高位票自己在走」。 */
-  let pnLo = 0, pRedLo = 0, pnHi = 0, pRedHi = 0;
-  const psLo = [], psHi = [];
-  const indCnt = Object.create(null);        // 涨停按行业分布：普涨还是单赛道
-  const ztL = wantList ? [] : null, zbL = wantList ? [] : null, dtL = wantList ? [] : null;
-  const dayKey = [], dayCnt = [];
-
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
-    if (!r) continue;
-    const t = r.f124;
-    if (t > 0) {                    // 众数日，与 aggLive 同一套 8 格线性表
-      const dk = Math.floor((t + 8 * 3600) / 86400);
-      const at = dayKey.indexOf(dk);
-      if (at >= 0) dayCnt[at]++;
-      else if (dayKey.length < 8) { dayKey.push(dk); dayCnt.push(1); }
-    }
-    const amt = +r.f6, last = +r.f2, prev = +r.f18;
-    /* 停牌必须显式排除，且必须在判涨跌停之前。last=0 时 lastC=0 恒 <= 跌停价，
-       不挡的话全部停牌股都会被算成跌停——实测这条会让跌停家数直接翻倍，
-       连带污染封板率和「昨日跌停池仍跌停」。 */
-    if (!(amt > 0) || !(last > 0) || !(prev > 0)) { halt++; continue; }
-    n++;
-
-    const pct = +r.f3;              // 百分比，10.0 = +10%
-    /* useSt 为 false 时不看简称的 ST。收盘后回看历史那天，「今天的简称」和
-       「那天的简称」可能不是一回事（11-13 之后才戴帽的票，简称里已经带了 ST，
-       按 5% 判会把 -6% 的下跌算成跌停）。此时必须和 250 天日线口径一致——
-       那边也是忽略 ST 的，否则名单条数会和卡片上的家数对不上（实测 44 vs 39）。
-       盘中则相反：当天的 ST 就写在当天简称里，必须判 5%。 */
-    const rate = sentiRate(r.f12, useSt ? r.st : 0);
-    const prevC = Math.round(prev * 100), lastC = Math.round(last * 100);
-    const limUp = Math.round(prevC * (1 + rate));
-    const limDn = Math.round(prevC * (1 - rate));
-    // 新股首日 / 复牌跳空没有涨跌幅限制，幅度能到 ±40%，超出 1.6 倍一律不计
-    const band = pct <= rate * 160 && pct >= -rate * 160;
-
-    /* 判定走整数分：round(昨收×1.05, 2) 在 x.xx5 边界会因二进制误差低一分
-       （2.90×1.05=3.045 → 304 而不是 305），浮点容差必然错几只。
-       再加一条强信号：卖一为空 + 买一有量 + 距涨停价 0.6pt 以内，无条件判封死。
-       这条是兜底，用来绕开 rate 判断错（ST 摘帽当天）与 round 的全部风险。 */
-    const isZt = (band && lastC >= limUp)
-      || (band && r.a1 === 0 && r.b1 > 0 && pct >= rate * 100 - 0.6);
-    const isDt = (band && lastC <= limDn)
-      || (band && r.b1 === 0 && r.a1 > 0 && pct <= -rate * 100 + 0.6);
-    // 涨停必然触板，但脏数据里偶有最高价 < 现价，所以两个条件取或
-    const isTouch = isZt || (band && Math.round((+r.f15 || last) * 100) >= limUp);
-    /* 诊断：涨幅与「涨停价换算出的涨幅」差在 0.02pt 以内却没判成涨停。
-       这是 round 到分或 rate 判错的信号，正常必须为 0。只在 ?t=senti 里看。 */
-    if (!isZt && Math.abs(pct - (limUp / prevC - 1) * 100) < 0.02) diag++;
-
-    const lbY = ymap.get(r.f12);    // 昨日连板数，undefined = 昨日没涨停
-    if (isZt) {
-      zt++;
-      const lb = lbY ? lbY + 1 : 1;
-      if (lb > mx) mx = lb;
-      tiers[lb >= 8 ? 7 : lb - 1]++;
-      /* 一字 / T 字 / 换手。f16 缺失（0）时按换手算——宁可低估买不到的，
-         也不要把一只换手板报成「一字，你买不到」。 */
-      const openC = Math.round((+r.f17 || 0) * 100);
-      const lowC = Math.round((+r.f16 || 0) * 100);
-      if (lowC > 0 && lowC >= limUp) ztYz++;
-      else if (openC > 0 && openC >= limUp) ztTz++;
-      else ztHs++;
-      const ix = MKT_IND_OF[r.f12];
-      if (ix != null) indCnt[ix] = (indCnt[ix] || 0) + 1;
-      if (ztL) ztL.push({ c: r.f12, n: MKT_STK_NAME[r.f12] || '', p: +pct.toFixed(2),
-        px: last, a: amt, lb, seal: +(r.b1 * r.b1v).toFixed(0) });
-    } else if (isTouch && zbL) {
-      zbL.push({ c: r.f12, n: MKT_STK_NAME[r.f12] || '', p: +pct.toFixed(2), px: last, a: amt,
-        lb: lbY || 0, seal: +(r.b1 * r.b1v).toFixed(0) });
-    }
-    if (isTouch) {
-      touch++;
-      /* 炸了之后还有多少价：只看「炸板家数」分不清是主动分歧还是被动错杀。
-         阈值取 +7%（与「大面 ≤-7%」对称），炸完还在 7% 以上说明有人接。 */
-      if (!isZt && pct >= 7) zbHold++;
-    }
-    if (isDt) {
-      dtN++;
-      if (dtL) dtL.push({ c: r.f12, n: MKT_STK_NAME[r.f12] || '', p: +pct.toFixed(2), px: last, a: amt });
-    }
-
-    if (lbY) {
-      pn++;
-      ps.push(pct);
-      if (pct > 0) pRed++;
-      if (pct <= -7) pBig++;
-      if (isZt) pPromo++;
-      if (isTouch) pTouch++;
-      if (lbY >= 2) { pnHi++; psHi.push(pct); if (pct > 0) pRedHi++; }
-      else { pnLo++; psLo.push(pct); if (pct > 0) pRedLo++; }
-    }
-    if (yset.has(r.f12)) {
-      dn++;
-      if (pct > 0) dRed++;
-      if (isDt) dStill++;
-    }
-  }
-  if (!n) return null;
-
-  let best = -1, bc = 0;
-  for (let i = 0; i < dayKey.length; i++) if (dayCnt[i] > bc) { bc = dayCnt[i]; best = dayKey[i]; }
-  const day = best < 0 ? '' : new Date(best * 86400e3).toISOString().slice(0, 10);
-
-  const mid = medOf(ps);
-
-  /* 涨停的行业集中度：38 家涨停散在 30 个行业里是普涨，挤在 3 个行业里是
-     单赛道行情——这两种「涨停 38 家」对第二天的意义完全相反，但只看家数
-     一模一样。分母用 zt，没有三级行业归属的票留在分母里，所以占比只会偏低。 */
-  let indTop = null, indTop3 = 0;
-  const ixs = Object.keys(indCnt);
-  if (ixs.length) {
-    ixs.sort((a, b) => indCnt[b] - indCnt[a]);
-    indTop = ixs.slice(0, 3).map((k) => ({ k: MKT_IND_NAMES[k] || k, c: indCnt[k] }));
-    for (let i = 0; i < indTop.length; i++) indTop3 += indTop[i].c;
-  }
-
-  const out = {
-    day, n, halt,
-    zt, touch, zb: Math.max(0, touch - zt), dt: dtN, diag,
-    seal: touch > 0 ? zt / touch : null,
-    ladder: { t: tiers, mx },
-    form: { yz: ztYz, tz: ztTz, hs: ztHs },
-    zbHold,
-    ind: indTop, indTop3,
-    prem: pn ? {
-      n: pn,
-      red: pRed / pn,
-      big: pBig / pn,
-      mid,
-      promo: pPromo,
-      touchN: pTouch,
-      lb: (pnLo || pnHi) ? {
-        n1: pnLo, red1: pnLo ? pRedLo / pnLo : null, mid1: medOf(psLo),
-        n2: pnHi, red2: pnHi ? pRedHi / pnHi : null, mid2: medOf(psHi),
-      } : null,
-    } : null,
-    /* 昨日跌停池：样本 0 是常态（普涨日全市场 0 家跌停），此时整块 null，
-       前端写「昨日无跌停」而不是 0%——那会被读成「一只都没翻身」。 */
-    yprem: dn ? { n: dn, red: dRed / dn, still: dStill / dn } : null,
-  };
-  if (wantList) out.list = { zt: ztL, zb: zbL, dt: dtL };
-  return out;
-}
-
-/** live 值 + 历史序列。历史里若已经有今天（管线提前跑过），切掉尾巴，
- *  否则散点会在同一个位置叠两层点。 */
-function mktLiveOut(live, base) {
-  let hist = null;
-  if (base && Array.isArray(base.d) && base.d.length >= 60) {
-    hist = { d: base.d, c: base.c, b: base.b, n: base.n, u: base.u, w: base.w, a: base.a,
-      t3: base.t3 || [], t: base.t, ind: base.ind, p5: base.p5, cVer: base.cVer || '',
-      t3p: base.t3p || [] };
-    if (hist.d.length && hist.d[hist.d.length - 1] === live.day) {
-      for (const k of ['d', 'c', 'b', 'n', 'u', 'w', 'a', 'p5', 't', 't3p']) {
-        if (Array.isArray(hist[k])) hist[k] = hist[k].slice(0, -1);
-      }
-      hist.t3 = live.top3;
-    }
-  }
-  return {
-    ok: true, mode: 'live', d: live.day, asOf: live.day, snapAt: live.hhmm,
-    // 保留两位：JSON 里挂一串 21.212649572002377 既难看又白占字节
-    cVer: MKT_CVER, c: +live.c.toFixed(2), b: +live.b.toFixed(2),
-    stockUp: live.u, stockDn: live.w, stockN: live.u + live.w,
-    n: live.n, p5: +live.p5.toFixed(2), amt: live.amt, top3: live.top3,
-    // 名字 + 涨幅 + 成交额：前端要和名字并排显示，缺一个就得回头再查
-    t3p: live.top3p || [], t3a: live.top3a || [],
-    inds: MKT_IND_NAMES.length, src: 'em', hist,
-  };
-}
-
-/* ---------------------------------------------------------------- 行业成分股
-   卡片上「钱压在集成电路、电子元件、通信传输设备上」只是三个名字，回答不了
-   「这 21% 是哪几只票堆出来的」。点开就要看到名单，而且要带当日涨跌和成交额——
-   只给代码和简称，等于让人自己去一只只查。
-
-   一个行业最多 224 只（汽车零部件），中位只有 11 只，一次新浪批量就拉完
-   （实测 700 只 1.4 秒），不必走全 A 那条 8 批的路。所以这里是「按需现拉」，
-   而不是从 /api/mkt 的快照里切：好处是点哪个行业都只要一次子请求，
-   不受「刚才有没有人刷过全 A」的时序影响。
-
-   30 秒桶缓存，与 /api/mkt 同频：两张界面上的数字是同一时刻的。
-*/
-async function serveInd(q, ctx) {
-  const NI = MKT_IND_NAMES.length;
-  // 行业名里带「其他」「Ⅱ」这类字符，前端必须 encodeURIComponent 后再传
-  let i = -1;
-  if (/^[0-9]+$/.test(q)) i = +q;
-  else i = MKT_IND_NAMES.indexOf(q);
-  if (!(i >= 0 && i < NI)) return json({ ok: false, code: 'NO_IND', error: '没有这个行业：' + q });
-
-  const codes = MKT_IND_MEM[i] || [];
-  if (!codes.length) return json({ ok: false, code: 'EMPTY_IND', error: '这个行业没有成分股' });
-
-  const bucket = Math.floor(Date.now() / 30000);
-  const key = new Request('https://etf-board.internal/ind/v1/' + i + '/' + bucket, { method: 'GET' });
-  const cache = await getCache();
-  if (cache) {
-    try {
-      const hit = await cache.match(key);
-      if (hit) return hit;
-    } catch (e) { /* 缓存读失败不影响主流程 */ }
-  }
-
-  // 一次批量就够了，但仍重试一次：新浪偶发空回，重试比让用户再点一次便宜
-  let got = null;
-  for (let k = 0; k < 2 && !got; k++) {
-    got = await mktSinaBatch(codes).catch(() => null);
-    if (got && !got.rows.length) got = null;
-  }
-  if (!got) return json({ ok: false, code: 'UPSTREAM', error: '上游没返回，稍后再点一次' });
-
-  let amt = 0, wsum = 0, up = 0, dn = 0, flat = 0, halt = 0;
-  const mem = [];
-  for (const r of got.rows) {
-    const a = +r.f6 || 0;                 // 元
-    const p = +r.f3;
-    // 停牌 / 当日没成交：不给涨跌幅（0.00% 会被读成「平盘」，那是另一件事）
-    if (!(a > 0) || !isFinite(p)) {
-      halt++;
-      mem.push({ c: r.f12, n: MKT_STK_NAME[r.f12] || '', p: null, px: 0, a: 0 });
-      continue;
-    }
-    amt += a;
-    if (p > 0) up++; else if (p < 0) dn++; else flat++;
-    wsum += p * a;                        // 成交额加权：小票拉不动指数，也不该拉动这个数
-    mem.push({ c: r.f12, n: MKT_STK_NAME[r.f12] || '', p: +p.toFixed(2), px: +r.f2 || 0, a });
-  }
-  // 成交额降序：看「这个行业的钱集中在谁身上」时，第一屏就该是答案
-  mem.sort((x, y) => y.a - x.a);
-  for (const m of mem) m.a = +(m.a / 1e8).toFixed(2);
-
-  const out = {
-    ok: true,
-    ind: MKT_IND_NAMES[i], i, n: codes.length, day: got.day,
-    amt: +(amt / 1e8).toFixed(1),
-    pct: amt > 0 ? +(wsum / amt).toFixed(2) : null,
-    up, dn, flat, halt,
-    mem,
-  };
-  const res = json(out, 30);
-  if (cache && ctx && typeof ctx.waitUntil === 'function') {
-    try { ctx.waitUntil(cache.put(key, res.clone())); } catch (e) { /* 写缓存失败不影响响应 */ }
-  }
-  return res;
-}
-
-let _mktLiveAt = 0;
-let _mktLiveSig = '';
-
-async function serveMkt(env, ctx) {
-  const clock = mktClock();
-  const base = await mktBase(env);
-
-  // 静态已经是最新（管线跑完之后），不必再打上游
-  const baseDay = base && base.d.length ? base.d[base.d.length - 1] : '';
-  if (!base || baseDay === clock.day) return serveMktStatic(env, ctx);
-  if (clock.phase === 'closed') return serveMktStatic(env, ctx);
-
-  const ttl = clock.phase === 'live' ? 30 : 120;
-  const cache = await getCache();
-  // 日期进键：跨日不会读到昨天那份
-  const key = new Request('https://etf-board.internal/mkt/live/v3/' + clock.day, { method: 'GET' });
-  const failKey = new Request('https://etf-board.internal/mkt/fail/v3/' + clock.day, { method: 'GET' });
-  if (cache) {
-    try {
-      const hit = await cache.match(key);
-      if (hit) return hit;
-    } catch (e) { /* 缓存读失败不影响主流程 */ }
-    /* 刚断过就 20 秒内别再打。两个域名各等 6 秒，一轮 12 秒——不记这一笔，
-       盘中页面每个请求都要白等 12 秒才拿到昨天的数，比不实时更难受。 */
-    try {
-      if (await cache.match(failKey)) return serveMktStatic(env, ctx, '刚刚失败过');
-    } catch (e) { /* 忽略 */ }
-  }
-  const noteFail = () => {
-    if (cache && ctx && typeof ctx.waitUntil === 'function') {
-      ctx.waitUntil(cache.put(failKey,
-        new Response('1', { headers: { 'Cache-Control': 'max-age=20' } })).catch(() => {}));
-    }
-  };
-
-  let live = null, err = '';
-  try {
-    // 走 isolate 级 memo：/api/senti 与它共用这 5223 行，不共用就是 16 个子请求
-    const got = await aAllMemo();
-    const agg = aggLive(got.rows);
-    if (!agg) err = '无有效成交';
-    else if (agg.day !== clock.day) err = '数据归属 ' + agg.day + '，不是今天（休市？）';
-    else if (agg.n < 1500) err = '有效成交只有 ' + agg.n + ' 只（集合竞价？）';
-    else { agg.hhmm = clock.hhmm; live = agg; }
-  } catch (e) {
-    err = String((e && e.message) || e);
-  }
-
-  if (live) {
-    const out = mktLiveOut(live, base);
-    const res = json(out, ttl);
-    if (cache && ctx && typeof ctx.waitUntil === 'function') {
-      ctx.waitUntil(cache.put(key, res.clone()).catch(() => {}));
-    }
-    /* 留一份盘中快照。断连时给「几分钟前的盘中值」，比退回昨天收盘强——
-       但写入要节制：5 分钟一次、值真变了才写。 */
-    const sig = [live.day, live.c, live.b, live.amt].join('|');
-    if (env && env.WATCH && sig !== _mktLiveSig
-      && Date.now() - _mktLiveAt >= MKT_LIVE_GAP && kvWriteAllowed('mkt-live')) {
-      _mktLiveAt = Date.now();
-      _mktLiveSig = sig;
-      const keep = { ...out };
-      delete keep.hist;                    // 快照只要数字，30KB 的历史没必要跟着写
-      const put = env.WATCH.put(MKT_LIVE_KEY, JSON.stringify(keep), { expirationTtl: 259200 });
-      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(Promise.resolve(put).catch(() => {}));
-      else await put.catch(() => {});
-    }
-    return res;
-  }
-
-  // 上游不给：先给最近一次盘中快照，再给静态
-  noteFail();
-  try {
-    if (env && env.WATCH) {
-      const raw = await env.WATCH.get(MKT_LIVE_KEY);
-      if (raw) {
-        const s = JSON.parse(raw);
-        if (s && s.d === clock.day && s.c > 0) {
-          return json({ ...s, ok: true, mode: 'snap', src: 'kv', note: err }, 20);
-        }
-      }
-    }
-  } catch (e) { /* KV 也读不到，往下走静态 */ }
-  return serveMktStatic(env, ctx, err);
-}
-
-/* ---------------------------------------------------------------- 情绪端点
-   /api/senti 回答一个问题：**现在这个时刻，情绪是强还是弱。**
-
-   三类指标混在一张卡上，但用法完全不同（详细口径见 aggSenti 的注释）：
-     A 类 昨日涨停池今日表现 —— 样本盘中固定，09:35 就能定调，直接看绝对值
-     B 类 封板率             —— 分子分母同为累积量，抗时间，直接看绝对值
-     C 类 涨停/炸板/跌停家数  —— 单向累积，必须与「历史同一时刻」并列才有意义
-
-   历史基准有两个来源，各管一段：
-     senti_hist.js  250 天日线回算 → A 类分布 + 昨日两池（主力）
-     senti_base.js  东财 15 天同刻曲线 → 只有「曾触板」一条（C 类的对照物）
-
-   为什么跌停没有同刻对照：跌停池只有 lbt（最后封板时间），没有 fbt。
-   lbt<=t 等价于「t 时刻跌停且此后再没开过板」，是严格下界——11-13 收盘 33 家
-   里 26 家开过板，10:00 重建值只有 2。拿下界当基准，会让盘中真实的 5 家显示成
-   「比历史多 150%」，方向恰好是最坏的假恐慌。所以跌停只报绝对值，恶化程度交给
-   「昨日跌停池今日表现」（A 类，样本固定）。 */
-
-let _sentiH = { at: 0, h: null };
-async function sentiHist(env) {
-  if (_sentiH.h && Date.now() - _sentiH.at < 60000) return _sentiH.h;
-  let h = null;
-  try {
-    if (histSource(env)) {
-      const a = await readAsset(env, 'senti_hist.json');
-      if (a) {
-        const j = JSON.parse(await a.text());
-        // 只认自家口径（与 mktBase 同样的理由：换口径当天 data 分支上还是旧的）
-        if (j && Array.isArray(j.d) && j.d.length >= 60 && j.cVer === 'senti-v1') h = j;
-      }
-    }
-  } catch (e) { /* 读不到就用内联那份，卡片不能因此空掉 */ }
-  if (!h && SENTI_HIST && Array.isArray(SENTI_HIST.d) && SENTI_HIST.d.length >= 60) h = SENTI_HIST;
-  if (h) _sentiH = { at: Date.now(), h };
-  return h;
-}
-
-/** 历史表新鲜度：昨日两个池的收盘价 vs 今日行情的「昨收」。
- *
- *  为什么不用日历日差：春节/国庆连休 9 天，日历差必然误杀；而「池内票今天的
- *  昨收等于它们上一交易日的收盘」这一条在任何休市长度下都成立。
- *  阈值取 75% 而不是 100%：当日除权的票，行情给的昨收是除权后的价，与探针
- *  存的除权前收盘对不上，这类票在池里通常有个位数。 */
-function sentiProbe(rows, H) {
-  const zpx = (H && H.zpx) || {};
-  const codes = Object.keys(zpx);
-  if (!codes.length) return { ok: false, hit: 0, n: 0 };
-  let hit = 0, n = 0;
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
-    const want = zpx[r.f12];
-    if (want === undefined) continue;
-    const prev = +r.f18;
-    if (!(prev > 0)) continue;
-    n++;
-    if (Math.abs(prev - want) < 0.015) hit++;
-  }
-  return { ok: n >= 5 && hit / n >= 0.75, hit, n };
-}
-
-/** 同刻基准：取 at 里 <= 当前时刻的最后一档，横跨所有历史日取中位与极值。
- *  n=15 天时 min/max 是最不稳的两个次序统计量，但它们真实发生过——用户看到
- *  「41（27–51）」会自然理解成「波动大」，比一个孤零零的中位数更难被误读。 */
-function sentiRef(mins) {
-  const B = SENTI_BASE;
-  if (!B || !Array.isArray(B.days) || !B.days.length) return null;
-  const hh = Math.floor(mins / 60), mm = mins % 60;
-  const t = hh * 10000 + mm * 100;
-  let j = -1;
-  for (let i = 0; i < B.at.length; i++) if (B.at[i] <= t) j = i;
-  if (j < 0) return null;
-  const v = B.touch.map((row) => row[j]).sort((a, b) => a - b);
-  const n = v.length;
-  return { at: B.at[j], n, med: v[(n - 1) >> 1], lo: v[0], hi: v[n - 1] };
-}
-
-/* ---- 当日情绪曲线：从今天两个池的首次封板时间回算 ----
- *
- * 面板上所有指标都只回答「现在多冷」，没有一个回答「还在往下掉还是已经横住」。
- * 而这个维度恰好能精确重建：东财涨停池与炸板池的 fbt 都是首次封板时间，所以
- * 「到 t 时刻曾触板几家」对**今天**同样成立——一次请求就能把 09:30 到现在整条
- * 曲线画出来，包括页面根本没打开的那些时段。这比前端采样强的地方就在这儿：
- * 采样只能记录「我打开着的时候」，曲线从这里开始才是完整的一天。
- *
- * 只画曾触板，不画涨停家数：炸板池没有炸板时间（只有炸板次数 zbc），
- * 「t 时刻是否封住」重建不出来。涨停家数的当日轨迹交给前端采样（page.js 的
- * SENTI_SAMPLES），两者量纲都是「家」，所以能同轴叠在一张图上。
- *
- * 两条线必须共用一组横坐标。今日曲线用基准那份 AT（17 档 15 分钟）+ 末尾一个
- * 「此刻」，历史那条只在这些档上有值——插值出来的「今天在历史之上」是画出来的
- * 错觉，不是数据。
- */
-
-const SENTI_POOL_QS = 'ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt'
-  + '&Pageindex=0&pagesize=600';
-const SENTI_POOL_HEAD = {
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-    + '(KHTML, like Gecko) Chrome/124.0 Safari/537.36',
-  Referer: 'https://data.eastmoney.com/',
-};
-
-/* 日期在这条链上有两种写法：senti_hist.d 是 2026-11-13（带横线，跟 clock.day
-   一致），senti_base.days 是 20261113（东财池接口要的格式）。差一个横线，
-   indexOf 就永远找不到，曲线会静默变成 null。统一在入口压平。 */
-const flatDay = (d) => String(d || '').replace(/-/g, '');
-
-async function sentiPool(kind, day) {
-  const u = 'https://push2ex.eastmoney.com/getTopic' + kind + 'Pool?' + SENTI_POOL_QS
-    + '&sort=fbt:asc&date=' + flatDay(day);
-  /* 超时给 8 秒：本地沙箱 0.1 秒，但 CF 出口到 push2ex 实测 3.5 秒（探针 §pool），
-     5 秒余量会随机截断，表现为「曲线时有时无」。 */
-  const r = await fetch(u, { headers: SENTI_POOL_HEAD, signal: AbortSignal.timeout(8000) });
-  if (!r.ok) throw new Error('pool ' + kind + ' HTTP ' + r.status);
-  const j = await r.json();
-  /* data 为 null 表示这天超出上游回溯窗口（约 14 个交易日），不是「零家涨停」。
-     两者混为一谈会让曲线画成一条贴地的直线，看起来像「今天没人封板」。 */
-  if (!j || !j.data || !Array.isArray(j.data.pool)) throw new Error('pool ' + kind + ' 无数据');
-  return j.data.pool;
-}
-
-/** 历史同刻基准（中位 / 25 分位 / 75 分位），排除 day 本身。 */
-function curveBase(at, day) {
-  const B = SENTI_BASE;
-  if (!B || !Array.isArray(B.at) || !Array.isArray(B.days)) return null;
-  const hist = [];
-  const k0 = flatDay(day);
-  for (let i = 0; i < B.days.length; i++) {
-    if (flatDay(B.days[i]) === k0) continue;   // 不能让今天给自己当基准
-    if (Array.isArray(B.touch[i])) hist.push(B.touch[i]);
-  }
-  if (hist.length < 5) return null;
-  const pick = (t) => { let j = -1; for (let k = 0; k < B.at.length; k++) if (B.at[k] <= t) j = k; return j; };
-  const med = [], lo = [], hi = [];
-  for (const t of at) {
-    const j = pick(t);
-    if (j < 0) { med.push(null); lo.push(null); hi.push(null); continue; }
-    const v = hist.map((r) => r[j]).sort((a, b) => a - b);
-    const n = v.length;
-    med.push(v[(n - 1) >> 1]);
-    lo.push(v[Math.floor((n - 1) * 0.25)]);
-    hi.push(v[Math.ceil((n - 1) * 0.75)]);
-  }
-  return { med, lo, hi, n: hist.length };
-}
-
-const hhmmssOf = (mins) => Math.floor(mins / 60) * 10000 + (mins % 60) * 100;
-
-/** 盘中实时曲线。失败一律返回 null，卡片不受影响。 */
-async function sentiCurve(day, touchNow, mins, isLive) {
-  const B = SENTI_BASE;
-  if (!B || !Array.isArray(B.at) || !B.at.length) return null;
-  const [zt, zb] = await Promise.all([sentiPool('ZT', day), sentiPool('ZB', day)]);
-  /* 合并去重：一只票不可能同时在两个池里，但上游偶发重复投递（11-04 实测
-     两池各重 4 个），不去重会把收盘值抬高。缺任何一池都不算：只有涨停池是
-     「收盘仍封住」，会漏掉当天冲高炸板的票，低估 35%（11-13 10:00 实测）。 */
-  const seen = new Set();
-  const seq = [];
-  for (const it of zt.concat(zb)) {
-    const c = it && it.c;
-    if (!c || seen.has(c) || !it.fbt) continue;
-    seen.add(c);
-    seq.push(+it.fbt);
-  }
-  seq.sort((a, b) => a - b);
-  if (seq.length < 3) return null;   // 开盘头几分钟确实可能只有一两家，那时候不画
-
-  const cumAt = (t) => {
-    let lo = 0, hi = seq.length;
-    while (lo < hi) { const m = (lo + hi) >> 1; if (seq[m] <= t) lo = m + 1; else hi = m; }
-    return lo;
-  };
-
-  /* 午休（11:31–12:59）没有成交，此刻的档就是上午收盘那一档。拿 11:35 当档位，
-     at 里就多出一个午休时间戳——横轴上那是一段空白，画出来是一根戳在 11:30 和
-     13:00 中间的竖线，看着像数据错位。 */
-  const nowT = isLive ? hhmmssOf(mins > 690 && mins < 780 ? 690 : mins) : 150000;
-  /* 收盘态用 <=：15:00 那一档本身就是终点，用 < 会把它自己排掉，曲线少了尾巴。
-     盘中用 < 则是为了不出现「此刻之后还有一个值」——那个值必然是 0 增长。 */
-  const at = [];
-  for (const t of B.at) if (isLive ? t < nowT : t <= nowT) at.push(t);
-  if (isLive && (!at.length || at[at.length - 1] < nowT)) at.push(nowT);
-  if (at.length < 3) return null;
-
-  const today = at.map((t) => cumAt(t));
-  /* 末点用现算的曾触板覆盖：行情快照是秒级的，池子接口有几十秒的刷新延迟。
-     两者差得多说明池子慢或判定口径不同（比如北交所），差多少照实带出去。 */
-  const gap = touchNow != null ? touchNow - today[today.length - 1] : 0;
-  if (touchNow != null) today[today.length - 1] = touchNow;
-
-  const base = curveBase(at, day);
-  if (!base) return null;
-
-  /* 近 15 分钟新增：历史同一档的前后差，与今日同一个窗口对比。
-     「此刻 31 家」说不出是刚加速完还是已经停下，加速度要说这件事。 */
-  const t15 = Math.max(93000, hhmmssOf(Math.max(570, mins - 15)));
-  const v15 = cumAt(nowT) - cumAt(t15);
-  let v15med = null;
-  {
-    const pk = (t) => { let j = -1; for (let k = 0; k < B.at.length; k++) if (B.at[k] <= t) j = k; return j; };
-    const j = pk(nowT);
-    if (j > 0) {
-      const ds = [];
-      const k1 = flatDay(day);
-      for (let i = 0; i < B.days.length; i++) {
-        if (flatDay(B.days[i]) === k1 || !Array.isArray(B.touch[i])) continue;
-        ds.push(B.touch[i][j] - B.touch[i][j - 1]);
-      }
-      ds.sort((a, b) => a - b);
-      if (ds.length >= 5) v15med = ds[(ds.length - 1) >> 1];
-    }
-  }
-
-  return {
-    at, today, med: base.med, lo: base.lo, hi: base.hi, n: base.n,
-    now: today[today.length - 1], v15, v15med, gap, src: 'pool',
-  };
-}
-
-/** 收盘/降级态：同一条曲线，直接取基准表里那一天的行，不碰上游。
- *
- *  touchNow 是主接口用快照算出来的曾触板家数。不传它就会出现「卡片写 62、
- *  图上写 58」——两个口径都是对的（池子收的是东财认定的涨停，快照是我们自己
- *  按整数分判的，11-13 差 4 家），但并排出现在同一张卡上就是 bug。
- *  末点一律对齐快照，其余照池子，并在 gap 里记下差多少。 */
-function sentiCurveStatic(day, touchNow) {
-  const B = SENTI_BASE;
-  if (!B || !Array.isArray(B.days)) return null;
-  const k = flatDay(day);
-  const i = B.days.findIndex((x) => flatDay(x) === k);
-  if (i < 0 || !Array.isArray(B.touch[i])) return null;
-  const row = B.touch[i];
-  const at = B.at.slice();
-  const base = curveBase(at, day);
-  if (!base) return null;
-  const today = row.slice();
-  const now = touchNow != null ? touchNow : today[today.length - 1];
-  const gap = now - today[today.length - 1];
-  today[today.length - 1] = now;
-  /* v15 用池值算，不用对齐后的末点：那 4 家是口径差，不是尾盘真的又封了 4 家，
-     拿它算增量会造出一个不存在的「尾盘偷袭」。 */
-  const n = row.length;
-  const v15 = n >= 2 ? row[n - 1] - row[n - 2] : null;
-  let v15med = null;
-  {
-    const ds = [];
-    for (let j = 0; j < B.days.length; j++) {
-      if (flatDay(B.days[j]) === k || !Array.isArray(B.touch[j])) continue;
-      ds.push(B.touch[j][n - 1] - B.touch[j][n - 2]);
-    }
-    ds.sort((a2, b2) => a2 - b2);
-    if (ds.length >= 5) v15med = ds[(ds.length - 1) >> 1];
-  }
-  return {
-    at, today, med: base.med, lo: base.lo, hi: base.hi, n: base.n,
-    now, v15, v15med, gap, src: 'hist',
-  };
-}
-
-/** 规则式状态判定。不用 0-100 加权分：各项的时间偏方向不一致（封板率 3 天
- *  偏高 1 天偏低），一组固定权重不可能同时标定盘中与收盘。
- *  按顺序匹配，第一条命中即生效，并把触发依据原样带出去——状态灯点开就能看到
- *  「为什么是退潮」，而不是一个说不清来源的分数。
- *  入参全是 0..1 比例；任何一项缺失就让判定降级，绝不拿 0 冒充。 */
-/** 近 20 个交易日的红盘率轨迹，给卡片底部那条迷你折线用。
- *  单个数字只能回答「今天有多冷」，回答不了「冷到哪一步了」——连续 15 天
- *  30% 和刚从 70% 掉到 30% 是完全不同的处境。序列只有 20 个数，忽略不计成本。
- *  今天的点：历史表里已经有今天就不再补，否则（收盘后管线还没跑）追加一个。 */
-function sentiTrail(H, agg) {
-  if (!H || !H.d || !H.d.length) return null;
-  const n = Math.min(20, H.d.length);
-  const i0 = H.d.length - n;
-  const out = {
-    d: H.d.slice(i0),
-    red: H.red.slice(i0).map((x) => +(x / 10).toFixed(1)),
-    last: H.d[H.d.length - 1],
-  };
-  if (agg && agg.prem && agg.day && agg.day !== out.last) {
-    out.d = out.d.concat([agg.day]);
-    out.red = out.red.concat([+(agg.prem.red * 100).toFixed(1)]);
-  }
-  return out;
-}
-
-/** 历史分位：v 在近 250 天同类序列里的位置（0–100，越低越冷）。
- *  绝对阈值（红盘 45%、大面 15%）是拍出来的，换一年中枢漂移就不一定合适；
- *  分位回答的是「今天在历史上排第几冷」，这个不随中枢漂移。样本不足 60 天
- *  或 v 缺失一律返回 null——宁可不显示，也不给一个假分位。 */
-function histPct(arr, v) {
-  if (!Array.isArray(arr) || arr.length < 60 || v == null || !(v === v)) return null;
-  let c = 0;
-  for (let i = 0; i < arr.length; i++) if (arr[i] <= v) c++;
-  return Math.round(c / arr.length * 100);
-}
-
-/** 三个 A/B 类指标的 250 天分位。prem 用 aggSenti 的口径（红盘/大面是 0–1 小数）。 */
-function histPcts(H, prem) {
-  if (!H || !H.d || !prem || !(prem.n > 0)) return null;
-  const reds = H.red.map((x) => x / 1000);
-  const bigs = H.big.map((x) => x / 1000);
-  /* 晋级率的分母是「昨日涨停池大小」。普涨日之后池子可能只剩两三只，
-     1/3 = 33% 这种数字会把分位分布整个拽歪，所以按样本 ≥10 只过滤。 */
-  const proms = [];
-  for (let i = 0; i < H.pn.length; i++) if (H.pn[i] >= 10) proms.push(H.promo[i] / H.pn[i]);
-  return {
-    red: histPct(reds, prem.red),
-    big: histPct(bigs, prem.big),
-    promo: histPct(proms, prem.promo / prem.n),
-    n: proms.length,
-  };
-}
-
-function sentiState(o) {
-  const why = [];
-  if (!o.prem) return { state: null, why: ['昨日涨停池样本不足，无法判定'] };
-  const red = o.prem.red, big = o.prem.big;
-  /* 昨日跌停池样本小于 10 只时不用它判档：5 只里 1 只继续跌停就是 20%，
-     噪声大到能左右状态灯。样本不足就当没有这个条件。 */
-  const still = (o.yprem && o.yprem.n >= 10) ? o.yprem.still : null;
-  const pc = (x) => Math.round(x * 100) + '%';
-
-  /* 跌停家数**不**作为独立触发条件。它是盘中系统性偏低的量（11-13 到 09:35
-     才 2 家、收盘 39 家），拿它一票否决会让收盘的常态（近 15 天有 4 天 > 20 家）
-     天天变成「冰点」。它只作为 why 里的一条补充证据，状态仍由 A 类定。 */
-  if (red < 0.30 && (big >= 0.30 || (still != null && still >= 0.60))) {
-    if (red < 0.30) why.push('昨涨停今日红盘 ' + pc(red) + ' < 30%');
-    if (big >= 0.30) why.push('大面 ' + pc(big) + ' ≥ 30%');
-    if (still != null && still >= 0.60) why.push('昨跌停仍跌停 ' + pc(still) + ' ≥ 60%');
-    if (o.dt >= 20) why.push('跌停 ' + o.dt + ' 家');
-    return { state: '冰点', why };
-  }
-  const mxBreak = o.yMx > 0 && o.ladder && o.ladder.mx < o.yMx;
-  if (red < 0.45 && (big >= 0.15 || mxBreak)) {
-    why.push('昨涨停今日红盘 ' + pc(red) + ' < 45%');
-    if (big >= 0.15) why.push('大面 ' + pc(big) + ' ≥ 15%');
-    if (mxBreak) why.push('最高板 ' + o.yMx + ' → ' + o.ladder.mx + '，断板');
-    if (o.dt >= 20) why.push('跌停 ' + o.dt + ' 家（偏多）');
-    return { state: '退潮', why };
-  }
-  if (red >= 0.65 && big < 0.05 && o.prem.promo >= o.yPromo) {
-    why.push('昨涨停今日红盘 ' + pc(red) + ' ≥ 65%');
-    why.push('大面 ' + pc(big) + ' < 5%');
-    why.push('晋级 ' + o.prem.promo + ' 家 ≥ 昨日 ' + o.yPromo + ' 家');
-    return { state: '发酵', why };
-  }
-  if (red >= 0.55 && big < 0.10) {
-    why.push('昨涨停今日红盘 ' + pc(red) + ' ≥ 55%');
-    why.push('大面 ' + pc(big) + ' < 10%');
-    return { state: '修复', why };
-  }
-  why.push('红盘 ' + pc(red) + '、大面 ' + pc(big) + '，不满足任何档位的阈值');
-  if (o.dt >= 20) why.push('跌停 ' + o.dt + ' 家（偏多，但涨跌停家数盘中不可比，不单独定档）');
-  return { state: '分歧', why };
-}
-
-/** 收盘态：全部读 250 天回算的最后一天，不碰上游。
- *  梯队用 zpool 里的连板数重建——senti_hist 没单独存梯队，但它存了逐只 lbc。 */
-function sentiPackClose(H, note) {
-  const i = H.d.length - 1;
-  const zt = H.zt[i], touch = H.touch[i], dt = H.dt[i];
-  const pool = H.zpool[H.d[i]] || [];
-  /* 「昨日」必须取 d[i-1] 的池，不能拿 zpool[lastDay]——收盘态时 lastDay 就是
-     今天，用它当昨日会把今天的最高板拿去和今天的最高板比，断板永远不成立。 */
-  const yPool = H.zpool[H.d[i - 1]] || [];
-  let yMx = 0, yPromo = 0;
-  for (const it of yPool) {
-    const lb = it[1] || 1;
-    if (lb > yMx) yMx = lb;
-    if (lb >= 2) yPromo++;
-  }
-  const tiers = [0, 0, 0, 0, 0, 0, 0, 0];
-  let mx = 0;
-  for (const it of pool) {
-    const lb = it[1] || 1;
-    if (lb > mx) mx = lb;
-    tiers[lb >= 8 ? 7 : lb - 1]++;
-  }
-  const pn = H.pn[i] || 0, ydn = H.ydtN[i] || 0;
-  const out = {
-    ok: true, mode: 'close', d: H.d[i], histDay: H.lastDay, snapAt: '',
-    zt, touch, zb: Math.max(0, touch - zt), dt,
-    seal: touch > 0 ? +(zt / touch).toFixed(3) : null,
-    ladder: { t: tiers, mx },
-    /* form（一字/T字/换手）、zbHold（炸而未崩）、ind（涨停行业分布）只存在于
-       现算路径：senti_hist 是为 250 天回算写的紧凑格式，没存最低价和开盘价，
-       重建不出来。这里明确给 null 而不是给 0，前端据此隐藏那几格。 */
-    form: null, zbHold: null, ind: null, indTop3: null,
-    prem: pn ? {
-      n: pn,
-      red: +(H.red[i] / 10).toFixed(1),
-      big: +(H.big[i] / 10).toFixed(1),
-      mid: +(H.mid[i] / 100).toFixed(2),
-      promo: H.promo[i], touchN: H.touchN[i],
-      promoRate: pn ? +(H.promo[i] / pn * 100).toFixed(1) : null,
-      lb: null,
-    } : null,
-    yprem: ydn ? {
-      n: ydn,
-      red: +(H.ydtRed[i] / 10).toFixed(1),
-      still: +(H.ydtStill[i] / 10).toFixed(1),
-    } : null,
-    yMx, yPromo,
-    pct: pn ? histPcts(H, {
-      n: pn, red: H.red[i] / 1000, big: H.big[i] / 1000, promo: H.promo[i],
-    }) : null,
-    trail: sentiTrail(H, null),
-    /* 降级路径也尽量给曲线：基准表里就有那一天整条曾触板序列，不查上游。
-       缺了它卡片会少一半信息，而这份数据是静态的、不会失败。 */
-    curve: sentiCurveStatic(H.d[i], touch),
-    ref: null, src: 'hist',
-  };
-  // 收盘态没有同刻可对标的东西（它自己就是收盘），ref 一律 null
-  const st = sentiState({
-    prem: pn ? { red: H.red[i] / 1000, big: H.big[i] / 1000, promo: H.promo[i] } : null,
-    yprem: ydn ? { still: H.ydtStill[i] / 1000 } : null,
-    dt, ladder: out.ladder, yMx, yPromo,
-  });
-  out.state = st.state; out.why = st.why;
-  if (note) out.note = String(note).slice(0, 200);
-  return out;
-}
-
-/* ---------------------------------------------------------------- 情绪清单的板块
-   三张名单（涨停/炸板/跌停）在 worker 里是拿全 A 快照按涨幅判出来的，新浪那份
-   报价只有价格和成交，没有板块归属。所以：
-     行业 —— 走本地的 EM2016 三级映射（MKT_IND_OF），零请求、比东财池子自带的
-              hybk 更细（「专用计算机设备」而不是截断的「计算机设」）；
-     概念 —— 东财概念接口只能一只一只问，盘中 124 只必然超出子请求上限，所以
-              收盘后由 pipeline/gen_concept_map.mjs 批量算好落成 stk_concept.json
-              （最近 5 个交易日上过榜的票，约 300 只 / 10KB），这里只做 join。
-   表里没有的票（当天新上榜）现场补查，最多 30 只：全市场报价占 8 个子请求
-   （MKT_BATCH=700，5223 只分 8 批），免费版上限 50，剩 42 够用。实测冷启动
-   1 秒内补齐，命中边缘缓存后 6ms；58 只清单里首板票约 25 只，不补的话
-   「概念」一半是空的，一张表看着像坏了。
-   查失败一律留空数组，前端显示「—」，绝不猜。 */
-let _cmAt = 0, _cmVal = null;
-async function conceptMap(env) {
-  if (_cmVal && Date.now() - _cmAt < 600000) return _cmVal;
-  let v = { m: {}, d: '' };
-  try {
-    const a = await readAsset(env, 'stk_concept.json');
-    if (a) {
-      const j = JSON.parse(await a.text());
-      v = { m: (j && j.m) || {}, d: (j && j.d) || '' };
-    }
-  } catch (e) {
-    /* 取不到就退回上次的内存副本；一次都没成功过就返回空表，清单照出，只是没有概念 */
-    v = _cmVal || { m: {}, d: '' };
-  }
-  _cmVal = v;
-  _cmAt = Date.now();
-  return v;
-}
-
-const _cnMemo = new Map();          // code -> [概念]，isolate 内存，进程内有效
-async function fetchConceptLive(code) {
-  if (_cnMemo.has(code)) return _cnMemo.get(code);
-  const url = 'https://datacenter.eastmoney.com/securities/api/data/v1/get'
-    + '?reportName=RPT_F10_CORETHEME_BOARDTYPE'
-    + '&columns=SECURITY_CODE,BOARD_NAME,IS_PRECISE'
-    + '&filter=' + encodeURIComponent('(SECURITY_CODE="' + code + '")')
-    + '&pageNumber=1&pageSize=60&source=HSF10&client=PC';
-  /* 东财这个接口单只 40~200ms，12 个并发 280ms；偶尔会挑一两个返回非 200。
-     重试一次就够——连续两次都失败，说明是限流而不是抖动，留空下次再说。 */
-  for (let tryN = 0; tryN < 2; tryN++) {
-    try {
-      const r = await fetch(url, {
-        headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://emweb.securities.eastmoney.com/' },
-        signal: AbortSignal.timeout(3000),
-      });
-      if (!r.ok) continue;
-      const j = await r.json();
-      const out = [];
-      /* IS_PRECISE=1 才留：东财每只票挂 18~25 个板块，一半是「融资融券 / 沪股通 /
-         浙江板块 / 2026中报预增」，不剔就把真题材淹了。剔完按接口顺序取前 3。 */
-      for (const x of (j && j.result && j.result.data) || []) {
-        if (String(x.IS_PRECISE) !== '1') continue;
-        const nm = String(x.BOARD_NAME || '').trim();
-        if (nm && !out.includes(nm)) out.push(nm);
-        if (out.length >= 3) break;
-      }
-      /* 只有真拿到 200 才进缓存：把超时/限流的结果写进去，这只票在 isolate
-         生命周期内就永远是空的了，而 isolate 可能活很久。 */
-      _cnMemo.set(code, out);
-      return out;
-    } catch (e) { /* 下一轮 */ }
-  }
-  return [];
-}
-
-/** 给清单每行补 hy（行业）与 cn（概念）。只处理已经切片过的行，别对 5000 只跑。 */
-async function attachSectors(env, arr, limit) {
-  if (!arr || !arr.length) return arr;
-  const cm = await conceptMap(env);
-  const miss = [];
-  for (const x of arr) {
-    const ix = MKT_IND_OF[x.c];
-    x.hy = ix == null ? '' : (MKT_IND_NAMES[ix] || '');
-    const cn = cm.m[x.c];
-    if (cn && cn.length) x.cn = cn;
-    else if (miss.length < limit) miss.push(x);
-  }
-  /* 分批并发，每批 8 个：一次性打 20 个并发，东财会挑几个返回非 200，
-     实测 58 只清单里 6 只因此落空。三批串起来总耗时仍在 1 秒上下。 */
-  const want = miss.slice(0, limit);
-  for (let i = 0; i < want.length; i += 12) {
-    await Promise.all(want.slice(i, i + 12).map(async (x) => {
-      x.cn = (await fetchConceptLive(x.c)) || [];
-    }));
-  }
-  return arr;
-}
-
-async function serveSenti(env, ctx, url) {
-  const clock = mktClock();
-  const H = await sentiHist(env);
-  if (!H) return json({ ok: false, code: 'NO_SENTI', error: '情绪历史还没有生成' }, 60);
-
-  const listKind = (url && url.searchParams.get('list') || '').trim();
-  const histIdx = H.d.length - 1;
-
-  /* 「昨日」是哪一天，得分两种情形取，差一天就全错：
-       live（交易时段）   H.lastDay 就是上一交易日，直接用它
-       收盘 / 休市        今天的数据就是 H.d[histIdx]，昨日要往前挪一天
-     判据用 phase 与 lastDay 两个条件而不是只看 phase：15:05–20:00 这段
-     phase 还是 settle，但历史表可能已经跑到今天了。 */
-  const dataIsHist = clock.phase === 'closed' || H.lastDay === clock.day;
-  const yDay = dataIsHist ? H.d[histIdx - 1] : H.lastDay;
-  const yPool = H.zpool[yDay] || [];
-  let yMx = 0, yPromo = 0;
-  for (const it of yPool) {
-    const lb = it[1] || 1;
-    if (lb > yMx) yMx = lb;
-    if (lb >= 2) yPromo++;
-  }
-  const ydtPool = H.dpool[yDay] || [];
-
-  /* 收盘态也现算一次，不再直接读静态日档。
-     静态日档（sentiPackClose）只有家数、承接、梯队——一字板要最低价、开盘价，
-     行业分布和板数分层要逐只行业归属，senti_hist 那份 250 天的紧凑格式存不下
-     这些，于是收盘后和盘中看到的是两张信息量不同的卡片，同一块面板两套读法。
-     现算失败会自己掉回 sentiPackClose（下面 !agg 那条），所以「上游挂了也能
-     出数」这条没丢；120 秒边缘缓存兜住周末反复打开的成本。 */
-
-  const cache = await getCache();
-  // 收盘态的名单按「哪一天的名单」缓存，否则周末两天会互相覆盖
-  const cacheDay = dataIsHist ? H.lastDay : clock.day;
-  const key = new Request('https://etf-board.internal/senti/v1/'
-    + cacheDay + (listKind ? '/' + listKind : ''), { method: 'GET' });
-  /* fresh=1：绕过内部 Cache API 直连上游。缓存 key 是固定的内部 URL，跟请求的
-     query 无关，所以界面上「重算」加个时间戳是骗自己的——必须显式让开。 */
-  const fresh = !!(url && url.searchParams.get('fresh'));
-  if (cache && !fresh) {
-    try { const hit = await cache.match(key); if (hit) return hit; } catch (e) { /* 忽略 */ }
-  }
-
-  let agg = null, err = '';
-  try {
-    const got = await aAllMemo();
-    const pr = sentiProbe(got.rows, H);
-    /* 收盘态不做探针：探针比的是「池内票今天的昨收 vs 历史表最后一天的收盘」，
-       这个等式只在盘中成立。周六打开页面时，行情本身就是 11-13 收盘价、
-       昨收是 11-12，自然 0 命中——那不是历史过期，是问错了问题。
-       收盘态的「昨日池」已经按 d[N-2] 取好了，直接信它。 */
-    if (dataIsHist || pr.ok) {
-      agg = aggSenti(got.rows, new Map(yPool), new Set(ydtPool), !!listKind, !dataIsHist);
-    } else {
-      /* 历史表不是上一交易日 → 承接/梯队/晋级整块降级，但家数和封板率照出。
-         这一条宁可显示「—」也不能猜：拿两周前的池算今日承接，得到的是一个
-         看起来很正常的假数字。 */
-      agg = aggSenti(got.rows, null, null, !!listKind, !dataIsHist);
-      err = '历史表停在 ' + H.lastDay + '（探针命中 ' + pr.hit + '/' + pr.n
-        + '），承接指标已降级';
-    }
-    /* 数据归属允许两种：今天的实时行情，或历史表最后一天（收盘后再点名单）。
-       其余一律作废——否则周六点名单会拿周五的行情冒充今天。 */
-    if (agg && agg.day !== clock.day && agg.day !== H.lastDay) {
-      err = '数据归属 ' + agg.day + '，既不是今天也不是历史表最后一天';
-      agg = null;
-    } else if (agg && agg.n < 1500) {
-      err = '有效成交只有 ' + agg.n + ' 只（集合竞价？）';
-      agg = null;
-    }
-  } catch (e) {
-    err = String((e && e.message) || e);
-  }
-
-  if (!agg) {
-    // 上游不给：退回静态日档，note 说明原因。绝不返回 0。
-    return json(sentiPackClose(H, err), 20);
-  }
-
-  const isLive = agg.day === clock.day;
-  // 同刻基准只对「盘中此刻」有意义；收盘态它自己就是终点，没有可比的那一刻
-  const ref = isLive ? sentiRef(clock.mins) : null;
-  /* 曲线不在这里拉池。收盘态从基准表直接读（那一天的整条序列，零上游）；
-     盘中留给 /api/senti/curve 单独取——CF 出口到 push2ex 实测 3.5 秒，
-     内联会把卡片本身也拖慢 3.5 秒，而卡片先出、曲线后补是更好的顺序。 */
-  const curve = isLive ? null : sentiCurveStatic(agg.day, agg.touch);
-  const out = {
-    ok: true, mode: isLive ? 'live' : 'close', d: agg.day,
-    snapAt: isLive ? clock.hhmm : '', histDay: H.lastDay,
-    n: agg.n, halt: agg.halt,
-    zt: agg.zt, touch: agg.touch, zb: agg.zb, dt: agg.dt,
-    seal: agg.seal == null ? null : +agg.seal.toFixed(3),
-    ladder: agg.ladder,
-    form: agg.form, zbHold: agg.zbHold,
-    ind: agg.ind, indTop3: agg.indTop3,
-    prem: agg.prem && {
-      n: agg.prem.n,
-      red: +(agg.prem.red * 100).toFixed(1),
-      big: +(agg.prem.big * 100).toFixed(1),
-      mid: agg.prem.mid,
-      promo: agg.prem.promo, touchN: agg.prem.touchN,
-      promoRate: +(agg.prem.promo / agg.prem.n * 100).toFixed(1),
-      lb: agg.prem.lb && {
-        n1: agg.prem.lb.n1, mid1: agg.prem.lb.mid1,
-        red1: agg.prem.lb.red1 == null ? null : +(agg.prem.lb.red1 * 100).toFixed(1),
-        n2: agg.prem.lb.n2, mid2: agg.prem.lb.mid2,
-        red2: agg.prem.lb.red2 == null ? null : +(agg.prem.lb.red2 * 100).toFixed(1),
-      },
-    },
-    yprem: agg.yprem && {
-      n: agg.yprem.n,
-      red: +(agg.yprem.red * 100).toFixed(1),
-      still: +(agg.yprem.still * 100).toFixed(1),
-    },
-    yMx, yPromo, ref, src: 'sina',
-    /* 三个 A/B 类指标在 250 天里的分位。注意它用的是「今天」对比「过去 250 天
-       收盘」，盘中拿收盘分布比盘中值本身有偏（盘中红盘率天然偏高，因为没走完），
-       所以前端只把它当参照，不当档位判据——档位仍由 sentiState 的绝对阈值定。 */
-    pct: histPcts(H, agg.prem),
-    trail: sentiTrail(H, agg),
-    curve,
-  };
-  if (err) out.note = err;
-
-  const st = sentiState({
-    prem: agg.prem,
-    yprem: agg.yprem,
-    dt: agg.dt, ladder: agg.ladder, yMx, yPromo,
-  });
-  out.state = st.state; out.why = st.why;
-
-  if (listKind && agg.list) {
-    const arr = (agg.list[listKind] || []).slice();
-    /* 涨停先按连板高度降序，同高度再按封单额降序：梯队是主线，封单只决定同梯队
-       里谁更硬。上一版只按封单排，一字板（封单大）会把 5 板的换手龙压到下面去。 */
-    if (listKind === 'zt') arr.sort((p, q) => (q.lb || 0) - (p.lb || 0) || q.seal - p.seal);
-    else arr.sort((p, q) => q.a - p.a);
-    /* 先切片再补板块：只会渲染前 200 行，没必要给后面的票查概念 */
-    const items = arr.slice(0, 200);
-    await attachSectors(env, items, 30);
-    out.list = { kind: listKind, items };
-    out.cd = (await conceptMap(env)).d || '';
-  }
-
-  const res = json(out, clock.phase === 'live' ? 30 : 120);
-  if (cache && !fresh && ctx && typeof ctx.waitUntil === 'function') {
-    ctx.waitUntil(cache.put(key, res.clone()).catch(() => {}));
-  }
-  return res;
-}
-
-/** 当日曲线单独一条链。跟 /api/senti 分开的理由只有一个：它要打两次 push2ex，
- *  而 CF 出口到那里的实测延迟是 3.5 秒。内联进主接口就等于让卡片本身也等 3.5 秒，
- *  而卡片上那些数字（涨停家数、封板率、承接）根本不需要池子。
- *
- *  缓存按 2 分钟分档：曲线每 15 分钟才多一档（AT 是 15 分钟粒度），唯一会变的是
- *  末尾那个「此刻」点和 v15。2 分钟足够新鲜，又能挡住同一个人反复点重算。
- *  touch= 由主接口带过来：池子回算的收盘值与快照判定的曾触板可能差几家
- *  （11-13 实测 58 vs 62，北交所和 ST 的口径差），末点必须与卡片对齐，
- *  否则图上一个 58、上面写 62，看起来像两个数据源打架。 */
-async function serveSentiCurve(env, ctx, url) {
-  const clock = mktClock();
-  const H = await sentiHist(env);
-  if (!H) return json({ ok: false, code: 'NO_SENTI', error: '情绪历史还没有生成' }, 60);
-
-  const dataIsHist = clock.phase === 'closed' || H.lastDay === clock.day;
-  const day = dataIsHist ? H.lastDay : clock.day;
-  const touchQ = +url.searchParams.get('touch');
-  const touch = touchQ > 0 ? touchQ : null;
-
-  const cache = await getCache();
-  const slot = Math.floor(clock.mins / 2) * 2;
-  const key = new Request('https://etf-board.internal/senti/curve/v2/'
-    + flatDay(day) + '/' + slot + '/' + (touch || 0), { method: 'GET' });
-  if (cache) { try { const hit = await cache.match(key); if (hit) return hit; } catch (e) { /* 忽略 */ } }
-
-  let curve = null, err = '';
-  try {
-    curve = await sentiCurve(day, touch, clock.mins, !dataIsHist);
-  } catch (e) {
-    err = String((e && e.message) || e);
-    curve = sentiCurveStatic(day, touch);
-  }
-  if (!curve) return json({ ok: false, d: day, error: err || '曲线拿不到' }, 30);
-
-  const res = json({ ok: true, d: day, curve }, clock.phase === 'live' ? 120 : 600);
-  if (cache && ctx && typeof ctx.waitUntil === 'function') {
-    ctx.waitUntil(cache.put(key, res.clone()).catch(() => {}));
-  }
-  return res;
-}
-
-/** 盘中这条链唯一的诊断口。上线后先打 ?t=raw：它会顺带跑一遍聚合并计时， *  一次就能回答三个问题——CF 出口能不能连 push2delay、pz=6000 是否被接受、
- *  5200 只的聚合吃多少 CPU。 */
-async function serveMktProbe(url, env) {
-  const t = url.searchParams.get('t') || 'raw';
-  const clock = mktClock();
-
-  if (t === 'kv') {
-    let snap = null;
-    try {
-      if (env && env.WATCH) snap = JSON.parse((await env.WATCH.get(MKT_LIVE_KEY)) || 'null');
-    } catch (e) { /* 忽略 */ }
-    return json({ ok: true, t, clock, snap });
-  }
-
-  /* 摸清 clist 到底能一次要多少：线上两个域都回 502，得知道是 pz 太大还是
-     这个 fs（全市场四段）本身被拒。单板块 + 递增 pz 是最小成本的切分。 */
-  if (t === 'matrix') {
-    const one = async (host, fs, pz) => {
-      const t0 = Date.now();
-      try {
-        const a = await mktClist(host, fs, pz);
-        return { host, fs: fs.length > 20 ? 'ALL' : fs, pz, rows: a.rows.length,
-          total: a.total, ms: Date.now() - t0 };
-      } catch (e) {
-        return { host, fs: fs.length > 20 ? 'ALL' : fs, pz, error: String((e && e.message) || e).slice(0, 60),
-          ms: Date.now() - t0 };
-      }
-    };
-    const out = [];
-    for (const pz of [100, 500, 1000, 3000, 6000]) out.push(await one('push2delay', 'm:1+t:2', pz));
-    out.push(await one('push2delay', MKT_FS_ALL, 100));
-    out.push(await one('push2', 'm:1+t:2', 1000));
-    return json({ ok: true, t, clock, list: out });
-  }
-
-  /* clist 的 pz 被硬卡在 100（matrix 实测 pz=6000 也只回 100，而且直接 502）。
-     5564 只按 100 翻页要 56 个子请求，免费版 50 就爆了。ulist 一次能带一批
-     secid，代码表本来就在 MKT_IND_OF 里——看一批能塞多少只。 */
-  if (t === 'ulist') {
-    const n = +(url.searchParams.get('n') || 500);
-    const codes = Object.keys(MKT_IND_OF).slice(0, n);
-    const secids = codes.map((c) => (c[0] === '6' ? '1.' : '0.') + c);
-    const t0 = Date.now();
-    try {
-      const rows = await emUlist(secids, 'f12,f3,f6,f124', 9000);
-      const t1 = Date.now();
-      const agg = aggLive(rows);
-      return json({ ok: true, t, n, got: rows.length, ms: t1 - t0,
-        urlLen: secids.join(',').length, dayMatch: !!(agg && agg.day === clock.day),
-        agg: agg && { day: agg.day, c: +agg.c.toFixed(2), b: +agg.b.toFixed(2),
-          n: agg.n, amt: agg.amt, top3: agg.top3 } });
-    } catch (e) {
-      return json({ ok: false, t, n, error: String((e && e.message) || e).slice(0, 120),
-        ms: Date.now() - t0 });
-    }
-  }
-
-  /* 只打 push2delay、不重试、单次计时：上面那次 500 只要 11.6 秒，
-     得知道是上游本身慢，还是 emUlist 先试 push2 白等了两轮 8 秒超时。 */
-  if (t === 'ulist2') {
-    const out = [];
-    for (const n of [300, 500, 600, 800]) {
-      const codes = Object.keys(MKT_IND_OF).slice(0, n);
-      const q = codes.map((c) => (c[0] === '6' ? '1.' : '0.') + c).join(',');
-      const t0 = Date.now();
-      try {
-        const r = await fetch('https://push2delay.eastmoney.com/api/qt/ulist.np/get'
-          + '?fltt=2&invt=2&fields=f12,f3,f6,f124&secids=' + q, {
-          headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-          signal: AbortSignal.timeout(9000),
-        });
-        const j = await r.json();
-        const d = (j && j.data && j.data.diff) || [];
-        const arr = Array.isArray(d) ? d : Object.values(d);
-        out.push({ n, urlLen: q.length, status: r.status, got: arr.length, ms: Date.now() - t0 });
-      } catch (e) {
-        out.push({ n, urlLen: q.length, error: String((e && e.message) || e).slice(0, 60), ms: Date.now() - t0 });
-      }
-    }
-    return json({ ok: true, t, clock, list: out });
-  }
-
-  /* 把 serveMkt 的前半段拆开逐步计时：线上 /api/mkt 一直落 close，
-     而 raw 探针同样的 fetchAAll 是通的，差别只在前面多读了一次 mktBase。 */
-  if (t === 'live') {
-    const out = {};
-    const t0 = Date.now();
-    const base = await mktBase(env);
-    out.baseMs = Date.now() - t0;
-    out.baseDay = base && base.d.length ? base.d[base.d.length - 1] : '';
-    const t1 = Date.now();
-    try {
-      const got = await fetchAAll();
-      out.fetchMs = Date.now() - t1;
-      out.rows = got.rows.length;
-      const agg = aggLive(got.rows);
-      out.agg = agg && { day: agg.day, c: +agg.c.toFixed(2), b: +agg.b.toFixed(2),
-        n: agg.n, amt: agg.amt };
-      out.dayMatch = !!(agg && agg.day === clock.day);
-      out.live = !!(agg && agg.day === clock.day && agg.n >= 1500);
-    } catch (e) {
-      out.fetchMs = Date.now() - t1;
-      out.error = String((e && e.message) || e);
-      out.tried = e.tried || null;
-    }
-    return json({ ok: true, t, clock, ...out });
-  }
-
-  /* 东财 ulist 连打会被限流（第 1 组三次全 502）。新浪 hq 批量是老接口，
-     一次能带七八百只、返回纯文本，全网行情软件都在用，限流宽得多。
-     只需 昨收/现价/成交额/日期 四个位置，中文名乱码无所谓（GBK 双字节
-     不会落在 0x2C 逗号和 0x22 引号上，分隔符安全）。 */
-  if (t === 'sina') {
-    const n = +(url.searchParams.get('n') || 700);
-    const codes = Object.keys(MKT_IND_OF).slice(0, n);
-    const q = codes.map((c) => (c[0] === '6' ? 'sh' : 'sz') + c).join(',');
-    const t0 = Date.now();
-    try {
-      const r = await fetch('https://hq.sinajs.cn/list=' + q, {
-        headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn' },
-        signal: AbortSignal.timeout(8000),
-      });
-      const buf = await r.arrayBuffer();
-      const t1 = Date.now();
-      const txt = new TextDecoder('utf-8').decode(buf);
-      let cnt = 0, amt = 0, first = '';
-      const re = /hq_str_(?:sh|sz)(\d{6})="([^"]*)"/g;
-      let m;
-      while ((m = re.exec(txt))) {
-        const f = m[2].split(',');
-        if (f.length < 32) continue;
-        if (!first && /^\d{4}-\d{2}-\d{2}$/.test(f[30])) first = f[30];
-        cnt++;
-        amt += +f[9] || 0;
-      }
-      return json({ ok: true, t, n, urlLen: ('https://hq.sinajs.cn/list=' + q).length,
-        status: r.status, bytes: buf.byteLength, lines: cnt, day: first,
-        amt: Math.round(amt / 1e8), fetchMs: t1 - t0, parseMs: Date.now() - t1 });
-    } catch (e) {
-      return json({ ok: false, t, n, error: String((e && e.message) || e).slice(0, 100),
-        ms: Date.now() - t0 });
-    }
-  }
-
-  if (t === 'clist') {
-    const fs = url.searchParams.get('fs') || MKT_FS_ALL;
-    const pz = +(url.searchParams.get('pz') || 6000);
-    const host = url.searchParams.get('host') || 'push2delay';
-    const t0 = Date.now();
-    try {
-      const a = await mktClist(host, fs, pz);
-      const t1 = Date.now();
-      const agg = aggLive(a.rows);
-      return json({ ok: true, t, host, fs, pz, rows: a.rows.length, total: a.total,
-        fetchMs: t1 - t0, aggMs: Date.now() - t1,
-        dayMatch: !!(agg && agg.day === clock.day),
-        agg: agg && { day: agg.day, c: +agg.c.toFixed(2), b: +agg.b.toFixed(2),
-          n: agg.n, amt: agg.amt, top3: agg.top3 } });
-    } catch (e) {
-      return json({ ok: false, t, host, fs, pz, error: String((e && e.message) || e).slice(0, 120),
-        ms: Date.now() - t0 });
-    }
-  }
-
-  if (t === 'agg') {
-    const now = Math.floor(Date.now() / 1000);
-    const fixture = [
-      { f12: '600519', f3: 1.2, f6: 8.0e9, f124: now },
-      { f12: '300750', f3: -2.5, f6: 4.0e9, f124: now },
-      { f12: '000001', f3: 0, f6: 1.0e9, f124: now },
-      { f12: '601318', f3: '-', f6: 0, f124: now - 86400 * 30 },   // 停牌样本
-      { f12: '999999', f3: 3.0, f6: 2.0e9, f124: now },            // 映射里没有的代码
-    ];
-    const agg = aggLive(fixture);
-    return json({ ok: true, t, clock, fixture: fixture.length, agg });
-  }
-
-  /* 情绪判定的离线单测：7 只固定样本，把「哪种情形该判涨停」钉死。
-     这几条是最容易错的地方——主板 ST 是 5% 而创业板 ST 仍是 20%、5% 涨幅的
-     普通票不是涨停、停牌股不能算跌停、炸板不算涨停但要算曾触板。
-     改 sentiRate 或判定顺序时先看这里有没有变红。 */
-  if (t === 'senti') {
-    const now = Math.floor(Date.now() / 1000);
-    const mk = (code, prev, last, high, pct, st, extra) => ({
-      f12: code, f2: last, f18: prev, f15: high, f3: pct, f6: 1e8,
-      f124: now, b1: last, b1v: 1e6, a1: 0, st: st ? 1 : 0, ...extra,
-    });
-    const fixture = [
-      mk('600000', 10.00, 11.00, 11.00, 10.0, 0),                       // 10cm 涨停
-      mk('300001', 10.00, 12.00, 12.00, 20.0, 0),                       // 20cm 涨停
-      mk('600001', 10.00, 10.50, 10.50, 5.0, 1),                        // 主板 ST 5% 涨停
-      mk('600002', 10.00, 10.50, 10.60, 5.0, 0, { a1: 10.51, b1: 10.49 }), // 5% 坑股：不该判涨停
-      mk('600003', 10.00, 10.30, 11.00, 3.0, 0, { a1: 10.29, b1: 10.28 }), // 炸板：触板未封
-      mk('600004', 10.00, 0, 0, 0, 0, { f6: 0, f2: 0, a1: 0, b1: 0 }),   // 停牌：不能算跌停
-      mk('300002', 10.00, 10.50, 10.60, 5.0, 1, { a1: 10.51, b1: 10.49 }), // 创业 ST 仍 20%，+5% 不涨停
-    ];
-    const yzt = new Map([['600000', 1], ['600002', 2]]);
-    const agg = aggSenti(fixture, yzt, new Set(), true, true);
-    const want = { zt: 3, zb: 1, dt: 0, n: 6, halt: 1, diag: 0 };
-    const bad = Object.keys(want).filter((k) => agg[k] !== want[k])
-      .map((k) => k + ': ' + agg[k] + ' ≠ ' + want[k]);
-    if (agg.prem && agg.prem.n !== 2) bad.push('prem.n: ' + agg.prem.n + ' ≠ 2');
-    return json({ ok: !bad.length, t, clock, want, got: {
-      zt: agg.zt, zb: agg.zb, dt: agg.dt, n: agg.n, halt: agg.halt, diag: agg.diag,
-      seal: agg.seal, ladder: agg.ladder, prem: agg.prem,
-    }, bad });
-  }
-
-  /* 真实数据的情绪聚合：与 /api/senti 同一路径，但不吃缓存、不走 memo，
-     用来量 aggSenti 到底吃多少 CPU（免费版 10ms，超过 3ms 就要拆请求）。 */
-  if (t === 'sentiraw') {
-    const H = await sentiHist(env);
-    if (!H) return json({ ok: false, t, error: '情绪历史还没有生成' });
-    const yPool = H.zpool[H.lastDay] || [];
-    const ydtPool = H.dpool[H.lastDay] || [];
-    const t1 = Date.now();
-    try {
-      const got = await aAllMemo();
-      const t2 = Date.now();
-      const pr = sentiProbe(got.rows, H);
-      const agg = aggSenti(got.rows, pr.ok ? new Map(yPool) : null,
-        pr.ok ? new Set(ydtPool) : null, true,
-        !(clock.phase === 'closed' || clock.day === H.lastDay));
-      return json({ ok: true, t, clock, histDay: H.lastDay,
-        probe: pr, rows: got.rows.length, fetchMs: t2 - t1,
-        aggMs: Date.now() - t2, ref: sentiRef(clock.mins),
-        agg: agg && { day: agg.day, n: agg.n, halt: agg.halt, zt: agg.zt,
-          touch: agg.touch, zb: agg.zb, dt: agg.dt, diag: agg.diag,
-          seal: agg.seal, ladder: agg.ladder, prem: agg.prem, yprem: agg.yprem },
-      });
-    } catch (e) {
-      return json({ ok: false, t, clock, error: String((e && e.message) || e),
-        tried: e.tried || null, ms: Date.now() - t1 });
-    }
-  }
-
-  /* 东财两个池从 CF 出口是否可达、盘中是否实时，只有真打一次才知道：
-     push2ex 与 push2 是两个域名，前者在 worker 里一直没被调用过。 */
-  if (t === 'pool') {
-    const day = url.searchParams.get('day') || '';
-    const H = await sentiHist(env);
-    const d = day || (H && H.lastDay) || '';
-    const t0 = Date.now();
-    try {
-      const [zt, zb] = await Promise.all([sentiPool('ZT', d), sentiPool('ZB', d)]);
-      const t1 = Date.now();
-      const fbts = zt.concat(zb).map((x) => +x.fbt).filter((x) => x > 0).sort((a, b) => a - b);
-      const cum = (x) => { let c = 0; while (c < fbts.length && fbts[c] <= x) c++; return c; };
-      /* mins= 用来在非交易时段演练盘中分支：at 会被截断到那个时刻并追加
-         「此刻」点，这是收盘状态下唯一能验到 live 路径的办法。 */
-      const mq = +url.searchParams.get('mins') || 0;
-      const isLive = mq > 0 || (clock.phase === 'live' && d === clock.day);
-      let cv = null;
-      try { cv = await sentiCurve(d, null, mq || clock.mins, isLive); } catch (e) {
-        cv = { error: String((e && e.message) || e) };
-      }
-      return json({ ok: true, t, clock, day: d, fetchMs: t1 - t0,
-        ztN: zt.length, zbN: zb.length, sample: zt[0] || null, sampleZb: zb[0] || null,
-        cum: { a935: cum(93500), b1000: cum(100000), c1130: cum(113000), d1500: cum(150000) },
-        curve: cv && (cv.error ? cv : { at: cv.at, today: cv.today, med: cv.med,
-          n: cv.n, now: cv.now, v15: cv.v15, v15med: cv.v15med, src: cv.src }),
-      });
-    } catch (e) {
-      return json({ ok: false, t, day: d, error: String((e && e.message) || e),
-        ms: Date.now() - t0 });
-    }
-  }
-
-  const t0 = Date.now();
-  try {
-    const got = await fetchAAll();
-    const t1 = Date.now();
-    const agg = aggLive(got.rows);
-    return json({ ok: true, t, clock, ver: MKT_CVER, rows: got.rows.length, tried: got.tried,
-      fetchMs: t1 - t0, aggMs: Date.now() - t1,
-      dayMatch: !!(agg && agg.day === clock.day),
-      agg: agg && { day: agg.day, c: +agg.c.toFixed(2), b: +agg.b.toFixed(2),
-        n: agg.n, amt: agg.amt, top3: agg.top3 } });
-  } catch (e) {
-    return json({ ok: false, t, clock, ver: MKT_CVER, error: String((e && e.message) || e),
-      tried: e.tried || null, ms: Date.now() - t0 });
-  }
-}
-
-async function serveEvents(env, ctx) {
-  if (!histSource(env)) {
-    return json({ ok: false, code: 'NO_SOURCE', error: '未配置历史数据源' });
-  }
-  // 走 getCache() 而不是直接取 caches.default：Node/容器里根本没有 caches 这个全局，
-  // 硬引用会让整个接口 500（沙箱版实测踩过）。没有缓存层时退化为每次读源文件。
-  const cache = await getCache();
-  const key = new Request('https://etf-board.internal/events/v1', { method: 'GET' });
-  if (cache) {
-    try {
-      const hit = await cache.match(key);
-      if (hit) return hit;
-    } catch (e) { /* 缓存读失败不影响主流程 */ }
-  }
-
-  try {
-    const a = await readAsset(env, 'hist/events.json');
-    if (!a) return json({ ok: false, code: 'NOT_FOUND', error: '还没有异动快照' });
-    const txt = await a.text();
-    const res = new Response(txt, {
-      headers: {
-        ...CORS,
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'public, max-age=1800',
-      },
-    });
-    if (cache && ctx && typeof ctx.waitUntil === 'function') {
-      try { ctx.waitUntil(cache.put(key, res.clone())); } catch (e) { /* 忽略 */ }
-    }
-    return res;
-  } catch (e) {
-    return json({ ok: false, code: 'FETCH_ERR', error: String(e.message || e) });
-  }
-}
-
-// ---------------------------------------------------------------- 日内分时
-/**
- * 分时走新浪 minline：一次一天，含价格 / 均价 / 分钟量，约 14KB。
- *
- * 为什么不用东财 trends2（更「正宗」的行情接口）：实测裸域名
- * push2his.eastmoney.com、push2.eastmoney.com 都在 TLS 握手完成后直接空回复，
- * 沙箱和 Worker 两侧表现一致；分片域名 1./60.push2his 时好时坏，几十秒内
- * 打几次就整体失灵。新浪这条与全量快照同源（probe 里 1718 只稳定返回），
- * 链路风险最低——分时是高频调用的接口，不能压在一个会抽的源上。
- *
- * 返回紧凑数组：[时刻, 价, 均价, 分钟量]。240 个点用数组比对象数组省一半字节。
- */
-/* 指数与期货：一张表同时管日线的 secid、分时的时区、以及前端用哪套交易时段。
-   mkt 决定前端横轴按几个格、几条休息带：'a' 240 格、'hk' 330、'us' 390、'ft' 不等距。
-   时区必须逐个写：东财 trends2 一律用北京时间打标签（美股 22:30 起、日经 08:00 起），
-   而三张图统一按**市场本地时间**画，所以每类标的需要知道自己该换算到哪个时区。 */
-const IDX_META = {
-  ix_ndx: { sid: '100.NDX100', tz: 'America/New_York', mkt: 'us' },
-  ix_spx: { sid: '100.SPX', tz: 'America/New_York', mkt: 'us' },
-  ix_dji: { sid: '100.DJIA', tz: 'America/New_York', mkt: 'us' },
-  ix_sox: { sid: '251.SOX', tz: 'America/New_York', mkt: 'us' },
-  ix_sh: { sid: '1.000001', tz: 'Asia/Shanghai', mkt: 'a' },
-  ix_kc50: { sid: '1.000688', tz: 'Asia/Shanghai', mkt: 'a' },
-  ix_cyb: { sid: '0.399006', tz: 'Asia/Shanghai', mkt: 'a' },
-  ix_hstech: { sid: '124.HSTECH', tz: 'Asia/Hong_Kong', mkt: 'hk' },
-  ix_n225: { sid: '100.N225', tz: 'Asia/Tokyo', mkt: 'jp' },
-  ix_ks11: { sid: '100.KS11', tz: 'Asia/Seoul', mkt: 'kr' },
-  ft_nq: { sid: '103.NQ00Y', tz: 'America/New_York', mkt: 'ft' },
-  ft_cn: { sid: '104.CN00Y', tz: 'Asia/Singapore', mkt: 'ft' },
-  ft_gc: { sid: '101.GC00Y', tz: 'America/New_York', mkt: 'ft' },
-  ft_cl: { sid: '102.CL00Y', tz: 'America/New_York', mkt: 'ft' },
-};
-
-/* 北京时间的 'YYYY-MM-DD HH:MM' → 目标时区的 'HH:MM'。
-   走 Intl 而不是固定偏移：美东夏令时那几个月差一小时，写死 -13 会整整错一小时，
-   而且错得很隐蔽——图上形状全对，只是每个刻度都偏一小时。 */
-const tzFmtCache = new Map();
-function bjToLocal(s, tz) {
-  const iso = String(s).replace(' ', 'T') + ':00+08:00';
-  const d = new Date(iso);
-  if (!(d instanceof Date) || !isFinite(d.getTime())) return '';
-  let f = tzFmtCache.get(tz);
-  if (!f) {
-    f = new Intl.DateTimeFormat('en-GB', {
-      timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: false,
-    });
-    tzFmtCache.set(tz, f);
-  }
-  const parts = f.formatToParts(d);
-  let hh = '', mm = '';
-  for (const p of parts) {
-    if (p.type === 'hour') hh = p.value;
-    else if (p.type === 'minute') mm = p.value;
-  }
-  if (hh === '24') hh = '00';
-  return (hh && mm) ? hh + ':' + mm : '';
-}
-
-/* 东财 trends2：时刻(北京), 价格, 累计量, 均价。
-   和腾讯那两份的差别是**这里自带均价**（f58），不用自己拿累计额除累计量——
-   美股指数和期货那份腾讯根本没有，所以只能走这条。 */
-async function fetchMinIdx(code) {
-  const meta = IDX_META[code];
-  const qs = new URLSearchParams({
-    secid: meta.sid,
-    ut: 'fa5fd1943c7b386f172d6893dbfba10b',
-    fields1: 'f1,f2,f3,f4,f5,f6,f7,f8',
-    fields2: 'f51,f53,f56,f58',
-    iscr: '0', ndays: '1',
-  });
-  const r = await fetch('https://push2delay.eastmoney.com/api/qt/stock/trends2/get?' + qs, {
-    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!r.ok) throw new Error('EM HTTP ' + r.status);
-  const j = await r.json();
-  const d = j && j.data;
-  const arr = d && Array.isArray(d.trends) ? d.trends : null;
-  if (!arr || !arr.length) throw new Error('MIN empty');
-
-  const pts = [];
-  let cumV = 0;
-  for (const s of arr) {
-    const a = String(s).split(',');
-    if (a.length < 2) continue;
-    const t = bjToLocal(a[0], meta.tz);
-    const p = +a[1];
-    if (!t || !isFinite(p) || p <= 0) continue;
-    const v = +a[2], avg = +a[3];
-    const dv = isFinite(v) && v > cumV ? v - cumV : 0;
-    if (isFinite(v) && v > cumV) cumV = v;
-    /* 均价那列个别标的（纳指期货、日经）是 0，前端对 avg<=0 不画线，不会掉到 0 轴 */
-    pts.push([t, p, (isFinite(avg) && avg > 0) ? avg : 0, dv]);
-  }
-  if (!pts.length) throw new Error('MIN empty');
-  /* 尾部零量的重复价：半日市收盘后上游会把收盘价一路铺满整个时段 */
-  while (pts.length > 1) {
-    const last = pts[pts.length - 1], prev = pts[pts.length - 2];
-    if (last[3] > 0 || last[1] !== prev[1]) break;
-    pts.pop();
-  }
-  /* preClose 一并带出去：指数/期货没有 /api/sq 那条快照（东财 ulist 对
-     secid 的支持不如 trends2 全），而涨跌幅基准必须有数，缺了整条线会被
-     读成「从开盘算」。趋势接口本来就返回它，白拿。 */
-  const pre = +(d.preClose || 0);
-  return { pts, pre: isFinite(pre) && pre > 0 ? pre : 0 };
-}
-
-async function fetchMin(code) {
-  if (IDX_META[code]) return fetchMinIdx(code);
-  /* 港股/美股走腾讯 minute：新浪那两条 minline 只认 A 股（hk/us 前缀直接
-     "Service not found"）。港股的 minute/query 与美股的 usMinute/query 是两个
-     路径，返回都是「时刻 价 累计量 [累计额]」，量要自己做差分。 */
-  if (/^(?:hk\d{5}|gb_)/.test(code)) return fetchMinOversea(code);
-  /* 北交所必须带 bj 前缀：不加会被下面这条规则当成深市，拼出 sz920045，
-     新浪对这个代码回的是空数组（实测 bj920045 有数据、sz920045 为空）。 */
-  const sym = /^(sh|sz|bj)\d{6}$/.test(code) ? code
-    : (code[0] === '5' || code[0] === '6' ? 'sh' : 'sz') + code;
-  const url = 'https://quotes.sina.cn/cn/api/openapi.php/CN_MinlineService.getMinlineData'
-    + '?symbol=' + sym + '&kind=min';
-  const r = await fetch(url, {
-    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
-    signal: AbortSignal.timeout(7000),
-  });
-  if (!r.ok) throw new Error('SINA HTTP ' + r.status);
-  const j = await r.json();
-  const arr = j && j.result && Array.isArray(j.result.data) ? j.result.data : null;
-  if (!arr || !arr.length) throw new Error('MIN empty');
-  const pts = [];
-  for (const x of arr) {
-    const t = String(x.m || '').slice(0, 5);
-    const p = +x.p;
-    if (t.length !== 5 || !isFinite(p) || p <= 0) continue;
-    // 09:25 是集合竞价撮合价，横轴上没有它的位置（09:30 那根已经含开盘）
-    if (t < '09:30') continue;
-    const avg = +x.avg_p;
-    const v = +x.v;
-    pts.push([t, p, isFinite(avg) && avg > 0 ? avg : 0, isFinite(v) && v > 0 ? v : 0]);
-  }
-  if (!pts.length) throw new Error('MIN empty');
-  return pts;
-}
-
-/**
- * 港股/美股分时。腾讯 `minute/query`（港）与 `usMinute/query`（美）返回
- * 「HHMM 价 累计量 [累计额]」，时间是**当地交易时段**（港股 09:30–16:00，
- * 美股 09:30–16:00 美东），所以前端横轴要按市场换一套槽位（A 股 240 格，
- * 港股 330 格、美股 390 格）。
- *
- * 累计量必须差分：直接拿累计值画柱状图会画出一条单调上升的斜坡，而且每根
- * 柱子都比前一根高——看起来像"量能放大"，其实是口径错了。
- */
-async function fetchMinOversea(code) {
-  const isHk = code.startsWith('hk');
-  const tc = isHk ? code : 'us' + code.slice(3).toUpperCase();
-  const url = 'https://ifzq.gtimg.cn/appstock/app/' + (isHk ? 'minute' : 'usMinute')
-    + '/query?code=' + tc;
-  const r = await fetch(url, {
-    headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
-    signal: AbortSignal.timeout(7000),
-  });
-  if (!r.ok) throw new Error('TX HTTP ' + r.status);
-  const j = await r.json();
-  const node = j && j.data && j.data[tc];
-  const arr = node && node.data && node.data.data;
-  if (!Array.isArray(arr) || !arr.length) throw new Error('MIN empty');
-  /* 这条响应里还夹着一行行情（qt），第 4 位就是昨收。带上它，前端不必再为
-     「涨跌幅基准」单独打一次 /api/sq——指数那份也是随分时一起给的，两边口径一致。 */
-  const ql = node && node.qt && node.qt[tc];
-  const preTx = Array.isArray(ql) && +ql[4] > 0 ? +ql[4] : 0;
-
-  const pts = [];
-  let cumV = 0, cumA = 0;
-  for (const s of arr) {
-    const a = String(s).trim().split(/\s+/);
-    if (a.length < 3) continue;
-    const hh = a[0];
-    if (!/^\d{4}$/.test(hh)) continue;
-    const t = hh.slice(0, 2) + ':' + hh.slice(2);
-    const p = +a[1];
-    if (!isFinite(p) || p <= 0) continue;
-    const v = +a[2], amt = +a[3];
-    const dv = isFinite(v) && v > cumV ? v - cumV : 0;
-    if (isFinite(v) && v > cumV) cumV = v;
-    if (isFinite(amt) && amt > cumA) cumA = amt;
-    /* 均价线：港股那份带累计成交额，直接算 VWAP；美股没有这一列，
-       置 0 让前端跳过（前端对 avg<=0 的点是不画线的，不会掉到 0 轴）。 */
-    const avg = (cumA > 0 && cumV > 0) ? cumA / cumV : 0;
-    pts.push([t, p, avg, dv]);
-  }
-  if (!pts.length) throw new Error('MIN empty');
-  /* 半日市（美股感恩节后、圣诞前夜都是 13:00 收）上游会把收盘价一路铺到
-     16:00，那些点成交量是 0。留着会画出一条横到收盘的平线，看着像"下午
-     三小时横盘不动"，其实是根本没有交易。只砍尾部，盘中的零量分钟照留。 */
-  while (pts.length > 1) {
-    const last = pts[pts.length - 1], prev = pts[pts.length - 2];
-    if (last[3] > 0 || last[1] !== prev[1]) break;
-    pts.pop();
-  }
-  return { pts, pre: preTx };
-}
-
-/** sym → 东财 secid。美股要挨个试三个市场号（纳斯达克/纽交所/美交所）。 */
-function secidOf(sym, mk) {
-  if (mk) return mk + '.' + (sym.startsWith('gb_') ? sym.slice(3).toUpperCase() : sym.slice(2));
-  if (/^sh\d{6}$/.test(sym)) return '1.' + sym.slice(2);
-  if (/^(sz|bj)\d{6}$/.test(sym)) return '0.' + sym.slice(2);
-  if (/^hk\d{5}$/.test(sym)) return '116.' + sym.slice(2);
-  if (/^gb_/.test(sym)) return '105.' + sym.slice(3).toUpperCase();
-  return '';
-}
-
-/**
- * 单只行情（港股/美股）。A 股走 /api/quote 的批量快照就够，港美那边 fetchQuote
- * 只会拼 0./1. 前缀，硬塞进去会查成不存在的代码——所以单独开一个入口。
- *
- * 用 ulist.np/get 而不是 stock/get：后者从本机 curl 和 Worker 两侧都回空包
- * （HTTP 200 + 空 body，不是 4xx，最难查的那种），而 ulist 这条与全量快照
- * 同源，港美都稳定。
- *
- * 字段：f2 现价、f18 昨收、f6 成交额、f3 涨跌幅（%）、f14 名称。美股要挨个
- * 试三个市场号（105 纳斯达克 / 106 纽交所 / 107 美交所），空包一次就退避重试。
- */
-async function fetchQuoteOne(sym) {
-  const mks = sym.startsWith('gb_') ? ['105', '106', '107'] : [''];
-  for (let round = 0; round < 2; round++) {
-    for (const mk of mks) {
-      const qs = new URLSearchParams({
-        secids: secidOf(sym, mk),
-        ut: 'bd1d9ddb04089700cf9c27f6f7426281',
-        fltt: '2', invt: '2',
-        fields: 'f2,f3,f6,f12,f14,f15,f16,f17,f18',
-      });
-      let d = null;
-      try {
-        const r = await fetch('https://push2delay.eastmoney.com/api/qt/ulist.np/get?' + qs, {
-          headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-          signal: AbortSignal.timeout(7000),
-        });
-        if (r.ok) {
-          const j = await r.json();
-          const diff = j && j.data && j.data.diff;
-          d = Array.isArray(diff) ? diff[0] : (diff && Object.values(diff)[0]);
-        }
-      } catch (e) { /* 下一轮 */ }
-      if (d && d.f2 > 0) {
-        return {
-          px: +d.f2, pre: +d.f18, amt: +d.f6, chg: +d.f3, name: d.f14 || '',
-          hi: +d.f15 || 0, lo: +d.f16 || 0, op: +d.f17 || 0,
-        };
-      }
-      await new Promise((res) => setTimeout(res, 200));
-    }
-  }
-  /* 东财那条今晚连着空包过几次（并发一高就抽），腾讯兜底至少把现价/涨跌/昨收
-     拿回来——成交额和今日高低这四项腾讯这条串没有，置 0，前端会退化成
-     「不接今日那根、成交额显示 -」，比整块头部空着好。 */
-  try {
-    const hq = await fetchHqRetry([sym]);
-    const x = parseHq(sym, hq[sym]);
-    if (x) return { px: x.p, pre: x.prev, amt: 0, chg: x.chg, name: '', hi: 0, lo: 0, op: 0 };
-  } catch (e) { /* 两条都不行才算失败 */ }
-  throw new Error('quote empty');
-}
-
-async function serveMin(ctx, code) {
-  // 30 秒一桶：盘中够用，且同一桶内多人访问只打一次上游
-  const bucket = Math.floor(Date.now() / 30000);
-  const key = new Request('https://etf-board.internal/min/v2/' + code + '/' + bucket, { method: 'GET' });
-  const cache = await getCache();
-  if (cache) {
-    try {
-      const hit = await cache.match(key);
-      if (hit) return hit;
-    } catch (e) { /* 缓存读失败不影响主流程 */ }
-  }
-  try {
-    const out = await fetchMin(code);
-    const pts = Array.isArray(out) ? out : out.pts;
-    const pre = Array.isArray(out) ? 0 : (out.pre || 0);
-    const res = json({ ok: true, code, n: pts.length, pts, pre, src: 'sina' }, 30);
-    if (cache && ctx && typeof ctx.waitUntil === 'function') {
-      try { ctx.waitUntil(cache.put(key, res.clone())); } catch (e) { /* 忽略 */ }
-    }
-    return res;
-  } catch (e) {
-    return json({ ok: false, code, error: String(e.message || e) });
-  }
-}
-
-/* ---------------------------------------------------------------- ETF 成分股穿透
-   「ETF 涨了 1%，是哪几只权重股拉的？」——只看 ETF 自己的涨跌幅回答不了。
-
-   数据分两段，来源不同、更新频率也差很远，必须分开缓存：
-
-   1) 成分与权重：天天基金「基金档案 → 股票投资明细」，季报口径。宽基通常给到
-      前 40 大、行业 ETF 前 20 上下、跨境前 10。**不是全部持仓**——季报只强制
-      披露前十大，更全的要等半年报/年报或交易所每日 PCF 清单（PCF 是 XML，
-      按日更新，解析成本高，暂时没接）。所以界面上必须写清「前 N 大 · 合计 x%」，
-      否则用户会以为剩下的仓位不存在，把「前十大贡献 0.3%，ETF 涨 1%」当成算错。
-      季报三个月才变一次，KV 存 3 天没有意义损失。
-
-   2) 实时涨跌幅：hq.sinajs.cn 一次批量，A 股 / 港股 / 美股同一套接口。返回是
-      GBK，要靠 TextDecoder('gbk') 解（Cloudflare 和 Node 都支持完整编码表）。
-      一次请求带几十只标的，所以这批不吃 Cloudflare 的「每请求 50 个子请求」
-      配额——那条限制是**子请求数**，不是标的数。
-
-   权重合计与「其余部分」的贡献是这一栏的重点：前 N 大能解释多少、剩下多少是
-   别的原因（其他持仓、折现溢价、现金），一眼分开看，比一个笼统的涨跌幅有用。
-*/
-const HOLD_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-  + '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-const HOLD_MAX = 60;          // 单次最多拉多少只成分股行情（一只一个代码，不是子请求）
-const HOLD_KV_TTL = 3 * 86400;
-
-async function fetchHoldHtml(code) {
-  const url = 'https://fundf10.eastmoney.com/FundArchivesDatas.aspx?type=jjcc&code='
-    + code + '&topline=' + HOLD_MAX;
-  const r = await fetch(url, {
-    headers: { 'User-Agent': HOLD_UA, Referer: 'https://fundf10.eastmoney.com/' },
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!r.ok) throw new Error('HOLD HTTP ' + r.status);
-  return r.text();
-}
-
-/**
- * 解析持仓表。页面里是多期表格纵向排列（本期 + 前几期），只取第一张——
- * 混着取会把同一只票算三四遍，权重瞬间超过 100%。
- *
- * 每行的 secid 藏在行情链接里（/unify/r/0.300308、/unify/r/116.09999），
- * 直接拿来当行情参数，省得自己判断沪/深/港/美。
- */
-function parseHoldHtml(html) {
-  const i = html.indexOf('<tbody>');
-  if (i < 0) return null;
-  const j = html.indexOf('</tbody>', i);
-  const seg = html.slice(i + 7, j < 0 ? html.length : j);
-
-  const nm = (/<h4[^>]*>[\s\S]*?title='([^']*)'/.exec(html) || [])[1] || '';
-  const asof = (/截止至：[^>]*>([\d-]+)</.exec(html) || [])[1] || '';
-
-  const items = [], seen = {};
-  const re = /<tr>([\s\S]*?)<\/tr>/g;
-  let m;
-  while ((m = re.exec(seg))) {
-    const tr = m[1];
-    const sec = /\/unify\/r\/(\d+)\.([A-Za-z0-9.]+)/.exec(tr);
-    const wm = />\s*([\d.]+)%\s*</.exec(tr);
-    if (!sec || !wm) continue;
-    // 占比四舍五入到 0.00% 的条目直接丢：它们贡献恒为 0，只会占行高，
-    // 还会把「权重合计」的口径和行数搞乱
-    if (!(+wm[1] > 0)) continue;
-    const c = sec[2].toUpperCase();
-    if (seen[c]) continue;
-    seen[c] = 1;
-    // 第一个 <a> 是代码、第二个是名称，后面还有「股吧 / 行情」两个链接
-    const as = [];
-    const ar = /<a[^>]*>([^<]*)<\/a>/g;
-    let a;
-    while ((a = ar.exec(tr))) as.push(a[1].replace(/&nbsp;/g, ' ').trim());
-    const name = as.filter((x) => x && x.toUpperCase() !== c && !/^(股吧|行情|资讯)$/.test(x))[0] || '';
-    items.push({ s: sec[1] + '.' + sec[2], c, n: name, w: +wm[1] });
-  }
-  if (!items.length) return null;
-  return { name: nm, asof, items };
-}
-
-/** 东财 secid → 新浪代码。前缀：0 深、1 沪、116 港股、105/106/107 美股 */
-function sinaSymOf(secid) {
-  const k = String(secid).split('.');
-  if (k.length !== 2) return null;
-  const mk = k[0], c = k[1];
-  if (mk === '0') return 'sz' + c;
-  if (mk === '1') return 'sh' + c;
-  if (mk === '116') return 'hk' + c;
-  if (mk === '105' || mk === '106' || mk === '107') return 'gb_' + c.toLowerCase();
-  return null;                 // 90/128 是 B 股，203 是回购，这类不画
-}
-
-/**
- * 单只行情字段是按市场分的，不能用一套下标套三个市场：
- *   A 股  sh600519  → 0 名称 1 今开 2 昨收 3 现价 …
- *   港股  hk00700   → 0 英文名 1 中文名 2 今开 3 昨收 4 高 5 低 6 现价 7 涨跌额 8 涨跌幅%
- *   美股  gb_aapl   → 0 名称 1 现价 2 涨跌幅%
- * 涨跌幅口径也不统一：A 股自己用现价/昨收算，港股美股直接取字段。
- *
- * prev（昨收）是给 PCF 算权重用的：权重 = 股数 × 昨收，和净值同口径。
- * 用现价算也行，但那样权重会跟着当日涨跌漂，同一只票上午和收盘的权重不一样。
- */
-function parseHq(sym, raw) {
-  if (!raw) return null;
-  /* 腾讯用 ~ 分隔、新浪用 , 分隔。同一份代码里两个源都留着（腾讯主、新浪备），
-     解析按分隔符自动分派，调用方不用关心这条行情是谁给的。 */
-  if (raw.indexOf('~') >= 0) return parseHqTx(raw);
-  const f = raw.split(',');
-  if (!f.length) return null;
-  if (sym.slice(0, 3) === 'gb_') {
-    const p = +f[1], chg = +f[2];
-    if (!(p > 0) || !isFinite(chg)) return null;
-    // 新浪美股不给昨收，从涨跌幅倒推：p / (1 + chg/100)。chg=-100 时无解，交给下面判
-    const prev = p / (1 + chg / 100);
-    return { p, chg, prev: prev > 0 ? prev : 0 };
-  }
-  if (sym.slice(0, 2) === 'hk') {
-    const p = +f[6], chg = +f[8], prev = +f[3];
-    if (!(p > 0) || !isFinite(chg)) return null;
-    return { p, chg, prev: prev > 0 ? prev : 0 };
-  }
-  const p = +f[3], prev = +f[2];
-  if (!(p > 0) || !(prev > 0)) return null;
-  return { p, chg: (p / prev - 1) * 100, prev };
-}
-
-/**
- * 腾讯行情串 → 和 parseHq 同一套结构。
- *
- * 字段（v_sz000001="51~平安银行~000001~11.60~11.64~11.62~…~-0.04~-0.34~…"）：
- *   1 名称  3 现价  4 昨收  32 涨跌幅%
- * A 股 / 港股 / 美股**下标完全一致**——这比新浪省事得多（新浪是三套下标：
- * A 股现价在 3、港股在 6、美股在 1，还各有一套涨跌幅口径）。所以腾讯这条
- * 只按一套下标取，不再分市场。
- */
-function parseHqTx(raw) {
-  const f = raw.split('~');
-  const p = +f[3], prev = +f[4];
-  if (!(p > 0) || !(prev > 0)) return null;
-  const c = +f[32];
-  const chg = isFinite(c) ? c : (p / prev - 1) * 100;
-  return { p, chg, prev };
-}
-
-/** 内部代码（sh/sz/hk/gb_）→ 腾讯代码（美股是 us 前缀 + 纯大写） */
-function toTxSym(sym) {
-  return sym.slice(0, 3) === 'gb_' ? 'us' + sym.slice(3).toUpperCase() : sym;
-}
-
-/** 内部代码（sh/sz/hk/gb_）→ 新浪代码 */
-function toSinaSym(sym) {
-  return sym.slice(0, 2) === 'us' ? 'gb_' + sym.slice(2).toLowerCase() : sym;
-}
-
-/**
- * 腾讯批量行情。返回 { 内部代码: 原始串 }。
- *
- * 为什么拿它当主源：hq.sinajs.cn 对云端出口 IP 有随机风控，实测同一批代码
- * 连测 6 次，403 出现 2~3 次，且**与批量大小无关**（30 只和 279 只一样会 403）。
- * 也就是说失败不是「请求太大」，重试一次只有 4 成概率撞回来；一只 300 成分的
- * 宽基 ETF 只要这一批失手，整张成分表就变成「有持仓、零行情」。
- * qt.gtimg.cn 同样的代码连测 24 次（60/120/200/279 只各 6 次）零失败。
- */
-async function fetchHqTx(syms) {
-  if (!syms.length) return {};
-  const r = await fetch('https://qt.gtimg.cn/q=' + syms.map(toTxSym).join(','), {
-    headers: { 'User-Agent': HOLD_UA, Referer: 'https://gu.qq.com/' },
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!r.ok) throw new Error('HQ(tx) HTTP ' + r.status);
-  const text = new TextDecoder('gbk').decode(await r.arrayBuffer());
-  const out = {};
-  const re = /v_([A-Za-z0-9_]+)="([^"]*)"/g;
-  let m;
-  while ((m = re.exec(text))) {
-    // 键换回内部代码，下游一律按 sym 取值，不关心上游是谁
-    const sym = toSinaSym(m[1]);
-    if (m[2]) out[sym] = m[2];
-  }
-  if (!Object.keys(out).length) throw new Error('HQ(tx) empty');
-  return out;
-}
-
-/** 新浪批量行情（备用源）。腾讯那条挂了才走这里。 */
-async function fetchHqSina(syms) {
-  if (!syms.length) return {};
-  const r = await fetch('https://hq.sinajs.cn/list=' + syms.join(','), {
-    headers: { 'User-Agent': HOLD_UA, Referer: 'https://finance.sina.com.cn/' },
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!r.ok) throw new Error('HQ HTTP ' + r.status);
-  const text = new TextDecoder('gbk').decode(await r.arrayBuffer());
-  const out = {};
-  const re = /var hq_str_(\S+?)="([^"]*)"/g;
-  let m;
-  while ((m = re.exec(text))) out[m[1]] = m[2];
-  /* 新浪这条链路会偶发「HTTP 200 但正文是 Forbidden / 空」——只解出 0 条却
-     不报错，前端就拿不到任何涨跌幅。这里当失败抛出，交给上层重试。 */
-  if (!Object.keys(out).length) throw new Error('HQ empty');
-  return out;
-}
-
-/**
- * 一次批量行情：腾讯 3 次（退避）→ 新浪 2 次兜底。
- *
- * 重试次数为什么从 1 提到 3：新浪 403 是随机风控，不是请求有问题，多打两次
- * 就回来了；而这一批失手的代价是整张成分表没有涨跌幅，比多一次子请求贵得多。
- */
-async function fetchHqRetry(syms) {
-  let last = null;
-  for (let a = 0; a < 3; a++) {
-    try { return await fetchHqTx(syms); } catch (e) {
-      last = e;
-      await new Promise((r) => setTimeout(r, 180 + a * 320 + Math.random() * 160));
-    }
-  }
-  for (let a = 0; a < 2; a++) {
-    try { return await fetchHqSina(syms); } catch (e) {
-      last = e;
-      await new Promise((r) => setTimeout(r, 250 + a * 350));
-    }
-  }
-  throw last || new Error('HQ 失败');
-}
-
-/* ---------------------------------------------------- 交易所每日 PCF（申购赎回清单）
-
-   季报口径的前 N 大有个硬伤：只强制披露前十大，宽基 ETF 只能解释 26% 的仓位，
-   剩下 74% 全塞进「其余」。交易所 PCF 不一样——它是**当日**申购赎回用的完整
-   组合：沪深300ETF 给到 301 只、中证500ETF 给到 500 只，每只都带真实股数，
-   每天开盘前换一次。用它算出来的权重是持仓权重，不是前十大。
-
-   两家格式完全不兼容，只能分开写：
-
-   上交所 query.sse.com.cn 返回 JSON：
-     INSTRUMENT_ID 代码、INSTRUMENT_NAME 名称、QUANTITY 股数、
-     UNDERLYION_SECURITY_ID 市场（101 沪 / 102 深 / 103 港 / 9999 其他）
-
-   深交所是一个固定宽度的 GBK 文本（ETF{code}{yyyymmdd}.txt），列靠空格对齐，
-   中文占双字节——不能按字符位置切，只能用「代码 + 名称 + 股数 + 现金替代标志」
-   这种语义正则抓，再用行尾的「深圳市场/上海市场」判沪深。
-
-   权重不取交易所给的百分比（PCF 里没有），而是 **股数 × 昨收 归一化到 100%**。
-   两个好处：省掉一次取净值的请求；汇率自动约掉（跨境 ETF 的分子分母同乘外币
-   汇率），纳指 ETF 的美股成分也能算对。停牌股拿不到昨收就从分母剔掉，不会把
-   剩下的权重算歪。
-
-   已知偏差：PCF 组合 + 现金差额才等于申赎单位净值，所以股票部分归一化到 100%
-   会把权重整体放大约百分之零点几。相比季报「只覆盖 26%」，这点偏差无所谓。
-*/
-
-const PCF_KV = 'pcf-v3/';
-const PCF_TTL = 43200;            // 12 小时：PCF 每天开盘前换一次，盘中不会变
-const PCF_MAX_Q = 520;            // 中证500 有 500 只，留点余量
-
-/** 北京时间第 off 天前的 YYYYMMDD（Worker 跑在 UTC，必须自己加 8 小时） */
-function cstDay(off) {
-  const t = new Date(Date.now() + 8 * 3600e3 - (off || 0) * 86400e3);
-  return t.toISOString().slice(0, 10).replace(/-/g, '');
-}
-
-/* ---------------- KV 写保险丝 ----------------
-   免费额度 1000 写/天，而且是**账户级**的：超了不是某次 put 返回 429，而是接下来
-   24 小时所有 KV 操作一起挂——自选存不上、预热停摆、/api/all 读不到兜底快照，
-   页面退回现场拉上游，慢到看起来像「清单空了」。2026-11-09 凌晨就是这么被 block 的。
-
-   病根是 cron 每分钟一轮预热、每轮写 1 次进度 + 3~4 个分片，一天一千多次。
-   频率已经按 5 分钟一轮重算过（约 540 次/天），这里再压一道闸：常量哪天被改错，
-   宁可少写几次缓存，也别让整个账户被 block。只挡缓存类写入，自选那种用户数据不挡。 */
-const KV_WRITE_CAP = 700;
-let kvw = { day: '', n: 0 };
-function kvWriteAllowed(tag) {
-  const d = cstDay();
-  if (kvw.day !== d) kvw = { day: d, n: 0 };
-  if (kvw.n >= KV_WRITE_CAP) {
-    if (kvw.n === KV_WRITE_CAP) console.log('[kvcap] 今日写次数到顶，跳过 ' + tag);
-    return false;
-  }
-  kvw.n++;
-  return true;
-}
-
-/**
- * 上交所市场码 → 新浪代码。
- *
- * 港股要补前导零：交易所给的 INSTRUMENT_ID 是**去掉前导零**的（石药集团给
- * 「1093」，不是「01093」），直接拼成 hk1093 新浪认不出来，整只 ETF 的成分
- * 就全变成「无行情」。实测 513120 港股创新药 41 只全是四位码。
- */
-function symOfSse(mkt, c) {
-  if (mkt === '101') return 'sh' + c;
-  if (mkt === '102') return 'sz' + c;
-  if (mkt === '103') return 'hk' + c.padStart(5, '0');
-  /* 9999 是「其他」：美股用纯字母代码，但货币 ETF 的现金替代码 SSXJ 也长这样，
-     不排掉的话它会被当成一只美股 gb_ssxj 去查行情，查不到，整只 ETF 就变成
-     「有持仓、零行情」的空表。 */
-  if (mkt === '9999') {
-    if (c === 'SSXJ' || c === 'CASH') return null;
-    return /^[A-Z]{1,6}$/.test(c) ? 'gb_' + c.toLowerCase() : null;
-  }
-  return null;                    // 90/128 B 股、203 回购，不画
-}
-
-async function fetchPcfSse(code) {
-  const u = 'https://query.sse.com.cn/commonQuery.do?isPagination=false&FUNDID2=' + code
-    + '&sqlId=COMMON_SSE_CP_JJLB_ETFJJGK_GGSGSHQD_COMPONENT_C';
-  const r = await fetch(u, {
-    headers: {
-      'User-Agent': HOLD_UA, Accept: '*/*',
-      Referer: 'https://www.sse.com.cn/disclosure/fund/etflist/detail.shtml?fundid=' + code,
-    },
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!r.ok) throw new Error('PCF HTTP ' + r.status);
-  const j = await r.json();
-  const list = (j && j.result) || [];
-  if (!list.length) throw new Error('PCF 空表');
-  const items = [];
-  for (const x of list) {
-    const c = String(x.INSTRUMENT_ID || '').trim().toUpperCase();
-    const q = +String(x.QUANTITY || '0').replace(/,/g, '');
-    if (!c || !(q > 0)) continue;
-    const sym = symOfSse(String(x.UNDERLYION_SECURITY_ID || '').trim(), c);
-    if (!sym) continue;
-    items.push({ c, n: (x.INSTRUMENT_NAME || c).trim(), q, sym });
-  }
-  if (!items.length) throw new Error('PCF 无可交易成分');
-  return { ex: 'sse', day: cstDay(), items };
-}
-
-/** 解析深交所固定宽度文本里的组合信息段 */
-function parsePcfSzseTxt(txt) {
-  const items = [];
-  // 一行长这样（列间是多空格）：
-  // 000001   平安银行   1,600   允许   34.00%   0.00%   0.0000   0.0000   深圳市场
-  /* 代码位数按市场分：沪深 6 位、港股 4~6 位、美股是纯字母。
-     港股这一列**位数不固定**：同一个交易所的文件，有的写 00700、有的写 100、
-     1211、1698（去掉前导零）。之前只写了 (\d{6}|[A-Z]{1,6})，于是 159792 互联网、
-     159740 恒生科技、159303 HS医疗这一整类深市港股通 ETF 一行都匹配不上——
-     文件明明下下来了（9~23KB），解析出来却是 0 只，界面报「清单里没有可取成分」，
-     看起来像交易所没发布。 */
-  const re = /^[ \t]*(\d{4,6}|[A-Z]{1,6})[ \t]+(.+?)[ \t]+([\d,]+)[ \t]+(?:允许|必须|禁止)/gm;
-  let m;
-  while ((m = re.exec(txt))) {
-    const c = m[1];
-    const q = +m[3].replace(/,/g, '');
-    // 159900 是跨市场 ETF 的虚拟券，代表「所有沪市成分的现金替代合计」，不是持仓
-    if (!(q > 0) || c === '159900') continue;
-    const eol = txt.indexOf('\n', m.index);
-    const line = txt.slice(m.index, eol < 0 ? txt.length : eol);
-    let sym = null;
-    // 用行尾的挂牌市场判沪深：看代码首位靠不住（688/605 是沪、300/301 是深）
-    if (line.indexOf('上海市场') >= 0) sym = 'sh' + c;
-    else if (line.indexOf('深圳市场') >= 0) sym = 'sz' + c;
-    // 港股同样要补前导零（清单里是 00700 这种 5 位，补到 5 位不变）
-    else if (line.indexOf('香港市场') >= 0) sym = 'hk' + c.padStart(5, '0');
-    else if (/^[A-Z]/.test(c)) sym = 'gb_' + c.toLowerCase();
-    if (!sym) continue;
-    items.push({ c, n: m[2].trim(), q, sym });
-  }
-  return items.length ? items : null;
-}
-
-/** 深交所清单文件头里的「目标指数代码：399006」——这是唯一一处能白拿到的
- *  跟踪指数（上交所的清单里没有，只能靠基金全称推）。 */
-function pcfSzseIndex(txt) {
-  const m = String(txt || '').match(/目标指数代码[：:]\s*([0-9A-Za-z]{4,10})/);
-  return m ? m[1] : '';
-}
-
-async function fetchPcfSzse(code, days) {
-  /* 文件按日命名，取不到就往回找 8 天：盘前文件还没生成、周末、长假都取不到。
-     每一次尝试是一个子请求，所以上限压到 8——真遇到长假，回退季报也不算错。
-
-     预热时传 days=2：那时候只可能用到「今天」这一份，找不到就说明还没发布，
-     回头再试就行，没必要为了长尾的一只把子请求烧掉 8 次。 */
-  const maxOff = days > 0 ? days : 8;
-  for (let off = 0; off < maxOff; off++) {
-    const day = cstDay(off);
-    const u = 'https://reportdocs.static.szse.cn/files/text/etf/ETF' + code + day + '.txt';
-    let txt = null;
-    /* 403 要和 404 分开看：404 是「这一天没有这份文件」，403 是「现在不给」。
-       实测同一天同一只，单发 200、五路并发 403（静态文件服务器的并发保护），
-       隔一会儿再请求就正常。所以 403/429 在同一天内重试一次，别急着翻页——
-       翻到前一天等于把一份昨天的清单当成今天的用。
-
-       重试只在「现场拉」时做（days 省略）：预热一轮 20 只，每只多两次尝试就是
-       四十个子请求，直接顶穿 Cloudflare 的五十上限，整轮报废。预热的容错交给
-       后面轮次和盘中现场拉。 */
-    for (let a = 0; a < 2; a++) {
-      let st = 0;
-      try {
-        const r = await fetch(u, {
-          headers: { 'User-Agent': HOLD_UA, Referer: 'https://www.szse.cn/', Accept: '*/*' },
-          signal: AbortSignal.timeout(8000),
-        });
-        if (r.ok) { txt = new TextDecoder('gbk').decode(await r.arrayBuffer()); break; }
-        st = r.status;
-      } catch (e) { /* 网络抖动，也算一次 */ }
-      if ((st !== 403 && st !== 429) || days > 0) break;
-      await new Promise((r2) => setTimeout(r2, 400));
-    }
-    if (!txt) continue;
-    const items = parsePcfSzseTxt(txt);
-    if (items) return { ex: 'szse', day, items, idx: pcfSzseIndex(txt) };
-  }
-  throw new Error('深交所 PCF 取不到（今天可能还没发布）');
-}
-
-/**
- * 取一只 ETF 的当日 PCF。三级：单片 KV → 分片 KV（每日预热）→ 现场抓。
- * key 里带日期，跨天第一次访问自然失效，不依赖 TTL 的边界。
- */
-async function getPcf(code, env) {
-  const day = cstDay();
-  const KVK = PCF_KV + code + '/' + day;
-  try {
-    if (env && env.WATCH) {
-      const hit = await env.WATCH.get(KVK, 'json');
-      if (hit && hit.items && hit.items.length) return hit;
-    }
-  } catch (e) { /* KV 读失败就走下一级 */ }
-
-  // 每日预热写的是分片（见下面「PCF 预热」），命中就省掉一次现场拉
-  try {
-    if (env && env.WATCH) {
-      const txt = await env.WATCH.get(shardKey(day, code));
-      if (txt) {
-        const p = pickFromShard(txt, code);
-        if (p && p.items && p.items.length) return p;
-      }
-    }
-  } catch (e) { /* 分片读失败当没预热过 */ }
-
-  /* 5 开头是上交所、1 开头（159/158）是深交所。
-
-     上交所这条要重试：并发抓六七只时实测会有一两只「TLS 完成后空回复」，
-     单发从来没有过。一次失败就让那只退回季报不值得，重试两次就够了
-     （PCF 是幂等 GET，重试没有副作用）。深交所本身就是按日期回溯，自带重试。 */
-  let pcf = null;
-  if (code.charAt(0) === '5') {
-    let lastErr = null;
-    for (let a = 0; a < 3; a++) {
-      try { pcf = await fetchPcfSse(code); break; } catch (e) {
-        lastErr = e;
-        await new Promise((r) => setTimeout(r, 200 + a * 250));
-      }
-    }
-    if (!pcf) throw lastErr || new Error('PCF 失败');
-  } else {
-    pcf = await fetchPcfSzse(code);
-  }
-  try {
-    if (env && env.WATCH) {
-      await env.WATCH.put(KVK, JSON.stringify(pcf), { expirationTtl: PCF_TTL });
-    }
-  } catch (e) { /* 写不进 KV 不影响本次响应 */ }
-  return pcf;
-}
-
-/**
- * 一次批量取行情，返回 { sym: {p, prev, chg} }。
- *
- * 分块 + **补抓缺失**：一次 150 只，某块整块失手（上游风控）时只丢这 150 只，
- * 第二轮把这批「没回来的」单独再打一次。这一层很关键——原来的写法是
- * Promise.all 里 catch(() => ({})) 静默吞掉，失败那一块的成分股直接不进
- * rowsFromPcf 的分母，界面照样显示「权重合计 100%」，但其实是把 300 只的
- * 盘子缩成了 150 只、权重全体放大一倍。宁可补抓，也不要这种看起来正常的错表。
- *
- * 剩下的零星缺失（退市、停牌无昨收、美股换代码）属于真没有，不算失败。
- */
-async function priceMap(syms) {
-  const seen = {}, uniq = [];
-  for (const s of syms) if (s && !seen[s]) { seen[s] = 1; uniq.push(s); }
-
-  const slice = (arr, n) => {
-    const r = [];
-    for (let k = 0; k < arr.length; k += n) r.push(arr.slice(k, k + n));
-    return r;
-  };
-
-  const q = {};
-  const got = await Promise.all(slice(uniq, 150).map((c) => fetchHqRetry(c).catch(() => ({}))));
-  for (const g of got) Object.assign(q, g);
-
-  const miss = uniq.filter((s) => !q[s]);
-  if (miss.length) {
-    for (const c of slice(miss, 100)) {
-      try { Object.assign(q, await fetchHqRetry(c)); } catch (e) { /* 认了，下面按命中率兜 */ }
-    }
-  }
-
-  const res = {};
-  for (const s of uniq) {
-    const o = parseHq(s, q[s]);
-    if (o) res[s] = o;
-  }
-
-  /* 命中率低于四成：不是「个别没有」，是行情源这一轮整体不可用。此时返回
-     那点残渣会让界面把权重归一化到极少数股票上，涨跌幅看着合理其实全错。
-     抛出去让上层明说「行情源暂时不可用」，比给一张假表强。 */
-  const n = Object.keys(res).length;
-  if (n && n < uniq.length * 0.4) throw new Error('行情源命中率过低 ' + n + '/' + uniq.length);
-  return res;
-}
-
-/** PCF 成分 + 行情 → 带权重和贡献的明细行 */
-function rowsFromPcf(pcf, q) {
-  const base = [];
-  let sumMv = 0, hit = 0;
-  for (const it of pcf.items) {
-    const o = q[it.sym];
-    // 没有昨收就没法算市值，直接不进分母：宁可少算一只，也不能把权重摊歪
-    if (!o || !(o.prev > 0)) continue;
-    const mv = it.q * o.prev;
-    sumMv += mv;
-    base.push([it, o, mv]);
-    hit++;
-  }
-  if (!sumMv) return { rows: [], wsum: 0, hit: 0, ctr: 0 };
-  let ctr = 0;
-  const rows = base.map(([it, o, mv]) => {
-    const w = (mv / sumMv) * 100;
-    const c = (w / 100) * o.chg;
-    ctr += c;
-    return {
-      c: it.c, n: it.n, w: +w.toFixed(2),
-      p: +o.p.toFixed(3), chg: +o.chg.toFixed(2), ctr: +c.toFixed(3),
-      // 行情键原样带出去，前端点这一行要靠它去取分时/日K（sh600519/hk00700/gb_aapl）
-      sym: it.sym || null,
-    };
-  });
-  return { rows, wsum: 100, hit, ctr: +ctr.toFixed(3) };
-}
-
-/**
- * 成分穿透入口。**PCF 优先，季报兜底**：
- *
- *   PCF  = 当日交易所公布的完整组合，权重是真实持仓比例，合计 100%，
- *          「前 N 大能解释多少」这个问题不再成立（全都解释了）；
- *   季报 = 交易所取不到时的退路（新上市、长假期间文件未生成、跨境品种等），
- *          只有前十大，权重合计二十几个点，界面必须标明口径，否则用户会
- *          把「前十大贡献 0.3%，ETF 涨 1%」当成算错。
- *
- * 两条路的响应都带 src / day 两个字段，前端据此决定表头和脚注怎么写。
- */
-async function serveHold(ctx, code, env) {
-  let pcf = null, pcfErr = '';
-  try {
-    pcf = await getPcf(code, env);
-  } catch (e) {
-    pcfErr = String(e.message || e);
-  }
-  if (pcf && pcf.items && pcf.items.length) {
-    return serveHoldPcf(ctx, code, pcf);
-  }
-  return serveHoldReport(ctx, code, env, pcfErr);
-}
-
-async function serveHoldPcf(ctx, code, pcf) {
-  // 行情按 30 秒分桶：和涨速榜同口径，同一桶内多人打开只打一次上游
-  const stamp = fpOf(code + '|pcf|' + pcf.ex + pcf.day + '|' + pcf.items.length);
-  const bucket = Math.floor(Date.now() / 30000);
-  const ck = new Request('https://etf-board.internal/hold2/' + code + '/' + stamp + '/' + bucket, { method: 'GET' });
-  const cache = await getCache();
-  if (cache) {
-    try {
-      const hit = await cache.match(ck);
-      if (hit) return hit;
-    } catch (e) { /* 忽略 */ }
-  }
-
-  let q = {};
-  try {
-    q = await priceMap(pcf.items.map((x) => x.sym));
-  } catch (e) {
-    /* 清单拿到了、行情没拿到——这两件事必须分开说。原来一律报「清单里没有
-       可取成分」，于是华泰柏瑞 510300 这种 300 只全 A 股的宽基也会显示
-       「黄金/债券/货币类常见，穿透不适用」，把人往错误方向带。 */
-    return json({
-      ok: false, code, src: 'pcf', day: pcf.day, total: pcf.items.length,
-      error: '成分清单已取到（' + pcf.items.length + ' 只），但这一轮成分行情没响应：'
-        + String(e.message || e) + '。稍等几秒再点一次。',
-    }, 0);
-  }
-  const r = rowsFromPcf(pcf, q);
-
-  /* 清单有成分、却一条行情都对不上：多半是商品/货币类（清单里只有黄金合约或
-     现金替代，代码不在股票行情范围），也可能是上游全挂。别回一张空表让人以为
-     是加载中。 */
-  if (!r.rows.length) {
-    return json({
-      ok: false, code, src: 'pcf', day: pcf.day, total: pcf.items.length,
-      error: '这只 ETF 的申购赎回清单里没有可取的股票成分（商品 / 境外指数 / 债券类常见），穿透不适用',
-    });
-  }
-
-  const body = json({
-    ok: true, code, src: 'pcf', ex: pcf.ex, day: pcf.day,
-    name: '', asof: pcf.day,
-    n: r.rows.length, total: pcf.items.length,
-    miss: Math.max(0, pcf.items.length - r.rows.length),
-    wsum: +r.wsum.toFixed(2), hit: r.hit,
-    rows: r.rows, ms: 0,
-  }, r.hit > 0 ? 30 : 0);
-  if (r.hit > 0 && cache && ctx && typeof ctx.waitUntil === 'function') {
-    try { ctx.waitUntil(cache.put(ck, body.clone())); } catch (e) { /* 忽略 */ }
-  }
-  return body;
-}
-
-async function serveHoldReport(ctx, code, env, pcfErr) {
-  const KVK = 'hold-v2/' + code;
-  let hold = null;
-  try {
-    if (env && env.WATCH) hold = await env.WATCH.get(KVK, 'json');
-  } catch (e) { /* KV 读失败就走现场抓 */ }
-
-  if (!hold || !hold.items || !hold.items.length) {
-    try {
-      hold = parseHoldHtml(await fetchHoldHtml(code));
-    } catch (e) {
-      return json({ ok: false, code, error: '持仓读取失败：' + String(e.message || e) });
-    }
-    if (!hold) {
-      return json({ ok: false, code, error: '这只没有股票持仓明细（指数/债券/商品 ETF 常见）' });
-    }
-    try {
-      if (env && env.WATCH) {
-        await env.WATCH.put(KVK, JSON.stringify(hold), { expirationTtl: HOLD_KV_TTL });
-      }
-    } catch (e) { /* 写不进 KV 不影响本次响应 */ }
-  }
-
-  const stamp = fpOf(code + '|' + hold.items.length + '|' + hold.asof);
-  const bucket = Math.floor(Date.now() / 30000);
-  const ck = new Request('https://etf-board.internal/hold/' + code + '/' + stamp + '/' + bucket, { method: 'GET' });
-  const cache = await getCache();
-  if (cache) {
-    try {
-      const hit = await cache.match(ck);
-      if (hit) return hit;
-    } catch (e) { /* 忽略 */ }
-  }
-
-  const list = hold.items.slice(0, HOLD_MAX);
-  const syms = [], pair = [];
-  for (const it of list) {
-    const sym = sinaSymOf(it.s);
-    if (!sym) continue;
-    syms.push(sym);
-    pair.push([it, sym]);
-  }
-
-  /* 走和 PCF 同一条行情链路：腾讯主源 + 新浪兜底 + 缺失补抓。原来这里自己
-     分 50 只一批、失败静默吞掉，季报这条路会「有前十大、没有涨跌幅」。 */
-  let q = {}, qErr = '';
-  try { q = await priceMap(syms); } catch (e) { qErr = String(e.message || e); }
-
-  let wsum = 0, ctr = 0, hit = 0;
-  const rows = pair.map(([it, sym]) => {
-    const o = q[sym] || null;
-    const w = it.w;
-    wsum += w;
-    // 贡献：权重 × 涨跌幅（百分点）。ETF 涨跌幅 ≈ 各成分贡献之和 + 折溢价
-    const c = o ? (w / 100) * o.chg : null;
-    if (c != null) { ctr += c; hit++; }
-    return { c: it.c, n: it.n || it.c, w: +w.toFixed(2),
-      p: o ? +o.p.toFixed(3) : null, chg: o ? +o.chg.toFixed(2) : null,
-      ctr: c == null ? null : +c.toFixed(3), sym };
-  });
-
-  /* 行情一只都没拿到时不给缓存：新浪这条链路偶发一次空响应（实测港股那一批
-     第一次全空），如果照样缓存 30 秒，用户接下来半分钟看到的都是「权重有、
-     涨跌幅没有」，刷新也没用。宁可不缓存，下一次请求重新打上游。 */
-  const res = json({
-    ok: true, code, src: 'report', name: hold.name || '', asof: hold.asof || '',
-    n: rows.length, wsum: +wsum.toFixed(2), hit,
-    rows, ms: 0,
-    pcfErr: pcfErr ? pcfErr.slice(0, 120) : undefined,
-    qErr: qErr ? qErr.slice(0, 160) : undefined,
-  }, hit > 0 ? 30 : 0);
-  if (hit > 0 && cache && ctx && typeof ctx.waitUntil === 'function') {
-    try { ctx.waitUntil(cache.put(ck, res.clone())); } catch (e) { /* 忽略 */ }
-  }
-  return res;
-}
-
-/* ---------------------------------------------------------------- 自选「主要贡献」
-
-   自选表一行一只 ETF，看得到「涨了 0.8%」，看不到「是谁拉的」。这一栏补上：
-   每只 ETF 给贡献最大的 3 只成分股。
-
-   为什么按 |贡献| 排而不是按正贡献排：跌的时候想知道的是「谁在砸」，把三只
-   涨的票列出来对下跌的 ETF 毫无用处。取绝对值，涨跌两种行情都有信息。
-
-   成本控制：一次最多 10 只 ETF。每只的 PCF 走 KV（当日只抓一次），成分行情
-   合并去重后统一批量拉。10 只宽基全量约 5000 条成分，去重后 1000 出头，
-   分 4 批就能拉完；PCF 冷启动时 10 只各 1~3 个子请求，加上行情批次仍远低于
-   Cloudflare 免费版的 50 上限。
-*/
-const TOP3_MAX = 10;
-const TOP3_K = 3;
-
-async function serveTop3(ctx, codes, env) {
-  const pcfs = await Promise.all(codes.map(async (c) => {
-    try {
-      return [c, await getPcf(c, env)];
-    } catch (e) {
-      return [c, null];
-    }
-  }));
-
-  // 先把所有成分代码收齐再统一拉行情：宽基之间重叠极高，分开拉等于打十遍
-  const syms = [];
-  for (const [, p] of pcfs) {
-    if (p) for (const it of p.items) syms.push(it.sym);
-  }
-
-  const stamp = fpOf(codes.join(',') + '|' + syms.length);
-  const bucket = Math.floor(Date.now() / 60000);   // 1 分钟一桶：这一栏不需要 30 秒精度
-  const ck = new Request('https://etf-board.internal/top3/' + stamp + '/' + bucket, { method: 'GET' });
-  const cache = await getCache();
-  if (cache) {
-    try {
-      const hit = await cache.match(ck);
-      if (hit) return hit;
-    } catch (e) { /* 忽略 */ }
-  }
-
-  const q = await priceMap(syms);
-  const rows = {};
-  let any = false;
-  for (const [c, p] of pcfs) {
-    if (!p) { rows[c] = { ok: false }; continue; }
-    const r = rowsFromPcf(p, q);
-    if (!r.rows.length) { rows[c] = { ok: false }; continue; }
-    const items = r.rows.slice()
-      .sort((a, b) => Math.abs(b.ctr) - Math.abs(a.ctr))
-      .slice(0, TOP3_K)
-      .map((x) => ({ n: x.n, c: x.c, w: x.w, chg: x.chg, ctr: x.ctr }));
-    rows[c] = { ok: true, day: p.day, n: r.rows.length, ctr: r.ctr, items };
-    any = true;
-  }
-
-  const body = json({ ok: any, rows }, any ? 60 : 0);
-  if (any && cache && ctx && typeof ctx.waitUntil === 'function') {
-    try { ctx.waitUntil(cache.put(ck, body.clone())); } catch (e) { /* 忽略 */ }
-  }
-  return body;
-}
-
-/* ---------------------------------------------------------------- PCF 预热
-
-   PCF 每天开盘前换一次、盘中不变——所以盘中每打开一只 ETF 都去交易所现场
-   拉一遍是纯浪费：慢（300~900ms）、会失败（上交所并发时偶发空回复），还占
-   掉单次请求的子请求预算。改成每天早上按成交额从大到小把当天的清单全量抓一遍
-   存进 KV，盘中只读 KV。
-
-   **为什么不是「一只一个 key」**：全市场一千七百多只，而 KV 免费版每天只有
-   1000 次写。一只一键 = 1718 次写，第一天就超额，之后就再也写不进去（读没
-   问题，但每只都要现场拉，等于白做）。改成「分片」——同族的几十只打进一个
-   value，写次数从 1718 降到 247：
-
-       沪市 5xxxxx → 取前 4 位   510300 / 510310 → "5103"
-       深市 159xxx → 取前 5 位   159915 / 159919 → "15991"
-
-   深市要更细一位：159xxx 一共 771 只，按 4 位切只有 10 片、每片七八十只，
-   一次 cron 要发七八十个子请求，必然撞 50 的上限。
-
-   分片键里带日期，跨天自然失效；读的时候先按单片查（1 次 KV 读），命中就
-   在文本里把这一只的 JSON 抠出来——不 JSON.parse 整个分片，免得为一只是 7 只
-   的分片付几十毫秒 CPU。
-
-   节奏：Cron 每分钟一轮，每轮处理「尽可能多的完整分片」（约 20~25 只）。
-   按跟踪指数归并后约一千只，四十来轮；07:00 开跑，08:00 前铺满一遍，09:30
-   开盘时全市场都在 KV 里（归并规则见 groupKeyOf 上面那段，被并掉的非龙头
-   走 getPcf 的现场拉）。
-
-   08:35 开跑，跟着交易所的公布时间走：上交所「ETF公告申购赎回清单」栏目交易日
-   08:30 统一更新，深交所的静态文件实测每天 08:11–08:12 生成（HTTP Last-Modified）。
-   这时候抓到的就是今天的清单，一遍就够。
-
-   万一到点还没换（探 510300 的 TRADING_DAY 还是上一交易日）就先等着不抓——抓了
-   也要归零重抓一遍，白烧一倍请求。09:05 还没等到就按昨天的来：交易所 08:30 就该
-   换好，超过半小时属于异常，宁可先用旧的也别让盯市空手。
-*/
-const PCFS_KV = 'pcfsh-v1/';
-const PCFW_KV = 'pcfwarm-v1/';
-const PCFP_KV = 'pcfpool-v4/';
-const PCFS_TTL = 3 * 86400;       // 分片留 3 天：周末回来还能给周五的清单兜个底
-const WARM_PER_RUN = 24;          // 每轮至少这么多只（按整片取，允许超出）
-const WARM_PROBE = '510300';      // 沪深300ETF：盘前清单发布的风向标
-
-/** 分片键：沪市看前 4 位，深市看前 5 位（见上面为什么） */
-function shardOf(code) {
-  return code.charAt(0) === '5' ? code.slice(0, 4) : code.slice(0, 5);
-}
-function shardKey(day, code) {
-  return PCFS_KV + day + '/' + shardOf(code);
-}
-
-/** 从分片文本里抠出一只的 JSON：定位 → 括号配对（字符串里的括号要跳过） */
-function pickFromShard(txt, code) {
-  const tag = '"' + code + '":';
-  const at = txt.indexOf(tag);
-  if (at < 0) return null;
-  /* 值必须紧跟着一个对象。中间只要隔了别的东西（null、字符串、数字），说明这
-     个 key 不是我们想的那条，返回 null 让调用方去现场拉。
-     以前直接 indexOf('{') 往右找：碰上 `"510300":null` 这种，会一路滑到
-     **下一只**的对象开头，把它的括号配对成正主返回——于是 510300（沪深300ETF）
-     拿到了 159915（创业板ETF）的成分权重，贡献列画出 中际旭创+0.33 这种
-     沪深300 里不可能存在的数（9% 权重），而且看起来完全正常。 */
-  let s = at + tag.length;
-  while (s < txt.length) {
-    const ch = txt[s];
-    if (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t') { s++; continue; }
-    break;
-  }
-  if (txt[s] !== '{') return null;
-  let depth = 0, inStr = false;
-  for (let j = s; j < txt.length; j++) {
-    const c = txt.charCodeAt(j);
-    if (inStr) {
-      if (c === 92) j++;                    // 转义
-      else if (c === 34) inStr = false;
-      continue;
-    }
-    if (c === 34) inStr = true;
-    else if (c === 123) depth++;
-    else if (c === 125) {
-      depth--;
-      if (!depth) {
-        try { return JSON.parse(txt.slice(s, j + 1)); } catch (e) { return null; }
-      }
-    }
-  }
-  return null;
-}
-
-/** 上交所某只 ETF 今日的清单交易日；没发布时返回上一个交易日 */
-async function pcfTradingDay(code) {
-  const u = 'https://query.sse.com.cn/commonQuery.do?isPagination=false&FUNDID2=' + code
-    + '&sqlId=COMMON_SSE_CP_JJLB_ETFJJGK_GGSGSHQD_JBXX_C';
-  const r = await fetch(u, {
-    headers: {
-      'User-Agent': HOLD_UA, Accept: '*/*',
-      Referer: 'https://www.sse.com.cn/disclosure/fund/etflist/detail.shtml?fundid=' + code,
-    },
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!r.ok) throw new Error('JBXX HTTP ' + r.status);
-  const j = await r.json();
-  const x = (j && j.result && j.result[0]) || null;
-  return (x && String(x.TRADING_DAY || '').trim()) || '';
-}
-
-/* 一只指数常有一打 ETF 跟踪：沪深300 有 29 只、中证A500 有 40 只、中证500 有 29 只。
-   它们穿透出来的成分几乎一样，全抓一遍等于把同一个答案抄二十遍，一天白烧一千多
-   个子请求。所以预热只取每个指数里成交额最大的那只，其余等真被点开时再现场拉
-   （getPcf 的三级读取里，「现场拉」那一级本来就是给这种长尾准备的）。
-
-   分组用的是**界面「同指数去重」那份映射**（idx_data.js，天天基金基金档案的
-   「跟踪标的」字段，247 组 / 1449 只），不另建一套。理由很直接：预热的目的就是
-   让「界面上看得到的那些」点开就有成分，所以「哪个代码属于哪个指数」必须和界面
-   是同一个答案。之前去上交所扒 ETF_FULLNAME、去深交所 PCF 文件头攒指数代码，
-   等于把同一件事再做一遍，两份映射一旦不一致就会出现「界面显示 A、预热的却是 B」，
-   A 点开照样等五秒——这比不预热更糟，因为它看起来像缓存失效。 */
-const IX_OF = (() => {
-  const m = Object.create(null);
-  for (const k in IDX_GROUPS) for (const c of IDX_GROUPS[k]) m[c] = k;
-  return m;
-})();
-
-/* 映射指纹：计划表当天只建一次，可映射自己会更新（新基金上市、改名、并组）。
-   不带指纹的话，早八点建的 plan 会一直用到收盘，中途补进来的映射等于没生效——
-   表现就是「界面已经并到一组、预热却还按老分组各留一只」，或者反过来。
-   指纹只算一次，1686 条拼起来的 FNV，开销可以忽略。 */
-const IX_SIG = (() => {
-  const s = Object.keys(IDX_GROUPS).sort()
-    .map((k) => k + ':' + IDX_GROUPS[k].join(',')).join('|');
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) h = ((h ^ s.charCodeAt(i)) * 16777619) >>> 0;
-  return h.toString(36);
-})();
-
-/* 计划表的配方版本：除了映射，过滤/分组规则改了也得重建。映射指纹盯不到代码
-   变更——今天改成按价格剔货币基金，指纹没动，旧表就会带着那 5 只跑一整天。
-   改这些规则时手动 +1。 */
-const PLAN_REV = 2;
-
-/** 预热分组键：映射里有就按指数分，没有的（新上市、货币/债券漏网）各算一组。
- *  不退回简称猜——猜错了会把不同指数并成一个，代价是其中一只永远不预热。 */
-function groupKeyOf(code) {
-  const ix = IX_OF[code];
-  return ix ? 'i:' + ix : '#' + code;
-}
-
-/** 当天的预热顺序：每指数一只 → 成交额降序 → 按分片聚拢（片间按片内最大成交额排） */
-async function buildWarmPlan(day, env) {
-  const got = [];
-  const pages = Array.from({ length: 20 }, (_, i) => i + 1);
-  const parts = await mapLimit(pages, 4, async (pg) => {
-    const u = 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/'
-      + 'Market_Center.getHQNodeData?page=' + pg + '&num=100&sort=amount&asc=0'
-      + '&node=etf_hq_fund&symbol=&_s_r_a=page';
-    const r = await fetch(u, {
-      headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!r.ok) throw new Error('SINA HTTP ' + r.status);
-    const t = (await r.text()).trim();
-    if (!t || t === 'null' || t === '[]') return [];
-    return JSON.parse(t);
-  });
-  for (const arr of parts) {
-    for (const x of arr || []) {
-      const c = String(x.code || '').trim();
-      if (!/^\d{6}$/.test(c)) continue;
-      /* 债券 / 货币 ETF 的申购赎回清单里没有股票成分（只有现金替代和债券），
-         抓了也是白抓——实测成交额前十里有一半是这类，一轮二十只就废掉七八个
-         子请求。名字里带这些字的一律跳过；真要看它们的成分也没意义，
-         穿透算的是「哪只票在拉」，债券基金没有这个答案。
-
-         「自由现金流」「自由现金」是因子策略，名字里的「现金」不是现金管理，
-         被误伤过一次——界面上它们明明在，点开却要等五秒现场拉。 */
-      const nm = String(x.name || '');
-      if (/债|货币|短融|添益|日利|保证金|理财/.test(nm)) continue;
-      if (nm.indexOf('现金') >= 0 && !/自由现金|现金流/.test(nm)) continue;
-      /* 商品和境外指数也没有股票成分：黄金（518880 那批）、日经 / 东证 / 巴西、
-         豆粕、能源化工。实测 400 只成交额榜里这类有 21 只，每只预热要烧 1~3 个
-         子请求还必然失败，一轮二十只的预算直接被吃掉一小半。
-         注意别按「有色」筛：159980 有色ETF 是商品期货，但 159881 有色50 是股票
-         指数，同一个词两种品种，宁可留一只漏网的也不误伤。 */
-      if (/黄金|金ETF|上海金|日经|东证|巴西|豆粕|能源化工/.test(nm)) continue;
-      /* 场内货币 / 理财 ETF 兜底：价格恒在 100 元（面值 100，收益按日摊进净值），
-         而股票 ETF 最贵的也就十几块。名字过滤漏了 5 只——招商财富宝、鹏华添利、
-         华安日日鑫、招商快线、快钱汇添富，全都不带「货币」「理财」二字。它们的
-         PCF 只有现金替代和债券，抓一次必然白烧一两个子请求。补关键词是补不完的
-         （新货币基金起名几乎不用「货币」，用的是「快线」「添利」「财富宝」），
-         按价格一刀切反而稳。 */
-      if (+x.trade > 50) continue;
-      got.push({ c, a: +x.amount || 0, m: String(x.name || '') });
-    }
-  }
-  if (!got.length) throw new Error('取不到 ETF 列表');
-
-  /* 同指数只留成交额最大的一只。用 Map 边遍历边比，天然保留最大者，
-     顺便记下被并掉的只数，好在 /api/pcfwarm 里对账。 */
-  const byCore = new Map();
-  let exact = 0;      // 走指数映射分到组的只数（剩下的是映射里没有、各算一组的）
-  for (const x of got) {
-    const k = groupKeyOf(x.c);
-    if (k.charCodeAt(0) === 105) exact++;   // 'i:' 有指数映射、'#' 独立成组
-    const cur = byCore.get(k);
-    if (!cur || x.a > cur.a) byCore.set(k, x);
-  }
-  const leaders = [...byCore.values()];
-  const dropped = got.length - leaders.length;
-
-  /* 自选无条件进清单：用户天天看的那几十只，不该因为是「同指数里的非龙头」
-     而在盘中第一次点开时等一次现场拉。自选取不到不影响主流程。
-
-     撞指数时**自选顶掉代表**，不是代表顶掉自选：159919 和 510300 都跟沪深300，
-     穿透出来的成分是同一批股票，一份就够；留谁取决于谁更可能被点开。自选是用户
-     自己钉在那里的（每天第一眼看的就是它），代表只是当天成交额排第一的那只，
-     明天就可能换人。所以让自选占位，被顶掉的那只点开时走三级现场拉——它本来就是
-     「明天不一定在名单里」的角色。
-     一个组只让给第一个自选：同一指数自选了两只时，第二个计进 selfDup 并掉，
-     否则两只互相顶，最终留下谁取决于遍历顺序，那种不确定性最难查。 */
-  const amt = new Map(got.map((x) => [x.c, x.a]));
-  const keep = new Map(leaders.map((x) => [x.c, x]));
-  const grpTaken = new Map();          // 指数组 -> 占位的 code
-  const grpSelf = new Set();           // 该组的占位是否来自自选（自选之间不再互顶）
-  for (const x of leaders) grpTaken.set(groupKeyOf(x.c), x.c);
-  let selfAdd = 0;                     // 自选开了个新组（映射里没有它的指数）
-  let selfSwap = 0;                    // 自选顶掉了同组的代表
-  let selfDup = 0;                     // 同组已有自选，这只并掉
-  try {
-    if (env && env.WATCH) {
-      const raw = await env.WATCH.get(WATCH_KEY);
-      const arr = raw ? JSON.parse(raw) : [];
-      if (Array.isArray(arr)) {
-        for (const c of arr) {
-          const code = String(c);
-          if (!/^\d{6}$/.test(code) || keep.has(code)) continue;
-          const gk = groupKeyOf(code);
-          if (grpTaken.has(gk)) {
-            if (grpSelf.has(gk)) { selfDup++; continue; }
-            keep.delete(grpTaken.get(gk));
-            grpSelf.add(gk);
-            selfSwap++;
-          } else {
-            grpSelf.add(gk);
-            selfAdd++;
-          }
-          grpTaken.set(gk, code);
-          keep.set(code, { c: code, a: amt.get(code) || 0, m: '' });
-        }
-      }
-    }
-  } catch (e) { /* 自选读失败：这轮就只预热龙头 */ }
-
-  const picked = [...keep.values()];
-  const byShard = new Map();
-  for (const x of picked) {
-    const k = shardOf(x.c);
-    if (!byShard.has(k)) byShard.set(k, []);
-    byShard.get(k).push(x);
-  }
-  const groups = [...byShard.values()];
-  for (const g of groups) g.sort((a, b) => b.a - a.a);
-  groups.sort((a, b) => b[0].a - a[0].a);
-  const codes = [];
-  for (const g of groups) for (const x of g) codes.push(x.c);
-  /* 不变量：codes 里每个指数组最多出现一次（grpTaken 保证），所以
-     n === grp + selfAdd，自选被并掉的只数单独记在 selfDup 里。
-     之前是 n 比 grp 多 1、又查不出多的那只是谁——就是 159919 与 510300 撞组。 */
-  return { day, n: codes.length, codes, grp: byCore.size, dropped,
-           selfAdd, selfSwap, selfDup, all: got.length, exact, sig: IX_SIG + '.' + PLAN_REV };
-}
-
-/** 预热阶段抓一只：上交所重试 2 次，深交所只认今天的文件 */
-async function pcfForWarm(code) {
-  if (code.charAt(0) !== '5') return fetchPcfSzse(code, 2);
-  let last = null;
-  for (let a = 0; a < 3; a++) {
-    try { return await fetchPcfSse(code); } catch (e) {
-      last = e;
-      await new Promise((r) => setTimeout(r, 150 + a * 200));
-    }
-  }
-  throw last || new Error('PCF 失败');
-}
-
-/**
- * 跑一轮预热。返回进度：{ day, i, n, got, wrote, done, wait }
- * 设计成「一轮 = 若干完整分片」，所以每片只写一次，不做 read-modify-write。
- */
-async function warmRound(env) {
-  if (!env || !env.WATCH) return { ok: false, error: '没有 KV 绑定，预热无从谈起' };
-  const day = cstDay();
-  // 今日写额度见顶就整轮别跑：跑了也写不进去，只会重复抓同一批、白烧上游请求
-  if (kvw.day === day && kvw.n >= KV_WRITE_CAP) return { ok: true, budget: true, day };
-
-  let plan = null;
-  try { plan = await env.WATCH.get(PCFP_KV + day, 'json'); } catch (e) { /* 重建 */ }
-  let built = false;
-  /* 映射当天有更新就重建：计划表是「哪个指数留哪只」的快照，快照比映射旧，
-     会出现同一指数里两只都被预热（新并入的那只还在按旧分组独立成组），
-     或者该留的没留。重建一次 = 20 页列表，一天至多几次。 */
-  if (!plan || !plan.codes || !plan.codes.length || plan.sig !== IX_SIG + '.' + PLAN_REV) {
-    plan = await buildWarmPlan(day, env);
-    built = true;
-    try {
-      await env.WATCH.put(PCFP_KV + day, JSON.stringify(plan), { expirationTtl: PCFS_TTL });
-    } catch (e) { /* 写不进就下一轮重建，代价是又拉一次列表 */ }
-  }
-
-  let st = null;
-  try { st = await env.WATCH.get(PCFW_KV + day, 'json'); } catch (e) { /* 从头开始 */ }
-  if (!st || typeof st.i !== 'number' || st.n !== plan.n) {
-    st = { i: 0, n: plan.n, ok: 0, fail: 0, t: 0, pday: '', probeAt: 0, refresh: 0 };
-  }
-
-  // 建计划这一轮不抓清单：20 页列表已经吃掉不少子请求，再抓二十几只容易撞上限
-  if (built) {
-    /* 重建了计划就得把游标归零：codes 内容换了，接着旧 i 往下抓会漏掉新进来的
-       那几只，而它们恰恰是这次重建的原因。 */
-    try {
-      await env.WATCH.put(PCFW_KV + day,
-        JSON.stringify({ i: 0, n: plan.n, ok: 0, fail: 0, t: 0, pday: '', probeAt: 0, refresh: 0 }),
-        { expirationTtl: PCFS_TTL });
-    } catch (e) { /* 写不进就等下一轮 st 的 n 判断兜住 */ }
-    return { ok: true, built: true, day, i: 0, n: plan.n, grp: plan.grp, dropped: plan.dropped, selfAdd: plan.selfAdd, selfSwap: plan.selfSwap, selfDup: plan.selfDup, all: plan.all, exact: plan.exact };
-  }
-
-  /* 清单日期探测：两个用途——还没开抓时判断要不要等，抓过之后判断要不要归零重抓。
-
-     上交所的成分接口不带日期、深交所的文件按日命名，所以"这份是不是今天的"只能
-     问 510300 的基本信息（TRADING_DAY）。8:35 开跑时它应该已经是今天；如果还是
-     昨天，说明交易所没换，先等（抓手一轮就白抓一轮）。抓过之后再探到日期变了，
-     说明遇上了延迟发布，把游标按回 0 重抓一遍，成交额大的先换成新组合；重抓是
-     原地覆盖分片，不会出现半张空表。
-
-     这个诊断接口自己会抽风（实测一半请求回 System Error），所以 5 分钟内只探一次，
-     结果连同 probeAt 一起存在状态里跨轮复用。 */
-  if (!st.probeAt || Date.now() - st.probeAt > 5 * 60e3) {
-    let tday = '';
-    for (let a = 0; a < 3; a++) {
-      try { tday = await pcfTradingDay(WARM_PROBE); } catch (e) { tday = ''; }
-      if (tday === day) break;
-      await new Promise((r) => setTimeout(r, 150 + a * 250));
-    }
-    st.probeAt = Date.now();
-    if (tday) {
-      if (!st.pday) st.pday = tday;
-      else if (tday !== st.pday) {
-        st.pday = tday;
-        if (st.i > 0) { st.i = 0; st.refresh = (st.refresh || 0) + 1; }
-      }
-    }
-
-    /* 一只都还没抓、又明确看到交易所还挂着上一交易日的清单：等，别抓。
-       8:30 是上交所公布的固定时点，9:05 还没等到就按昨天的来（交易所延迟属于
-       异常，这时候让盯市空手比用旧清单更糟）。 */
-    const cst = new Date(Date.now() + 8 * 3600e3);
-    const hm = cst.getUTCHours() * 100 + cst.getUTCMinutes();
-    if (st.i === 0 && st.pday && st.pday !== day && hm < 905) {
-      try { await env.WATCH.put(PCFW_KV + day, JSON.stringify(st), { expirationTtl: PCFS_TTL }); } catch (e) { /* 忽略 */ }
-      return { ok: true, wait: true, day, sse: st.pday, i: 0, n: plan.n, grp: plan.grp, dropped: plan.dropped, selfAdd: plan.selfAdd, selfSwap: plan.selfSwap, selfDup: plan.selfDup, exact: plan.exact };
-    }
-  }
-
-  if (st.i >= plan.n) {
-    /* 收工之后再每个 cron 都写一次进度，纯粹是白烧额度：一天 96 次写，只为记一句
-       「还是做完了」。只在第一次完成时落一个标记，之后读到的 st 自己就带 done。 */
-    if (!st.done) {
-      st.done = 1;
-      try { await env.WATCH.put(PCFW_KV + day, JSON.stringify(st), { expirationTtl: PCFS_TTL }); } catch (e) { /* 忽略 */ }
-    }
-    return { ok: true, done: true, day, i: st.i, n: st.n, pday: st.pday, refresh: st.refresh, grp: plan.grp, dropped: plan.dropped, selfAdd: plan.selfAdd, selfSwap: plan.selfSwap, selfDup: plan.selfDup, exact: plan.exact };
-  }
-
-  // 从游标开始，按整片累加到 WARM_PER_RUN 只以上（片不切，保证每片只写一次）
-  const from = st.i;
-  let to = from;
-  while (to < plan.n) {
-    const sh = shardOf(plan.codes[to]);
-    let end = to;
-    while (end + 1 < plan.n && shardOf(plan.codes[end + 1]) === sh) end++;
-    to = end + 1;
-    if (to - from >= WARM_PER_RUN) break;
-  }
-  const batch = plan.codes.slice(from, to);
-
-  const res = {};
-  let ok = 0, fail = 0;
-  await mapLimit(batch, 3, async (code) => {
-    try {
-      const p = await pcfForWarm(code);
-      if (p && p.items && p.items.length) { res[code] = p; ok++; } else fail++;
-    } catch (e) { fail++; }
-  });
-
-  const shards = {};
-  for (const code of Object.keys(res)) {
-    const k = shardOf(code);
-    (shards[k] = shards[k] || {})[code] = res[code];
-  }
-  let wrote = 0;
-  for (const k of Object.keys(shards)) {
-    if (!kvWriteAllowed('pcf-shard')) break;   // 额度见顶就停手，剩下的走现场拉
-    try {
-      await env.WATCH.put(PCFS_KV + day + '/' + k, JSON.stringify(shards[k]), { expirationTtl: PCFS_TTL });
-      wrote++;
-    } catch (e) { /* 单片写失败，下一轮不会补（游标已过），盘中退回现场拉 */ }
-  }
-
-  st = { ...st, i: to, n: plan.n, ok: st.ok + ok, fail: st.fail + fail, t: Date.now() };
-  try { await env.WATCH.put(PCFW_KV + day, JSON.stringify(st), { expirationTtl: PCFS_TTL }); } catch (e) { /* 忽略 */ }
-  return {
-    ok: true, day, i: st.i, n: st.n, got: ok, fail, wrote, done: st.i >= st.n,
-    pday: st.pday, refresh: st.refresh, grp: plan.grp, dropped: plan.dropped, selfAdd: plan.selfAdd, selfSwap: plan.selfSwap, selfDup: plan.selfDup, all: plan.all, exact: plan.exact,
-  };
-}
-
-/* ---------------------------------------------------------------- 涨速榜
-   一分钟点只有「价格 + 这一分钟的量」，没有涨速字段（东财的 f22 在这台机器
-   上 TLS 层就不通，见 README）。所以 3/5 分钟涨速只能自己从分时里回溯算。
-
-   两个口径上的坑，都是收盘数据一眼能看出来的：
-
-   1) 横轴不是等距的。11:30 之后直接跳 13:00，午后第一分钟回溯 3 格会落到
-      上午 11:28——那不是「3 分钟涨速」，是把午休的跳空算进来了。所以用
-      slot（9:30 起算的交易分钟序号，午休折叠）而不是数组下标来回溯。
-
-   2) 15:00 那一根不是一分钟。14:57–14:59 没有连续竞价数据，收盘集合竞价
-      的成交全部记在 15:00 名下，量常是平时一根的 4~10 倍。按 1 分钟算量比
-      会凭空多出 10 倍放量，所以它的权重记 4 分钟。 */
-function slotOf(t) {
-  const h = +t.slice(0, 2), m = +t.slice(3, 5);
-  const x = h * 60 + m;
-  return x <= 690 ? x - 570 : x - 780 + 120;
-}
-function weightOf(t) { return t === '15:00' ? 4 : 1; }
-
-/**
- * 当日 09:30 至今的走势，降采样到最多 48 点，**每个点是以今开为基准的涨跌幅（%）**。
- *
- * 给前端画迷你线用——「+0.31%」这个数字看不出是一路缓涨还是最后两笔拉起来，
- * 形状才看得出。原先只取最近 20 分钟，只能看到「刚才这一下」，上午冲高、午后
- * 回落这种全天节奏全被截掉了；改成全天之后，「现在这个位置是从哪儿走过来的」
- * 直接能从线的形状读出来。
- *
- * 为什么传百分比而不是价格：ETF 的价格最小变动单位是 0.001，512000 那种 0.48
- * 元的低价品种，一整天在 0.483–0.486 之间走，只有三个台阶——画在 24 像素高的
- * 框里就是一段阶梯，看不出形状。换成相对今开的百分比，同样的行情能落到 0.01%
- * 的刻度上，而 0.62% 的振幅也就能画出六十多级。顺带还统一了纵向语义：中线永远
- * 是今开，不用每行自己去猜基准价。
- *
- * 采样按点数均分，正好等于按交易分钟均分：分时数据本身就是一分钟一个点、
- * 午休没有点，所以 11:30 到 13:00 之间不会凭空多出一段平线。
- *
- * 只传百分比不传量，40 只 × 48 点约 9KB（gzip 后三成）。
- */
-function trailOf(pts) {
-  if (!pts.length) return [];
-  const base = pts[0][1];
-  if (!(base > 0)) return [];
-  const pct = (v) => +(((v / base) - 1) * 100).toFixed(2);
-  if (pts.length <= 48) return pts.map((x) => pct(x[1]));
-  const out = [];
-  for (let k = 0; k < 48; k++) out.push(pct(pts[Math.round((k * (pts.length - 1)) / 47)][1]));
-  return out;
-}
-
-/**
- * @param {Array} pts [[时刻, 价, 均价, 量], ...]（已按时间升序）
- * @param {number} wmin 回看窗口（分钟）
- * @returns {{r:number, q:number, p:number, t:string, sp:number}|null}
- *   r = 区间涨幅%，q = 量比（最近窗口的每分钟量 ÷ 此前 30 分钟的每分钟量），
- *   sp = 实际跨度（分钟）。sp 明显大于 wmin 说明基准点被数据缺口推远了。
- */
-function calcSpeed(pts, wmin) {
-  const n = pts.length;
-  if (n < 4) return null;
-  const last = pts[n - 1];
-  const sl = slotOf(last[0]);
-  let j = -1;
-  for (let k = n - 1; k >= 0; k--) {
-    if (slotOf(pts[k][0]) <= sl - wmin) { j = k; break; }
-  }
-  if (j < 0) return null;
-  /* 基准点落在上午、终点落在下午 = 这个窗口跨了午休。数值上算得出来（
-     11:27 → 13:00 的价差是真实的），但它不是「盘中 3 分钟拉起来」，而是
-     把 93 分钟的跳空塞进 3 分钟，还会顺带把午休后的第一波量算成十几倍
-     放量（实测 512880 在 13:00 那个点 q=14.9）。比少几行数据糟得多。
-
-     判据必须用原始时刻字符串、不能用 slot：11:30 和 13:00 的 slot 都是
-     120（午休折叠），只看 slot 的话 11:27 到 11:30 这段正常窗口会被一起误杀。
-
-     但也不能整段返回 null：那样 13:00 一过整个榜单会空掉三四分钟。折中办
-     法是退到午后第一根做基准（等于「午后开盘以来」的涨速），此时 sp 会
-     小于窗口，前端按 sp 标 ~ 说明窗口不足。13:00 这个点本身没有可比基准
-     （前一根是 11:30），只能空着。 */
-  const tj = pts[j][0], tl = last[0];
-  if (tj <= '11:30' && tl >= '13:00') {
-    j = n - 2;
-    if (j < 0 || pts[j][0] <= '11:30') return null;
-  }
-  const base = pts[j][1];
-  if (!(base > 0)) return null;
-  const r = (last[1] / base - 1) * 100;
-
-  let num = 0, numW = 0;
-  for (let k = j + 1; k < n; k++) { num += pts[k][3]; numW += weightOf(pts[k][0]); }
-  const floor = slotOf(pts[j][0]) - 30;
-  let den = 0, denW = 0;
-  for (let k = j; k >= 0; k--) {
-    if (slotOf(pts[k][0]) < floor) break;
-    den += pts[k][3]; denW += weightOf(pts[k][0]);
-  }
-  const q = (numW > 0 && denW > 0 && den > 0) ? (num / numW) / (den / denW) : 0;
-
-  return { r, q, p: last[1], t: last[0], sp: sl - slotOf(pts[j][0]) };
-}
-
-/** 稳定的字符串指纹：进缓存 key 用，避免把 40 个代码原样拼进 URL */
-function fpOf(s) {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = (h * 0x01000193) >>> 0;
-  }
-  return h.toString(36) + '_' + s.length;
-}
-
-/**
- * 一次算一批标的的 3/5 分钟涨速。
- *
- * 池子由前端挑好再传进来，不在服务端自己筛：服务端要筛就得先把全市场快照
- * 解析一遍，629KB JSON 在免费版 10ms CPU 里根本放不下（现有 /api/all 用
- * 字符串拼接绕开 JSON.parse 就是同一个原因）。前端手里本来就有这份快照。
- *
- * 代码数量硬上限 48：Cloudflare 免费计划每个请求最多 50 个子请求，
- * 留 2 个余量给缓存读写和兜底。沙箱版不受这个限制，但不放宽——
- * 一处代码两个运行时，口径必须一样。
- */
-const SPEED_MAX = 48;
-async function serveSpeed(ctx, codes) {
-  const list = codes.slice(0, SPEED_MAX);
-  const stamp = fpOf(list.join(','));
-  const bucket = Math.floor(Date.now() / 30000);
-  /* v2：pv 从「价格数组」改成了「相对今开的百分比数组」，键里必须带上版本，
-     否则部署后最先点开的几个人会撞上 30 秒内的旧缓存，前端按百分比画价格，
-     整条线会飞出框外。 */
-  const key = new Request('https://etf-board.internal/speed/v2/' + stamp + '/' + bucket, { method: 'GET' });
-  const cache = await getCache();
-  if (cache) {
-    try {
-      const hit = await cache.match(key);
-      if (hit) return hit;
-    } catch (e) { /* 缓存读失败不影响主流程 */ }
-  }
-
-  const t0 = Date.now();
-  // 并发 16：实测 40 只并发 40 也就 64ms，但新浪对突发连接敏感（全量快照
-  // 20 页并发 20 会被限速），这里保守一档，换来的是不会抖。
-  const parts = await mapLimit(list, 16, async (c) => {
-    try {
-      const pts = await fetchMin(c);
-      const a = calcSpeed(pts, 3);
-      const b = calcSpeed(pts, 5);
-      if (!a) return null;
-      return { c, p: a.p, r3: +a.r.toFixed(3), r5: b ? +b.r.toFixed(3) : null,
-        q3: +a.q.toFixed(2), q5: b ? +b.q.toFixed(2) : null,
-        t: a.t, sp: a.sp, pv: trailOf(pts) };
-    } catch (e) { return null; }
-  });
-  const rows = parts.filter(Boolean);
-  const res = json({
-    ok: true, n: rows.length, ask: list.length,
-    ms: Date.now() - t0, rows,
-  }, 30);
-  if (cache && ctx && typeof ctx.waitUntil === 'function') {
-    try { ctx.waitUntil(cache.put(key, res.clone())); } catch (e) { /* 忽略 */ }
-  }
-  return res;
-}
-
-/* 盯市提醒的日线基线：250 日高低、MA20、布林、20 日均额，一只一组数字。
-   为什么不在页面里逐只拉 /api/hist：池子里 200 多只，一只是 28KB 二进制，
-   全拉一遍 6MB、200 多次请求——提醒是后台持续跑的，这个成本不能接受。
-   这里一份 15KB、一次请求，盘中 10 分钟缓存够用（基线一天只变一次）。 */
-async function serveEtfBase(env) {
-  if (!histSource(env)) {
-    return json({ ok: false, code: 'NO_SOURCE', error: '未配置历史数据源' });
-  }
-  try {
-    const a = await readAsset(env, 'etf_base.json');
-    if (!a) return json({ ok: false, code: 'NOT_FOUND', error: 'data 分支还没有 etf_base.json' });
-    const txt = await a.text();
-    return new Response(txt, {
-      headers: {
-        ...CORS,
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'public, max-age=600',
-      },
-    });
-  } catch (e) {
-    return json({ ok: false, code: 'FETCH_ERR', error: String(e.message || e) });
-  }
-}
-
-/**
- * 指数估值分位：汇总表 + 单指数 PE 曲线
- * =====================================
- * 不带 code 时发汇总表（483 个指数，含「无 PE 口径」的那 159 个，约 110KB，
- * 里面还带一张 ETF→指数的反查表，前端在弹窗里只有 ETF 代码）。
- * 带 code 时发该指数的 PE 曲线，纯文本「交易日\tPE」一行一条，原样透传——
- * 324 条曲线合起来 5MB，而用户一次只看一条，按需取才对。
- *
- * 曲线用 Cache-Control 6 小时：PE 一天只变一次，没必要每次回源。
- * 汇总表给 30 分钟：它跟着每日流水线变，但也只在打开估值 tab 时请求一次。
- */
-async function serveIdxPe(env, url) {
-  if (!histSource(env)) {
-    return json({ ok: false, code: 'NO_SOURCE', error: '未配置历史数据源' });
-  }
-  const code = (url.searchParams.get('code') || '').trim();
-  try {
-    if (code) {
-      if (!/^[0-9A-Za-z]{4,10}$/.test(code)) return json({ ok: false, error: 'code 格式不对' });
-      const a = await readAsset(env, 'idxpe/' + code + '.txt');
-      if (!a) return json({ ok: false, code: 'NOT_FOUND', error: '该指数没有 PE 曲线' });
-      return new Response(a.body, {
-        headers: {
-          ...CORS,
-          'Content-Type': 'text/plain; charset=utf-8',
-          'Cache-Control': 'public, max-age=21600',
-        },
-      });
-    }
-    const a = await readAsset(env, 'idx_pe.json');
-    if (!a) return json({ ok: false, code: 'NOT_FOUND', error: 'data 分支还没有 idx_pe.json' });
-    const txt = await a.text();
-    return new Response(txt, {
-      headers: {
-        ...CORS,
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'public, max-age=1800',
-      },
-    });
-  } catch (e) {
-    return json({ ok: false, code: 'FETCH_ERR', error: String(e.message || e) });
-  }
-}
-
-async function serveResearch(env) {
-  if (!histSource(env)) {
-    return json({ ok: false, code: 'NO_SOURCE', error: '未配置历史数据源' });
-  }
-  try {
-    const a = await readAsset(env, 'research.json');
-    if (!a) return json({ ok: false, code: 'NOT_FOUND', error: 'data 分支还没有 research.json' });
-    const txt = await a.text();
-    return new Response(txt, {
-      headers: {
-        ...CORS,
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'public, max-age=1800',
-      },
-    });
-  } catch (e) {
-    return json({ ok: false, code: 'FETCH_ERR', error: String(e.message || e) });
-  }
-}
-
-// ---------------------------------------------------------------- 部署自检
-/**
- * 部署完第一件事就是访问 /api/status：它把「R2 绑没绑、KV 绑没绑、
- * 历史数据是哪天的」一次说清，省得去翻日志猜。
- */
-/* 构建指纹：部署流水线拿它证明线上跑的就是这次构建。
- *
- * 两条来源，因为线上那份代码不是 dist/worker.js：
- *   INLINE_BUILD  部署前由 CI 直接 sed 进源码（也由 build.mjs 换成「时间 + sha」
- *                 给粘贴部署用）。写进代码里的东西，Dashboard 上的旧变量盖不住。
- *   env.BUILD     部署命令 `--var BUILD:<sha>` 注进来，给不经过 CI 的部署兜底。
- *
- * 为什么改成代码优先：2026-11-20 那次 `--var BUILD:a75a339` 命令行确认收到了
- * （wrangler 打印 `- BUILD: "(hidden)"`），版本也挂到 100% 了，但 /api/status
- * 返回的还是上一版的 sha。同名的 var 在 Cloudflare 上被更早设置过之后就再也
- * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
- * 把 sha 写进源码，让它是「代码」而不是「配置」。
- */
-const INLINE_BUILD = '2026-12-03T07:31:48Z dc585918-dirty';
-function buildOf(env) {
-  if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
-  const v = env && env.BUILD;
-  return (v && String(v)) || INLINE_BUILD;
-}
-
-async function serveStatus(env) {
-  const src = histSource(env);
-  const out = {
-    ok: true,
-    build: buildOf(env),
-    bindings: { r2: src === 'r2', kv: !!(env && env.WATCH), gh: src === 'gh' },
-    hist: null,
-    watch_n: null,
-    quote: null,
-  };
-  if (src) {
-    try {
-      const m = await readAsset(env, 'manifest.json');
-      if (m) {
-        const j = JSON.parse(await m.text());
-        out.hist = {
-          source: src,
-          last_trade_date: j.last_trade_date,
-          codes: j.codes,
-          format: j.hist && j.hist.format,
-          cols: j.hist && j.hist.cols ? j.hist.cols.length : null,
-          bytes: j.hist && j.hist.bytes,
-        };
-      } else {
-        out.hist = {
-          error: src === 'r2'
-            ? 'R2 里没有 manifest.json，Actions 还没跑过？'
-            : 'data 分支里没有 manifest.json，Actions 还没跑过？',
-        };
-      }
-    } catch (e) {
-      out.hist = { error: String(e.message || e) };
-    }
-  }
-  if (env && env.WATCH) {
-    try {
-      const v = await env.WATCH.get(WATCH_KEY, 'json');
-      out.watch_n = Array.isArray(v) ? v.length : 0;
-    } catch (e) { out.watch_n = -1; }
-  }
-  return json(out);
-}
-
-// ---------------------------------------------------------------- 访问门禁
-// 为什么做在 Worker 里而不是 Cloudflare Access：
-// Access 只能挂在「自定义域名 / 路由」上，对 *.workers.dev 这个默认域名
-// 一律不生效——也就是说开了 Access 也照样谁都能打开 workers.dev 地址。
-// 想用 Access 就得先有域名并绑上去。没有域名时，唯一可靠的做法是自己守住门口。
-//
-// 机制：口令存 env.ACCESS_PASS（wrangler secret / Dashboard 变量），
-// 绝不写进代码——仓库是 public 的，写进去等于没锁。
-// 校验通过后种一个 HttpOnly Cookie，值是 HMAC(口令)，无法伪造；
-// 服务端不存会话，所以不需要 KV，也不必担心重启丢失。
-// 没登录的人拿不到 HTML，也拿不到任何 /api/* 数据。
-
-const CK = 'etfb';
-const CK_SALT = 'etf-board::gate::v1';
-const CK_AGE = 60 * 60 * 24 * 365;
-
-const TEE = new TextEncoder();
-
-function b64url(bytes) {
-  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  let s = '';
-  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-// Cookie 值由口令单向推导：口令换了，所有人的旧 Cookie 立刻失效。
-async function gateToken(pass) {
-  const key = await crypto.subtle.importKey(
-    'raw', TEE.encode(pass), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
-  );
-  const sig = await crypto.subtle.sign('HMAC', key, TEE.encode(CK_SALT));
-  return b64url(sig).slice(0, 43);
-}
-
-// 定长比较，避免按字符提前返回造成的时序侧信道
-function safeEq(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
-  let d = 0;
-  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return d === 0;
-}
-
-function readCookie(header, name) {
-  if (!header) return '';
-  for (const raw of header.split(';')) {
-    const s = raw.trim();
-    const i = s.indexOf('=');
-    if (i > 0 && s.slice(0, i) === name) return s.slice(i + 1);
-  }
-  return '';
-}
-
-// 只接受站内相对路径，挡住 /__auth?next=https://evil.com 这类开放重定向
-function safeNext(n) {
-  if (!n || typeof n !== 'string' || n[0] !== '/' || n[1] === '/') return '/';
-  if (n.startsWith('/__')) return '/';
-  return n.slice(0, 200);
-}
-
-// 单 isolate 内的失败计数：挡脚本爆破，够用且零成本。
-// isolate 之间不共享，但爆破请求会落到多个 isolate 上，同样会被各拦一道。
-const _fail = new Map();
-const FAIL_MAX = 6;
-const FAIL_WIN = 10 * 60 * 1000;
-const FAIL_LOCK = 10 * 60 * 1000;
-
-function ipOf(request) {
-  // Cloudflare 一定带 CF-Connecting-IP；沙箱/容器版走反向代理，只有 X-Forwarded-For。
-  // 少了这个兜底，Node 下所有请求都会算成同一个 'anon'，失败锁定会互相牵连。
-  return request.headers.get('CF-Connecting-IP')
-    || (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim()
-    || 'anon';
-}
-
-function gateLocked(ip) {
-  const rec = _fail.get(ip);
-  if (!rec) return 0;
-  const now = Date.now();
-  if (rec.until && rec.until > now) return Math.ceil((rec.until - now) / 1000);
-  if (now - rec.t > FAIL_WIN) { _fail.delete(ip); return 0; }
-  return 0;
-}
-
-function gateFail(ip) {
-  if (_fail.size > 5000) _fail.clear();
-  const now = Date.now();
-  const rec = _fail.get(ip) || { n: 0, t: now, until: 0 };
-  if (now - rec.t > FAIL_WIN) { rec.n = 0; rec.t = now; }
-  rec.n++;
-  if (rec.n >= FAIL_MAX) { rec.until = now + FAIL_LOCK; rec.n = 0; }
-  _fail.set(ip, rec);
-}
-
-function esc(s) {
-  return String(s).replace(/[&<>"']/g, (c) => (
-    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
-  ));
-}
-
-function gatePage(next, err) {
-  const e = err === 'bad' ? '口令不对，再试一次' : err === 'lock' ? '尝试次数过多，请 10 分钟后再来' : '';
-  return `<!doctype html><html lang="zh-CN"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow,noarchive">
-<meta name="color-scheme" content="dark">
-<title>需要口令</title>
-<style>
-:root{--bg:#0f1115;--bg2:#161a21;--line:#262c37;--txt:#e6e9ef;--txt2:#9aa4b2;--txt3:#5f6b7d;--acc:#3b82f6}
-*{box-sizing:border-box;margin:0;padding:0}
-html,body{height:100%}
-body{background:radial-gradient(1000px 600px at 50% -10%,#182030 0%,var(--bg) 55%);
-color:var(--txt);display:flex;align-items:center;justify-content:center;padding:20px;
-font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
--webkit-font-smoothing:antialiased}
-.box{width:100%;max-width:340px;background:var(--bg2);border:1px solid var(--line);
-border-radius:14px;padding:28px 24px 22px;box-shadow:0 20px 50px -20px #000}
-.brand{font-size:15px;font-weight:600;letter-spacing:.5px;margin-bottom:6px}
-.brand i{font-style:normal;color:var(--acc)}
-.sub{color:var(--txt2);font-size:12.5px;margin-bottom:20px}
-input{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;
-padding:11px 13px;color:var(--txt);font-size:14px;outline:none;transition:.15s}
-input:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgb(59 130 246 / 15%)}
-button{width:100%;margin-top:12px;background:var(--acc);border:0;border-radius:8px;
-padding:11px;color:#fff;font-size:13.5px;font-weight:500;cursor:pointer;transition:.15s}
-button:hover{background:#2f74e0}
-button:active{transform:translateY(1px)}
-.err{color:#f87171;font-size:12px;margin-top:10px;min-height:16px}
-.tip{color:var(--txt3);font-size:11px;margin-top:14px;line-height:1.5}
-</style></head><body>
-<form class="box" method="POST" action="/__auth">
-  <div class="brand">ETF<i> · BOARD</i></div>
-  <div class="sub">私有面板，请输入访问口令</div>
-  <input name="p" type="password" autocomplete="current-password" placeholder="访问口令"
-         autofocus required ${err === 'lock' ? 'disabled' : ''}>
-  <input type="hidden" name="next" value="${esc(next)}">
-  <button type="submit" ${err === 'lock' ? 'disabled' : ''}>进入</button>
-  <div class="err">${esc(e)}</div>
-  <div class="tip">通过后这台浏览器会记住一年，不必每次输入。</div>
-</form></body></html>`;
-}
-
-// 口令没配置时既不能放行（等于没锁），也不能只丢一个 500（用户不知道该干嘛）。
-// 给一张说明页：不泄露任何行情数据，只告诉你下一步怎么做。
-const NO_PASS_PAGE = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>未配置口令</title>
-<style>body{background:#0f1115;color:#e6e9ef;font:14px/1.8 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
-display:flex;align-items:center;justify-content:center;height:100vh;margin:0;padding:24px}
-.b{max-width:460px;background:#161a21;border:1px solid #262c37;border-radius:12px;padding:26px 26px 20px}
-h1{font-size:15px;margin:0 0 10px}p{color:#9aa4b2;font-size:13px;margin:0 0 10px}
-code{background:#0f1115;border:1px solid #262c37;border-radius:5px;padding:2px 6px;color:#7dd3fc;font-size:12.5px}
-</style></head><body><div class="b">
-<h1>站点已上锁，但还没设口令</h1>
-<p>为防止公开访问，Worker 在没有 <code>ACCESS_PASS</code> 时会拒绝一切请求——包括你自己。</p>
-<p>去 Cloudflare Dashboard → Workers → <b>etf-board</b> → Settings → Variables，
-新增变量 <code>ACCESS_PASS</code>，值填一串只有你知道的口令，保存后再刷新本页。</p>
-<p>命令行等价操作：<code>npx wrangler secret put ACCESS_PASS</code></p>
-</div></body></html>`;
-
-const htmlNoStore = {
-  'Content-Type': 'text/html; charset=utf-8',
-  'Cache-Control': 'no-store, must-revalidate',
-  'X-Robots-Tag': 'noindex, nofollow, noarchive',
-};
-
-async function gateCheck(request, env, url) {
-  const p = url.pathname;
-
-  // 静态噪音直接吞掉，不必过门禁
-  if (p === '/favicon.ico' || p === '/robots.txt') {
-    return new Response(null, { status: 204, headers: { 'X-Robots-Tag': 'noindex' } });
-  }
-
-  const pass = (env && env.ACCESS_PASS) || '';
-
-  // 退出登录：清 Cookie 回门口
-  if (p === '/__out') {
-    return new Response(null, {
-      status: 302,
-      headers: {
-        Location: '/',
-        'Set-Cookie': `${CK}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,
-      },
-    });
-  }
-
-  if (p === '/__auth') {
-    if (!pass) return new Response(NO_PASS_PAGE, { status: 503, headers: htmlNoStore });
-    const ip = ipOf(request);
-    const left = gateLocked(ip);
-    if (left) return new Response(gatePage('/', 'lock'), { status: 429, headers: htmlNoStore });
-
-    let form;
-    try {
-      form = new URLSearchParams(await request.text());
-    } catch (e) {
-      form = new URLSearchParams();
-    }
-    const next = safeNext(form.get('next') || '/');
-
-    if (safeEq(form.get('p') || '', pass)) {
-      _fail.delete(ip);
-      const tok = await gateToken(pass);
-      return new Response(null, {
-        status: 302,
-        headers: {
-          Location: next,
-          'Set-Cookie': `${CK}=${tok}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${CK_AGE}`,
-        },
-      });
-    }
-    gateFail(ip);
-    // 失败故意慢半拍，把撞库速度压下来（sleep 只耗墙钟，不耗 10ms CPU 预算）
-    await new Promise((r) => setTimeout(r, 600));
-    return new Response(gatePage(next, 'bad'), { status: 401, headers: htmlNoStore });
-  }
-
-  if (!pass) {
-    const h = { ...CORS, 'Cache-Control': 'no-store' };
-    return p.startsWith('/api/')
-      ? new Response(JSON.stringify({ ok: false, error: 'access_pass_not_configured' }), { status: 503, headers: h })
-      : new Response(NO_PASS_PAGE, { status: 503, headers: htmlNoStore });
-  }
-
-  const ck = readCookie(request.headers.get('Cookie') || '', CK);
-  if (ck && safeEq(ck, await gateToken(pass))) return null;   // 放行
-
-  // 未登录：接口给 JSON，页面给登录框
-  if (p.startsWith('/api/')) {
-    const h = { ...CORS, 'Cache-Control': 'no-store' };
-    // 状态探针留一个不含数据的存活回执，方便外部监控判断「服务活着但在锁着」。
-    // 顺带带上 build：部署流水线没口令，只能走这条路确认线上是不是刚推的那版；
-    // 它只是「构建时间 + commit」，不含任何行情或用户数据。
-    if (p === '/api/status') {
-      return new Response(JSON.stringify({ ok: true, locked: true, build: buildOf(env) }), { status: 200, headers: h });
-    }
-    return new Response(JSON.stringify({ ok: false, error: 'unauthorized', locked: true }),
-      { status: 401, headers: h });
-  }
-  return new Response(gatePage(url.pathname + url.search, ''), { status: 401, headers: htmlNoStore });
-}
-
-// ---------------------------------------------------------------- 期指探针
-/**
- * 中金所只吃 http 明文（https 实测无响应），而 Worker 跑在 Cloudflare 出口上。
- * 沙箱里 curl 得通，不代表线上 Worker 也得通——这两件事之间隔着一层出口策略。
- * 所以先只上这一个端点：逐个打一遍，把状态码 / 耗时 / 字节数 / 首行原样吐出来。
- * 它通了，后面的解析和计算才值得写；它不通，整个实时链路降级成「收盘日档」。
- *
- * 只给人工排障用，不做缓存（每次都是真打上游），也不进前端。
- */
-const CFFEX_QUOTE = ['IF', 'IC', 'IH', 'IM', 'IO', 'MO', 'HO'];
-
-function shDate(offsetDay = 0) {
-  // 北京时间；cffex 的日行情目录用 YYYYMM/DD 两级
-  const t = new Date(Date.now() + 8 * 3600e3 + offsetDay * 86400e3);
-  return t.toISOString().slice(0, 10).replace(/-/g, '');
-}
-
-async function probeOne(name, u) {
-  const t0 = Date.now();
-  try {
-    const r = await fetch(u, {
-      headers: { 'User-Agent': UA, Referer: 'http://www.cffex.com.cn/' },
-      signal: AbortSignal.timeout(6000),
-    });
-    // 只解前 400 字节：日行情 index.xml 有 500 多 KB，为了看一行字把整份
-    // 文本 decode 一遍不值，先量字节数再切一小片解码
-    const ab = await r.arrayBuffer();
-    const head = new TextDecoder('utf-8').decode(ab.slice(0, 400)).replace(/\s+/g, ' ').trim();
-    return { n: name, u, s: r.status, ms: Date.now() - t0, bytes: ab.byteLength, head };
-  } catch (e) {
-    const msg = String((e && e.message) || e);
-    return { n: name, u, s: 0, ms: Date.now() - t0, bytes: 0, err: msg.slice(0, 120) };
-  }
-}
-
-async function serveFutProbe(url) {
-  // ?d=20261109 指定日行情日期；缺省用今天（非交易日会 404，属正常，看 quote_*.txt 就行）
-  const d = (url.searchParams.get('d') || shDate()).replace(/\D/g, '');
-  if (!/^\d{8}$/.test(d)) return json({ ok: false, error: 'd 需为 YYYYMMDD' });
-  const ymd = d.slice(0, 6) + '/' + d.slice(6, 8);
-
-  const jobs = CFFEX_QUOTE.map((p) => [p, 'http://www.cffex.com.cn/quote_' + p + '.txt']);
-  jobs.push(['daily', 'http://www.cffex.com.cn/sj/hqsj/rtj/' + ymd + '/index.xml']);
-  jobs.push(['ccpm_IF', 'http://www.cffex.com.cn/sj/ccpm/' + ymd + '/IF.xml']);
-  jobs.push(['https_IF', 'https://www.cffex.com.cn/quote_IF.txt']);           // 顺带确认 https 是否真的不通
-  jobs.push(['spot', 'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2'
-    + '&secids=1.000300,1.000905,1.000016,1.000852&fields=f2,f3,f12,f14']);  // 对照组：已知能通的源
-
-  const list = await Promise.all(jobs.map(([n, u]) => probeOne(n, u)));
-  const ok = list.filter((x) => x.s === 200 && x.bytes > 0).length;
-  return json({
-    ok: true, d, at: Date.now(), pass: ok, total: list.length,
-    // 首行是不是 CSV 表头，肉眼一看就知道有没有被运营商的拦截页替换掉
-    hint: ok >= 9 ? 'cffex 可达，实时链路成立' : 'cffex 有源不可达，实时链路需降级',
-    list,
-  });
-}
-
-// ---------------------------------------------------------------- 股指期货 / 期权
-/**
- * 口径（写死在这里，前端只负责显示，不重算）：
- *   basis = F − S            点数，负数=贴水
- *   bp    = basis / S × 100   %
- *   ann   = bp × 365 / dte    自然日；dte < 3 不给，不然只剩一天时年化能到几千 %
- * F 用实时 lastprice，S 用东财现货指数。两个源不同、报价时点也差几十毫秒，
- * 所以基差天然带 ±0.02% 的噪音——判断贴水深浅时别把这个当信号。
- *
- * 期权合成期货 syn = K + C − P（忽略利率，一个月内误差 <0.1%）：
- * 取 ATM 附近 |K/S−1| ≤ 3% 的最多 5 档、至少 3 档，取中位数。
- * 用中位数不是均值：某一条腿挂单稀薄时报个离谱价，均值会被它拽跑。
- */
-const FUT_PRODS = ['IF', 'IC', 'IH', 'IM'];
-const OPT_PRODS = ['IO', 'MO', 'HO'];
-const FUT_SPOT_ID = '1.000300,1.000905,1.000016,1.000852';
-const FUT_SPOT_NAME = { '000300': '沪深300', '000905': '中证500', '000016': '上证50', '000852': '中证1000' };
-const FUT_MAP = { IF: '000300', IH: '000016', IC: '000905', IM: '000852' };
-const OPT_MAP = { IO: 'IF', HO: 'IH', MO: 'IM' };     // 期权品种 → 同标的期货品种
-const FUT_TTL = 55;
-let FUT_L1 = { ts: 0, body: null };
-
-/** 中金所股指期货/期权都在「到期月第三个周五」交割。遇到法定假日交易所会顺延，
- *  这里不查节假日表——它只用来算剩余天数和年化，差一天对 bp 的影响在 1/11 以内，
- *  真要紧的是别把「剩 1 天」当成「剩 30 天」，那一步差不了。 */
-function thirdFriday(ym) {
-  const y = 2000 + parseInt(ym.slice(0, 2), 10);
-  const m = parseInt(ym.slice(2, 4), 10);
-  const wd = new Date(Date.UTC(y, m - 1, 1)).getUTCDay();   // 0=周日
-  const day = 1 + ((5 - wd + 7) % 7) + 14;
-  return Date.UTC(y, m - 1, day);
-}
-
-function shTodayStr() {
-  const s = shDate();
-  return s.slice(0, 4) + '-' + s.slice(4, 6) + '-' + s.slice(6, 8);
-}
-
-/** 实时 quote 文件里那份数据到底是哪个交易日的。
- *
- *  CFFEX 的 quote_*.txt 不带时间戳，收盘后就一直停着：09:15 开盘前、整个周末，
- *  文件里还是上一交易日的收盘值。这时候如果把 td 当成今天，卡片会写
- *  「收盘 11-10」而数字其实是 11-09 的——每天早八点和周末都会错一天。
- *  既然能确定「此刻不可能有新数据」，就直接用日档的交易日当 td；
- *  没有日档就退回今天（宁可不显示日期，也不要假装知道）。
- */
-function futDataDate(last) {
-  const today = shTodayStr();
-  if (!last || !last.td || last.td >= today) return today;
-  const d = new Date(Date.now() + 8 * 3600e3);
-  const wd = d.getUTCDay();
-  const preOpen = d.getUTCHours() * 60 + d.getUTCMinutes() < 9 * 60 + 15;
-  if (preOpen || wd === 0 || wd === 6) return last.td;
-  return today;
-}
-
-function dteOf(ym) {
-  const t = shDate();
-  const today = Date.UTC(+t.slice(0, 4), +t.slice(4, 6) - 1, +t.slice(6, 8));
-  return Math.round((thirdFriday(ym) - today) / 86400e3);
-}
-
-function expOf(ym) {
-  const d = new Date(thirdFriday(ym));
-  return d.toISOString().slice(0, 10);
-}
-
-/** 中金所实时文件：http 明文、没有 key、每 3 秒刷一次。单文件 400B~16KB。
- *  不重试：它偶尔会限流，重试反而把一个 700ms 的失败拖成 1.5 秒。 */
-/** 中金所只有 http 明文源。超时给到 8 秒、失败重试一次：从 Cloudflare 出口
- *  打国内 http 站点时快时慢，4.5 秒卡掉一个 quote 文件就是整个品种消失
- *  （2026-11-10 线上就出现 16 个合约只剩 12 个，缺的正是某一个品种）。 */
-async function fetchCffex(path) {
-  const u = 'http://www.cffex.com.cn/' + path;
-  let lastErr = null;
-  for (let k = 0; k < 2; k++) {
-    try {
-      const r = await fetch(u, {
-        headers: { 'User-Agent': UA, Referer: 'http://www.cffex.com.cn/' },
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return await r.text();
-    } catch (e) {
-      lastErr = e;
-      if (k === 0) await new Promise((res) => setTimeout(res, 700));
-    }
-  }
-  throw lastErr;
-}
-
-/* 中金所那七个 quote_*.txt 有个脾气：**并发打就挂**。
-   2026-11-12 实测，futprobe 串行跑 IO/MO/HO 全 200（各 55~62ms），
-   而 serveFut 里 4 个期货 + 3 个期权一起 Promise.all 发出去，三个期权全超时，
-   页面就只剩「期权链没读到」。所以在这里排一条队：一次只发一个，间隔 90ms。
-   七个文件串起来约 1 秒，相对 55 秒的缓存不算什么。 */
-let _cffexChain = Promise.resolve();
-function fetchCffexQueued(path) {
-  const run = () => fetchCffex(path);
-  const p = _cffexChain.then(run, run);
-  _cffexChain = p.catch(() => {}).then(() => new Promise((r) => setTimeout(r, 90)));
-  return p;
-}
-
-/** 新浪股指期货报价：秒级快照，一次请求拿全部合约。
- *
- *  为什么要它当地主源：中金所的 quote_*.txt 是分钟级才刷一次的。
- *  2026-11-10 盘中实测 —— 14:35:40 之后四个品种的 Last-Modified 一起停住，
- *  到 14:39 都没再动；而同一时刻新浪的 IF2611 已经走到 4055.60、成交量比
- *  中金所文件里的多 1000 多手。期货价停着、现货价（东财）一直在动，两者相减
- *  出来的基差率就会「自己漂」——看着像贴水在修复，其实只是沪深 300 在走，
- *  期货那半截根本没跟上。Δ基差率要能读，这一头必须是秒级的。
- *
- *  字段（nf_ 前缀，GBK 编码，但我们只用 ASCII 数字）按 0 基取：
- *    3 最新价 · 4 成交量 · 6 持仓量 · 13 昨收盘 · 14 昨结算
- *  涨跌基准取昨结算，和中金所 CSV 里 updown 的口径一致，换源前后「涨跌」
- *  这一列可直接对比。校验办法：涨停价 ÷ 1.1 = 昨结算
- *  （IF2612 4432.6 / 1.1 = 4029.8，正好是 a[14]；a[13] 的 4023.6 是昨收盘）。
- *
- *  持仓量同为中金所原值（双边合计），所以四象限的阈值不用改。
- */
-async function fetchSinaFut(codes) {
-  if (!codes || !codes.length) return {};
-  const r = await fetch('https://hq.sinajs.cn/list=' + codes.map((x) => 'nf_' + x).join(','), {
-    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!r.ok) throw new Error('sina HTTP ' + r.status);
-  const text = new TextDecoder('gbk').decode(await r.arrayBuffer());
-  const out = {};
-  const re = /var hq_str_nf_([A-Z]{2}\d{4})="([^"]*)"/g;
-  let m;
-  while ((m = re.exec(text))) {
-    const a = m[2].split(',');
-    if (a.length < 16) continue;                      // 空串 = 该合约没在交易
-    const px = +a[3];
-    if (!(px > 0)) continue;
-    const pc = +a[14];                                // 昨结算
-    out[m[1]] = {
-      px,
-      chg: pc > 0 ? +((px - pc) / pc * 100).toFixed(2) : 0,
-      vol: +a[4] || 0,
-      oi: +a[6] || 0,
-      t: a[37] || '',                                 // 报价时间 HH:MM:SS
-    };
-  }
-  return out;
-}
-
-/** 东财 ulist.np 批量报价。主域偶发 502（2026-11-10 线上撞了两次，一次把指数
- *  现货整批打空、期指四张表的基差全成 null），所以主域/延迟子域各试两次再放弃。 */
-async function emUlist(secids, fields, toMs) {
-  const qs = secids.join(',');
-  const ms = toMs || 8000;
-  const hosts = ['push2.eastmoney.com', 'push2delay.eastmoney.com'];
-  let lastErr = null;
-  for (const h of hosts) {
-    const u = 'https://' + h + '/api/qt/ulist.np/get?fltt=2&invt=2&secids=' + qs
-      + '&fields=' + fields;
-    for (let k = 0; k < 2; k++) {
-      try {
-        const r = await fetch(u, {
-          headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-          signal: AbortSignal.timeout(ms),
-        });
-        if (!r.ok) throw new Error('HTTP ' + r.status);
-        const j = await r.json();
-        const diff = (j && j.data && j.data.diff) || [];
-        const arr = Array.isArray(diff) ? diff : Object.values(diff);
-        if (arr.length) return arr;
-        throw new Error('空数据');
-      } catch (e) {
-        lastErr = e;
-        if (k === 0) await new Promise((res) => setTimeout(res, 350));
-      }
-    }
-  }
-  throw new Error(String((lastErr && lastErr.message) || lastErr) + '（两个域名都试过）');
-}
-
-/** 四个现货指数（沪深300/中证500/上证50/中证1000）。
- *
- *  东财 ulist 作主源，但它对同一出口的短时连打会整批断连（实测两个域名都
- *  fetch failed，重试无效）。基差是「期货 − 现货」，现货整批缺失就等于四张
- *  期指表的基差、基差率、年化同时变 null，而期货价照常显示——看着像算不出来。
- *  所以换厂商兜两级：腾讯 qt.gtimg 与新浪 s_ 简版，两者都不依赖东财。
- *  涨跌幅一律「现价 ÷ 昨收」自算，不赌上游字段下标。 */
-async function fetchSpotIdx() {
-  const out = {};
-  const take = (code, p, chg) => {
-    if (code && p > 0 && !out[code]) out[code] = { p, chg: +(+chg || 0).toFixed(2) };
-  };
-
-  /* 东财这一档只给 2.8 秒总预算：它内部是「两域名 × 两次重试」，遇 502 挂起时
-     全跑完要十几秒，而备源才是能出数的那一档。超时就走腾讯，不等它。 */
-  try {
-    const emP = emUlist(FUT_SPOT_ID.split(','), 'f2,f3,f12,f14', 2200).catch(() => null);
-    const arr = await Promise.race([
-      emP,
-      new Promise((res) => setTimeout(() => res(null), 2800)),
-    ]);
-    if (arr) for (const x of arr) take(String(x.f12 || ''), +x.f2, +x.f3);
-  } catch (e) { /* 换厂商 */ }
-  if (Object.keys(out).length >= 4) return out;
-
-  const codes = FUT_SPOT_ID.split(',').map((s) => s.split('.')[1]).filter(Boolean);
-
-  // 腾讯：88 字段版本，f[3] 现价、f[4] 昨收
-  try {
-    const r = await fetch('https://qt.gtimg.cn/q=' + codes.map((c) => 'sh' + c).join(','), {
-      headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
-      signal: AbortSignal.timeout(6000),
-    });
-    if (r.ok) {
-      const txt = new TextDecoder('gbk').decode(await r.arrayBuffer());
-      for (const line of txt.split('\n')) {
-        const m = /v_sh(\d{6})="([^"]*)"/.exec(line.trim());
-        if (!m) continue;
-        const f = m[2].split('~');
-        const p = +f[3], pc = +f[4];
-        if (p > 0 && pc > 0) take(m[1], p, (p / pc - 1) * 100);
-      }
-    }
-  } catch (e) { /* 再换新浪 */ }
-  if (Object.keys(out).length >= 4) return out;
-
-  // 新浪简版：名称,现价,涨跌额,涨跌幅,成交量,成交额
-  try {
-    const r = await fetch('https://hq.sinajs.cn/list=' + codes.map((c) => 's_sh' + c).join(','), {
-      headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
-      signal: AbortSignal.timeout(6000),
-    });
-    if (r.ok) {
-      const txt = new TextDecoder('gbk').decode(await r.arrayBuffer());
-      for (const line of txt.split('\n')) {
-        const m = /hq_str_s_sh(\d{6})="([^"]*)"/.exec(line.trim());
-        if (!m) continue;
-        const a = m[2].split(',');
-        if (a.length < 4) continue;
-        take(m[1], +a[1], +a[3]);
-      }
-    }
-  } catch (e) { /* 三档都挂，交给调用方退日档 */ }
-
-  return out;
-}
-
-function parseFutCsv(txt, prod) {
-  const out = [];
-  const lines = String(txt).split('\n');
-  for (let i = 1; i < lines.length; i++) {
-    const s = lines[i].trim();
-    if (!s || s.slice(0, 2) !== prod) continue;
-    const a = s.split(',');
-    if (a[0].slice(0, 2) !== prod) continue;
-    const px = +a[4];
-    if (!(px > 0)) continue;
-    const ud = +a[5] || 0;
-    const pc = px - ud;
-    out.push({
-      c: a[0], ym: a[0].slice(2, 6), px,
-      chg: pc > 0 ? +(ud / pc * 100).toFixed(2) : 0,
-      vol: +a[10] || 0, oi: +a[11] || 0,
-    });
-  }
-  return out;
-}
-
-function parseOptCsv(txt, prod) {
-  const out = [];
-  const lines = String(txt).split('\n');
-  for (let i = 1; i < lines.length; i++) {
-    const s = lines[i].trim();
-    if (!s || s.slice(0, 2) !== prod) continue;
-    const a = s.split(',');
-    const m = a[0].match(/^[A-Z]+(\d{4})-([CP])-(\d+(?:\.\d+)?)$/);
-    if (!m) continue;
-    let px = +a[3];
-    // 深度虚值那几条尾巴常年没成交，lastprice 是 0；用买卖中间价补，
-    // 不然整档被丢掉，ATM 窗口就少一档
-    if (!(px > 0)) {
-      const b = +a[5], sp = +a[7];
-      if (b > 0 && sp > 0) px = (b + sp) / 2;
-    }
-    if (!(px > 0)) continue;
-    out.push({ ym: m[1], cp: m[2], k: +m[3], px, vol: +a[2] || 0, oi: +a[1] || 0 });
-  }
-  return out;
-}
-
-function median(arr) {
-  const s = arr.slice().sort((a, b) => a - b);
-  const n = s.length;
-  if (!n) return null;
-  return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
-}
-
-/** ATM 附近的配对标的一撮。行权价间距各品种不同：IF 系 50 点一档、
- *  科创 50ETF 是 0.05 一档（占价格 3.8%），固定 ±3% 会只剩一档。
- *  所以窗口逐级放宽，够 3 档就停；实在凑不到就取最近的 2~3 档。
- *
- *  最后那一步要设天花板（2026-11-25 补）：上游把平值那几档判掉之后，这里会
- *  老实取「离现价最近的幸存档」——八只 ETF 里有七只因此退到比现价高
- *  27%~74% 的深度实值档，510500 更只剩一档（K=10.31，现货 5.92）。
- *  那已经不叫平值窗口了，算出来的「合成基差」是编的。超过 20% 就当这月没有。 */
-function atmWindow(pairs, S) {
-  const byDist = pairs.slice().sort((a, b) => Math.abs(a.k - S) - Math.abs(b.k - S));
-  for (const w of [0.03, 0.05, 0.08, 0.12]) {
-    const near = byDist.filter((x) => Math.abs(x.k / S - 1) <= w).slice(0, 5);
-    if (near.length >= 3) return near;
-  }
-  const sane = byDist.filter((x) => Math.abs(x.k / S - 1) <= 0.20);
-  if (!sane.length) return [];
-  return sane.slice(0, Math.min(3, sane.length));
-}
-
-/** 一个期权品种 → 每个月一条合成期货基差 */
-function calcOptMonths(rows, S, futPx, prod) {
-  const byYm = new Map();
-  for (const r of rows) {
-    let g = byYm.get(r.ym);
-    if (!g) { g = { c: [], p: [] }; byYm.set(r.ym, g); }
-    (r.cp === 'C' ? g.c : g.p).push(r);
-  }
-  const res = [];
-  for (const [ym, g] of byYm) {
-    const pm = new Map();
-    for (const x of g.p) pm.set(x.k, x);
-    const pairs = [];
-    for (const x of g.c) {
-      const p = pm.get(x.k);
-      if (p) pairs.push({ k: x.k, c: x.px, p: p.px });
-    }
-    if (!pairs.length) continue;
-    const near = atmWindow(pairs, S);
-    if (!near.length) continue;
-
-    const syn = median(near.map((x) => x.k + x.c - x.p));
-    const volC = g.c.reduce((s, x) => s + x.vol, 0);
-    const volP = g.p.reduce((s, x) => s + x.vol, 0);
-    const dte = dteOf(ym);
-    const basis = syn - S;
-    const bp = basis / S * 100;
-    const f = futPx[ym];
-    res.push({
-      m: ym, dte, exp: expOf(ym),
-      syn: +syn.toFixed(2), basis: +basis.toFixed(2), bp: +bp.toFixed(3),
-      ann: dte >= 3 ? +(bp * 365 / dte).toFixed(2) : null,
-      atm: near[0].k, n: near.length,
-      pcr: volC > 0 ? +(volP / volC).toFixed(2) : null,
-      futC: f != null ? prod + ym : null,
-      fb: f != null ? +(syn - f).toFixed(2) : null,
-    });
-  }
-  res.sort((a, b) => (a.m < b.m ? -1 : 1));
-  return res;
-}
-
-/** 30 天恒定到期基差率：在两个相邻合约之间线性插值。
- *  历史分位必须用它——主力合约每月换月，换月那天 bp 会跳 0.3%，直接拿主力
- *  序列算分位，每个月都会凭空造出一个极值。 */
-function cmValue(list) {
-  const a = list.filter((x) => x.ann != null).sort((x, y) => x.dte - y.dte);
-  if (a.length < 2) return null;
-  if (a[0].dte > 30) return +a[0].bp.toFixed(3);
-  for (let i = 0; i < a.length - 1; i++) {
-    const x = a[i], y = a[i + 1];
-    if (x.dte <= 30 && y.dte >= 30) {
-      const w = (30 - x.dte) / (y.dte - x.dte);
-      return +(x.bp + (y.bp - x.bp) * w).toFixed(3);
-    }
-  }
-  return +a[a.length - 1].bp.toFixed(3);
-}
-
-async function loadFutLast(env) {
-  try {
-    const a = await readAsset(env, 'fut_last.json');
-    if (!a) return null;
-    const j = JSON.parse(await a.text());
-    return j && j.ok !== false ? j : null;
-  } catch (e) { return null; }
-}
-
-/** 期权 Δ 的基准表：上一交易日的合成基差率。
- *
- *  两种取法，取决于日档停在哪天：
- *   - 日档停在昨天（盘中）→ last.opt 就是那份，直接按「品种|月份」建索引；
- *   - 日档已追平今天（16:35 之后）→ last.opt 是今天自己，减出来恒等于 0，
- *     改读 pipeline 存下的 optPrev（前一交易日映射）。
- *  两样都没有就返回空表，调用方据此撤掉 Δ 那一列——空着好过摆一排 0。
- *
- *  byCode 是给 ETF 期权用的「第几档」序列：它的档位按剩余天数排，今天 8 天、
- *  昨天 9 天，键对不上但合约没变，只能按顺序对。 */
-function optBaseFromLast(last, td) {
-  const byKey = {};
-  const byCode = {};
-  let baseTd = null;
-  if (!last) return { byKey, byCode, baseTd };
-
-  if (last.td !== td && Array.isArray(last.opt)) {
-    baseTd = last.td;
-    for (const o of last.opt) {
-      if (o.bp == null) continue;
-      byKey[o.p + '|' + o.m] = o.bp;
-      (byCode[o.p] = byCode[o.p] || []).push({ d: o.dte, bp: o.bp });
-    }
-    // day.opt 是排好序写的（同品种按 dte 升序）。ETF 那几档的 m 是 D<剩余天数>，
-    // 所以 byCode 要连 dte 一起存，Δ 才能按到期月就近匹配而不是按序号对
-  } else if (last.optPrev && typeof last.optPrev === 'object') {
-    baseTd = last.optPrevTd || null;
-    for (const p of Object.keys(last.optPrev)) {
-      const g = last.optPrev[p];
-      if (!g || typeof g !== 'object') continue;
-      byCode[p] = [];
-      for (const m of Object.keys(g)) {
-        if (g[m] == null) continue;
-        byKey[p + '|' + m] = g[m];
-        // 键形如 D2/D30，数字就是那天的剩余自然日
-        const dv = +String(m).replace(/^D/, '');
-        byCode[p].push({ d: dv > 0 ? dv : null, bp: g[m] });
-      }
-    }
-  }
-  /* bpcMute：口径变更日的一次性开关。2026-11-25 把平价校验从「锚 0」改成「锚链内
-     中位数」，昨日快照里的 bp 是旧口径算的（普遍低估 0.2~1.0 个百分点），拿它当 Δ
-     基准会把这次口径切换记成一天的假跳变。文件里写一张名单，这天这些品种的 Δ 就
-     空着；次日 pipeline 重生成快照，字段自己消失，不需要谁记得回来删。 */
-  if (Array.isArray(last.bpcMute)) for (const p of last.bpcMute) delete byCode[String(p)];
-  return { byKey, byCode, baseTd };
-}
-
-/** 盘中实时：期货 + 现货 + 股指期权，55 秒边缘缓存。
- *  期货全挂时才退到 fut_last.json（收盘日档），并把 stale 标出来——宁可显示
- *  「昨天收盘 + 日期」，也不要让整块卡片消失。 */
-async function serveFut(env, ctx) {
-  const now = Date.now();
-  if (FUT_L1.body && now - FUT_L1.ts < FUT_TTL * 1000) return json(FUT_L1.body, 45);
-
-  const cache = await getCache();
-  // v3：期货价从中金所换到新浪，旧缓存里的 px 是中金所那份分钟级的，别让它再活一次
-  const key = new Request('https://etf.internal/fut/v3/live', { method: 'GET' });
-  if (cache) {
-    try {
-      const hit = await cache.match(key);
-      if (hit) {
-        const b = await hit.json();
-        FUT_L1 = { ts: now, body: b };
-        return json(b, 45);
-      }
-    } catch (e) { /* 缓存读失败就当没有 */ }
-  }
-
-  const partial = [];
-  // 三路并发：现货是东财，期货是中金所清单 + 新浪价，期权仍是中金所。
-  // 串起来等会多一个 RTT，而这三者互不依赖。
-  const spotP = fetchSpotIdx().catch(() => null);
-  const futP = Promise.all(FUT_PRODS.map((p) => fetchCffexQueued('quote_' + p + '.txt')
-    .then((t) => ({ p, rows: parseFutCsv(t, p) }))
-    .catch(() => ({ p, rows: null }))));
-  const optP = Promise.all(OPT_PRODS.map((p) => fetchCffexQueued('quote_' + p + '.txt')
-    .then((t) => ({ p, rows: parseOptCsv(t, p) }))
-    .catch(() => ({ p, rows: null }))));
-
-  const [spot, futRes, optRes] = await Promise.all([spotP, futP, optP]);
-  const spotOk = spot && Object.keys(spot).length >= 3;
-
-  /* 中金所的四个 quote 文件降级成「合约清单 + 兜底价」，价格一律改用新浪。
-     理由见 fetchSinaFut 上面那段：中金所那份 txt 分钟级才刷一次，拿它配实时的
-     现货指数，基差率会自己漂。中金所四个文件全挂时也不慌——用收盘日档里的
-     合约清单去问新浪，照样出得了秒级价。 */
-  const last = await loadFutLast(env);
-  const slim = [];
-  for (const { p, rows } of futRes) {
-    if (rows) for (const r of rows) slim.push({ p, ...r });
-  }
-  // 单个品种挂掉（中金所偶尔只丢一个文件）时，用日档里该品种的合约清单补上，
-  // 价格等会儿由新浪给。只有清单也补不出来才整块退回日档。
-  const miss = FUT_PRODS.filter((p) => !slim.some((r) => r.p === p));
-  if (miss.length && last && Array.isArray(last.fut)) {
-    for (const f of last.fut) {
-      if (miss.indexOf(f.p) < 0 || !f.c) continue;
-      slim.push({ p: f.p, c: f.c, ym: String(f.c).slice(2, 6),
-        px: f.px, chg: f.chg, vol: f.vol, oi: f.oi, fromDaily: 1 });
-    }
-  }
-  if (!slim.length) {
-    // 连清单都没有 → 整块退回收盘日档，标 stale 和日期，别装作是实时的
-    if (last) {
-      const out = { ...last, ok: true, src: 'daily', stale: 1, ts: now, asof: last.ts || now,
-        age: Math.round((now - (last.ts || now)) / 1000), partial: ['fut'] };
-      FUT_L1 = { ts: now, body: out };
-      return json(out, 15);
-    }
-    return json({ ok: false, error: 'cffex_unreachable', ts: now, partial: ['fut'] }, 15);
-  }
-
-  let sina = {};
-  try { sina = await fetchSinaFut(slim.map((r) => r.c)); } catch (e) { sina = {}; }
-  let nSina = 0;
-  const fresh = {};
-  for (const r of slim) {
-    const s = sina[r.c];
-    if (!s) continue;
-    r.px = s.px; r.chg = s.chg; r.vol = s.vol; r.oi = s.oi;
-    fresh[r.c] = 1;
-    nSina++;
-  }
-  const src = nSina ? 'sina' : 'cffex';
-
-  /* 昨收基准：持仓量变化要它、基差率变化也要它。
-     原先只在 last.td !== td 时用 last.fut，于是日档一追平今天（16:35 之后）
-     就整表没有增减仓——恰恰是收盘后最该看完整一天变化的时候。
-     现在快照里多带一份 prev（上一交易日的 code→{oi,bp}），两种情况都能接上。 */
-  const td = futDataDate(last);
-  const prev = {};
-  let prevTd = null;
-  if (last && last.td) {
-    if (last.td !== td && Array.isArray(last.fut)) {
-      for (const f of last.fut) prev[f.c] = { oi: f.oi, bp: f.bp };
-      prevTd = last.td;
-    } else if (last.prev && typeof last.prev === 'object') {
-      Object.assign(prev, last.prev);
-      // 老快照没这个字段，拿不到就不显示——总比瞎猜一个日期强
-      prevTd = last.prevTd || null;
-    }
-  }
-  // 昨收持仓只对「昨天那份」有意义；但会员多空是收盘结算值，当天那份就是最新的，
-  // 不该因为「td 相同」而丢掉——否则收盘后整张多空表永远是空的
-  const posPrev = last && last.pos ? last.pos : null;
-
-  /* 期权合成基差的 Δ 基准：同品种同月份、上一交易日的合成基差率。
-     盘中日档停在昨天，last.opt 正好是那份；收盘后（16:35 之后）日档追平今天，
-     last.opt 就变成今天自己，减出来恒等于 0——这时改读 pipeline 存下的 optPrev。
-     两样都没有就不给，宁可这一列撤掉，也不摆一排 0。 */
-  const optB = optBaseFromLast(last, td);
-  const optBase = optB.byKey;
-  const optBaseTd = optB.baseTd;
-
-  const futOut = [];
-  const futPxByProd = {};
-  for (const p of FUT_PRODS) {
-    const rows = slim.filter((r) => r.p === p);
-    if (!rows.length) { partial.push(p); continue; }
-    const S = FUT_MAP[p];
-    const sp = spotOk ? spot[S] : null;
-    futPxByProd[p] = {};
-    const tmp = [];
-    for (const r of rows) {
-      // 从日档补进来的合约，如果新浪也没报价，宁可这一行不显示——把昨天的价
-      // 当今天的盘中价摆上去，比缺一行难查得多
-      if (r.fromDaily && !fresh[r.c]) continue;
-      futPxByProd[p][r.ym] = r.px;
-      const basis = sp ? r.px - sp.p : null;
-      const bp = sp ? basis / sp.p * 100 : null;
-      const dte = dteOf(r.ym);
-      const pv = prev[r.c] || {};
-      const oiD = pv.oi != null ? r.oi - pv.oi : null;
-      // 基差率变化：单位是百分点，和 bp 同量纲。盘中每分钟刷一次，
-      // 盯着这列能看出贴水是在扩大还是修复，比看绝对值直接。
-      const bpc = (pv.bp != null && bp != null) ? +(bp - pv.bp).toFixed(3) : null;
-      tmp.push({
-        c: r.c, p, u: S, px: r.px, chg: r.chg, vol: r.vol, oi: r.oi, oiD, bpc,
-        dte, exp: expOf(r.ym),
-        basis: sp ? +basis.toFixed(2) : null,
-        bp: sp ? +bp.toFixed(3) : null,
-        ann: sp && dte >= 3 ? +(bp * 365 / dte).toFixed(2) : null,
-        q: quadOf(oiD, r.chg, r.oi),
-      });
-    }
-    if (!tmp.length) { partial.push(p); continue; }
-    for (const x of tmp) futOut.push(x);
-  }
-
-  const optOut = [];
-  for (const { p, rows } of optRes) {
-    if (!rows) { partial.push(p); continue; }
-    const fp = OPT_MAP[p];
-    const S = FUT_MAP[fp];
-    const sp = spotOk ? spot[S] : null;
-    if (!sp) { partial.push(p); continue; }
-    for (const o of calcOptMonths(rows, sp.p, futPxByProd[fp] || {}, fp)) {
-      const base = optBase[p + '|' + o.m];
-      optOut.push({ p, u: S, ...o,
-        bpc: (base != null && o.bp != null) ? +(o.bp - base).toFixed(3) : null });
-    }
-  }
-
-  const cm = {};
-  for (const p of FUT_PRODS) {
-    const l = futOut.filter((x) => x.p === p && x.bp != null);
-    const v = cmValue(l);
-    if (v != null) cm[p] = { v, dte: 30 };
-  }
-  if (!spotOk) partial.push('spot');
-  if (spotOk) for (const k of Object.keys(spot)) spot[k].n = FUT_SPOT_NAME[k] || k;
-
-  /* 中金所那三份 quote_*.txt 在盘前和盘中偶发整段超时（8 秒 ×2 次重试也会挂），
-     期权一空，前端就只剩「期权链没读到」四个字。期货有新浪做秒级兜底，期权链没有
-     第二源（东财对云 IP 只回昨收，见 gen_etfopt 那段），所以退到日档里上一交易日
-     收盘算好的合成基差——旧的比空白强，optDaily 带上日期，前端会标出来。 */
-  let optFinal = optOut;
-  let optDaily = 0;
-  if (!optOut.length && last && Array.isArray(last.opt) && last.opt.length) {
-    optFinal = last.opt;
-    optDaily = optFinal.length;
-    if (partial.indexOf('opt') < 0) partial.push('opt');
-  }
-
-  const out = {
-    ok: true, ts: now, td, src, stale: 0,
-    asof: now, age: 0, partial,
-    // 昨收基准到底是哪天的。td 是「当前交易日」，prevTd 是「拿来做 Δ 的那天的收盘」。
-    // 两者之间隔了几个交易日，就等于 Δ基差率跨了几天——任务被排到次日凌晨、
-    // 日档慢一天时，这里会自己显示成两天，不用等用户觉得数字不对再回头查。
-    prevTd,
-    // 期权那条 Δ 用哪天的收盘当基准。和 prevTd 通常同一天，但日档只到昨天、
-    // 期货那边可能已经用上 prev 里的存值，两个日期不一定同步，各标各的。
-    optBaseTd,
-    lastTd: (last && last.td) || null,
-    spot: spotOk ? spot : {},
-    fut: futOut,
-    opt: optFinal,
-    optDaily,
-    cm,
-    pos: posPrev || null,
-  };
-  FUT_L1 = { ts: now, body: out };
-  const res = json(out, 45);
-  if (cache && ctx && typeof ctx.waitUntil === 'function') {
-    ctx.waitUntil(cache.put(key, res.clone()).catch(() => {}));
-  }
-  return res;
-}
-
-/** 盘中四象限：持仓量增减 × 价格方向。
- *  这是**推断**，不是交易所口径——中金所的持仓量是双边合计，看不出谁在开谁在平。
- *  真正的多空只在收盘后的前 20 会员排名里（pos），前端两处标签分得很清楚。 */
-function quadOf(oiD, chg, oi) {
-  if (oiD == null) return null;
-  const eps = Math.max(50, (oi || 0) * 0.002);
-  if (oiD > eps) return chg > 0 ? 'up-open' : 'dn-open';     // 增仓上涨 / 增仓下跌
-  if (oiD < -eps) return chg > 0 ? 'up-close' : 'dn-close';  // 减仓上涨 / 减仓下跌
-  return 'flat';
-}
-
-// ---------------------------------------------------------------- ETF 期权
-/**
- * 沪深 ETF 期权走东财的期权链接口（spt=9 认购 / spt=10 认沽），比中金所那边
- * 多一层好处：直接带 f161 行权价和 f162 剩余自然日，不用自己推到期日。
- *
- * 合成期货同样是 K + C − P。标的现价必须另取——期权链里没有 underlying 报价，
- * 少了它就只剩一堆绝对价，算不出基差。
- *
- * 分两批：第一批 4 个主标的（成交占比九成以上），第二批 4 个冷门的。
- * 一批 9 个上游子请求，两批分开是为了首屏那一批能先回来。
- */
-const ETF_OPT = {
-  main: [
-    ['1.510050', '510050', '50ETF'],
-    ['1.510300', '510300', '300ETF'],
-    ['0.159919', '159919', '300ETF深'],
-    ['1.588000', '588000', '科创50ETF'],
-  ],
-  rest: [
-    ['0.159915', '159915', '创业板ETF'],
-    ['1.510500', '510500', '500ETF'],
-    ['0.159922', '159922', '500ETF深'],
-    ['1.588080', '588080', '科创板50ETF'],
-    // 深交所 2022-09-19 那批三个（创业板 / 中证500 / 深100）里漏了一个，补上
-    ['0.159901', '159901', '深100ETF'],
-  ],
-};
-
-async function emJson(u, ms) {
-  return emRetry(() => fetch(u, {
-    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-    signal: AbortSignal.timeout(ms || 3500),
-  }).then((r) => {
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    return r.json();
-  }));
-}
-
-/** 新浪批量期权快照。返回 Map<code, 行>。
- *  新浪这一条是 GBK，而 Workers 的 TextDecoder 只有 utf-8——中文字节会解成替换字符，
- *  但价格/行权价/到期日全是 ASCII，按逗号切分的下标不受影响，名称本来也不用（用东财的）。
- *  字段位：1 最新价 5 成交量 7 行权价 10 IV 41 持仓量 45 购沽 46 到期日 47 剩余自然日
- *
- *  批大小和节奏是实测调出来的，不是拍的。2026-11-18 盘中复现：
- *  hq.sinajs.cn 对「短时间内的连续批量请求」回 403，判据既不是 URL 长度也不是
- *  合约个数——同样 20 个，连发三次都 200，第四次开始 403，隔一会儿又恢复。
- *  原来 BATCH=100、五批 Promise.all 并发，几乎每次都撞上；而只要有一批 403，
- *  Promise.all 整组 reject，quotes 变成空 Map，整个接口退回东财老链路
- *  （surce 变成 'em'、td 为空、只有昨收）。页面上一切正常，只是数据源悄悄换了。
- *  所以：批降到 25、串行、批间让 120ms、403 退避重试两次；
- *  单批最终失败只丢那一批合约，不连累其它批——一只 ETF 的链 40~60 个合约，
- *  丢一批通常还配得出 ATM 窗口，比整组降级强得多。 */
-async function fetchSinaOpts(codes) {
-  const out = new Map();
-  if (!codes.length) return out;
-  const nap = (ms) => new Promise((s) => setTimeout(s, ms));
-  const BATCH = 25;
-  for (let i = 0; i < codes.length; i += BATCH) {
-    const seg = codes.slice(i, i + BATCH);
-    const u = 'https://hq.sinajs.cn/list=' + seg.map((c) => 'CON_OP_' + c).join(',');
-    let txt = null;
-    for (let t = 0; t < 3; t++) {
-      try {
-        const r = await fetch(u, {
-          headers: { 'User-Agent': UA, Referer: 'https://stock.finance.sina.com.cn/' },
-          signal: AbortSignal.timeout(9000),
-        });
-        // 403/456 是限流不是坏请求，退一步再试；其它非 2xx 直接当这批失败
-        if (r.status === 403 || r.status === 456) { await nap(400 * (t + 1)); continue; }
-        if (!r.ok) throw new Error('HTTP ' + r.status);
-        txt = await r.text();
-        break;
-      } catch (e) {
-        if (t === 2) { txt = null; break; }
-        await nap(250 * (t + 1));
-      }
-    }
-    if (txt) {
-      for (const line of txt.split('\n')) {
-        const m = line.match(/hq_str_CON_OP_(\d+)="([^"]*)"/);
-        if (!m || !m[2]) continue;
-        const f = m[2].split(',');
-        const px = +f[1];
-        const k = +f[7];
-        const dte = +f[47];
-        if (!(px > 0) || !(k > 0) || !(dte >= 0)) continue;
-        out.set(m[1], {
-          px, k, dte,
-          side: f[45] === 'P' ? 'P' : 'C',
-          exp: f[46] || '',
-          vol: +f[5] || 0,
-          oi: +f[41] || 0,
-          iv: +f[10] || 0,
-        });
-      }
-    }
-    if (i + BATCH < codes.length) await nap(120);
-  }
-  return out;
-}
-
-/** 新浪现货快照。完整版格式：名称,今开,昨收,最新,最高,最低,…,日期,时间
- *  不用 s_ 简版：简版只有最新价和涨跌幅，没有行情日期，判不出这份价是哪天的 */
-async function fetchSinaSpot(secids) {
-  const syms = secids.map((s) => (s.slice(0, 1) === '1' ? 'sh' : 'sz') + s.slice(2));
-  const r = await fetch('https://hq.sinajs.cn/list=' + syms.join(','), {
-    headers: { 'User-Agent': UA, Referer: 'https://stock.finance.sina.com.cn/' },
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const txt = await r.text();
-  const out = {};
-  for (let i = 0; i < syms.length; i++) {
-    const m = txt.match(new RegExp('hq_str_' + syms[i] + '="([^"]*)"'));
-    if (!m || !m[1]) continue;
-    const f = m[1].split(',');
-    const p = +f[3];
-    const p0 = +f[2];
-    if (!(p > 0)) continue;
-    out[secids[i].slice(2)] = {
-      p, p0: p0 > 0 ? p0 : p,
-      chg: p0 > 0 ? +(((p / p0) - 1) * 100).toFixed(2) : 0,
-      d: f[30] || '',
-    };
-  }
-  return out;
-}
-
-/** 腾讯 A 股/ETF 快照，字段位置是「1~名称~代码~现价~昨收~今开…」那一套。
- *  f[30] 是 YYYYMMDDHHMMSS，这里截成 YYYY-MM-DD，和下面新浪的 d 对齐——
- *  前端用它标「行情日期」，两种格式混着会显示成一串数字。 */
-async function fetchTxSpot(secids) {
-  const syms = secids.map((s) => (s.slice(0, 1) === '1' ? 'sh' : 'sz') + s.slice(2));
-  const r = await fetch('https://qt.gtimg.cn/q=' + syms.join(','), {
-    headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
-    signal: AbortSignal.timeout(7000),
-  });
-  if (!r.ok) throw new Error('腾讯现货 HTTP ' + r.status);
-  const txt = new TextDecoder('gbk').decode(await r.arrayBuffer());
-  const out = {};
-  for (const line of txt.split('\n')) {
-    const m = /v_(?:sh|sz)(\d{6})="([^"]*)"/.exec(line.trim());
-    if (!m) continue;
-    const f = m[2].split('~');
-    const p = +f[3], p0 = +f[4];
-    if (!(p > 0)) continue;
-    const d = String(f[30] || '');
-    out[m[1]] = {
-      p, p0: p0 > 0 ? p0 : p,
-      chg: p0 > 0 ? +(((p / p0) - 1) * 100).toFixed(2) : 0,
-      d: d.length >= 8 ? d.slice(0, 4) + '-' + d.slice(4, 6) + '-' + d.slice(6, 8) : '',
-    };
-  }
-  return out;
-}
-
-/** ETF 期权标的的现价：新浪优先，缺的用腾讯补。
- *
- *  这张表以前只认新浪。新浪对数据中心出口会整段 403（本机实测全站 Forbidden），
- *  一挂就是「现货缺失」→ 九个标的全部跳过，整张表变「期权链取不到」。
- *  腾讯这条和美股同一个域名，稳定性好得多，缺多少补多少。 */
-async function fetchEtfSpot(secids) {
-  let out = {};
-  try { out = await fetchSinaSpot(secids); } catch (e) { out = {}; }
-  const miss = secids.filter((s) => !out[s.slice(2)]);
-  if (miss.length) {
-    try {
-      const more = await fetchTxSpot(miss);
-      for (const k of Object.keys(more)) if (!out[k]) out[k] = more[k];
-    } catch (e) { /* 两家都挂，上层按「现货缺」处理 */ }
-  }
-  return Object.keys(out).length ? out : null;
-}
-
-/** 合约清单（代码/行权价/剩余日）。只有东财给这份东西，但它的价不用。
- *  合约一天只变一次（新挂/摘牌/换月），缓存 6 小时——稳态下每次请求就只剩新浪那几批。 */
-async function fetchOptList(secid) {
-  const ck = new Request('https://etf.internal/optlist/v1/' + secid, { method: 'GET' });
-  const cache = await getCache();
-  if (cache) {
-    try {
-      const hit = await cache.match(ck);
-      if (hit) {
-        const a = await hit.json();
-        if (Array.isArray(a) && a.length) return a;
-      }
-    } catch (e) { /* 缓存读失败就回源 */ }
-  }
-  const out = [];
-  for (const spt of [9, 10]) {
-    const u = 'https://push2.eastmoney.com/api/qt/slist/get?spt=' + spt
-      + '&fltt=2&invt=2&fields=f12,f161,f162'
-      + '&secid=' + secid + '&pn=1&pz=200&np=1&fid=f3';
-    const j = await emJson(u, 8000);
-    const d = (j && j.data && j.data.diff) || [];
-    for (const x of (Array.isArray(d) ? d : Object.values(d))) {
-      const code = String(x.f12 || '');
-      const k = +x.f161;
-      const dte = +x.f162;
-      if (!code || !(k > 0) || !(dte >= 0)) continue;
-      out.push({ code, k, dte });
-    }
-  }
-  if (cache && out.length) {
-    try {
-      await cache.put(ck, new Response(JSON.stringify(out), {
-        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=21600' },
-      }));
-    } catch (e) { /* 写缓存失败不影响本次 */ }
-  }
-  return out;
-}
-
-/** 一条期权链（单边）。spt 9=购 10=沽，字段：f2 最新价 f5 成交量
- *  f12 代码 f14 名称 f108 持仓量 f152 购沽标记 f161 行权价 f162 剩余自然日
- *
- *  超时给到 8 秒：/api/optprobe 实测，同样这几个 URL 从 Cloudflare 出口要
- *  1.5~5.6 秒才回（延迟子域最快 1.5s，push2 主域 2.7~3.0s，82 子域 5.6s）。
- *  原先 3.5 秒，赶上慢的那次就整批 abort，八条链全 null，卡片一片空白——
- *  而接口本身是 200、diff 有 49 条，看起来像「东财不给数据」，其实是自己掐断的。 */
-async function fetchOptChain(secid, spt) {
-  const u = 'https://push2.eastmoney.com/api/qt/slist/get?spt=' + spt
-    + '&fltt=2&invt=2&fields=f2,f5,f12,f14,f18,f108,f152,f161,f162'
-    + '&secid=' + secid + '&pn=1&pz=200&np=1&fid=f3';
-  const j = await emJson(u, 8000);
-  const diff = (j && j.data && j.data.diff) || [];
-  const arr = Array.isArray(diff) ? diff : Object.values(diff);
-  const out = [];
-  // f2 是最新价、f18 是昨收。2026-11-10 实测：从 Cloudflare 出口拉这条链，
-  // 49 条里最新价一条都不是数字（全是 '-'），昨收却有值——东财对海外出口只给昨收。
-  // 两个价都留着，由调用方决定整只用哪一套：混着用会把合成期货算出 1.5% 的假贴水。
-  for (const x of arr) {
-    const k = +x.f161;
-    const dte = +x.f162;
-    if (!(k > 0) || !(dte >= 0)) continue;
-    const p2 = +x.f2;
-    const p18 = +x.f18;
-    if (!(p2 > 0) && !(p18 > 0)) continue;
-    out.push({ k, dte, p2: p2 > 0 ? p2 : 0, p18: p18 > 0 ? p18 : 0,
-      vol: +x.f5 || 0, oi: +x.f108 || 0 });
-  }
-  return out;
-}
-
-/** 东财版的标的现价（ulist 一次批量）。只在 serveFutOptEm 那条老链路里用——
- *  那条链路本身就是「新浪一个价都没拿到」时的退路，拿东财的滞后价兜底。 */
-async function fetchEtfSpotEm(secids) {
-  const arr = await emUlist(secids, 'f2,f3,f12,f14,f18');
-  const out = {};
-  for (const x of arr) {
-    const p = +x.f2;
-    const p0 = +x.f18;
-    if (p > 0 || p0 > 0) out[String(x.f12)] = { p, p0, chg: +(+x.f3 || 0).toFixed(2) };
-  }
-  return out;
-}
-
-/** 东财 + 腾讯混着取：东财能给就东财（带昨收），缺的补腾讯。
- *  serveFutOptEm 那条链路在新浪整站 403 时被调用，若东财也挂，上一版会「现货缺失」
- *  → 九个标的全跳过 → 整张表变「期权链取不到」，其实期权价那半截还好好的。 */
-async function fetchEtfSpotAny(secids) {
-  let out = {};
-  try { out = await fetchEtfSpotEm(secids); } catch (e) { out = {}; }
-  const miss = secids.filter((s) => !out[s.slice(2)]);
-  if (miss.length) {
-    try {
-      const more = await fetchTxSpot(miss);
-      for (const k of Object.keys(more)) if (!out[k]) out[k] = more[k];
-    } catch (e) { /* 两家都挂，上层按「现货缺」处理 */ }
-  }
-  return Object.keys(out).length ? out : null;
-}
-
-/** ETF 期权按「到期月」对齐 Δ 基准。
- *
- *  不能按第几档对：到期日当天，有的标的还能取到当月合约（dte=0）、有的已经只剩
- *  下个月，档位序号就整体错开一格，减出来是「12 月 − 11 月」这种跨月差。
- *  改成按剩余天数就近匹配——同一个合约隔一个交易日 dte 只差 1~3 天（周末），
- *  超过 4 天必然是另一个到期月，等距两档也判不了，这两种情况都空着。 */
-function applyEtfBpc(months, code, optB) {
-  const base = optB && optB.byCode && optB.byCode[code];
-  if (!base || !base.length) return;
-  for (const m of months) {
-    let best = null, bestD = Infinity, tie = false;
-    for (const b of base) {
-      if (!b || b.bp == null || !(b.d >= 1)) continue;
-      const dd = Math.abs(b.d - m.dte);
-      if (dd < bestD) { bestD = dd; best = b; tie = false; }
-      else if (dd === bestD) tie = true;
-    }
-    m.bpc = (best && !tie && bestD <= 4 && m.bp != null)
-      ? +(m.bp - best.bp).toFixed(3) : null;
-  }
-}
-
-function calcEtfMonths(rows, S) {
-  const byDte = new Map();
-  for (const r of rows) {
-    /* dte=0 是「今天到期」那一档，收盘后它已经摘牌，盘中时间价值也归零——基差必然
-       贴着 0，年化按定义不给（dte<3），摆成「近月」只会让这张表的近月一栏有的标
-       的是 11 月、有的是 12 月。直接不进候选，全表统一从下一个到期月开始看。 */
-    if (!(r.dte >= 1)) continue;
-    let g = byDte.get(r.dte);
-    if (!g) { g = { c: [], p: [] }; byDte.set(r.dte, g); }
-    (r.side === 'C' ? g.c : g.p).push(r);
-  }
-  const res = [];
-  for (const [dte, g] of byDte) {
-    const pm = new Map();
-    for (const x of g.p) pm.set(x.k, x);
-    /* 平价校验要看的是「同一行权价上 C 和 P 是不是同一时刻、同一口径的价」，
-       而这个判据本身有量纲问题：C − P − (S − K) 在同一条链上必然同值，它等于
-       「合成远期 − 现货」，也就是这张表要报的基差。拿 0 当锚就是用基差去检验
-       基差，容差还得比基差小，永远自相矛盾。
-       2026-11-25 收盘实测：近月 dev 依次是 510050 −0.9%、510300 −1.4%、
-       510500 −1.6%、588000 −1.2%、588080 −0.9%——全是真实基差，按 0 锚
-       的容差（近月 ≈1%）把它们连同平值那三档一起判掉，atmWindow 只能退到
-       深度实值档：七只 ETF 的「近月」因此落在比现价高 27%~74% 的行权价上，
-       510500 只剩一档 K=10.31（现货 5.92）。数是有，全是编的。
-       这也正是 11-20 链 A 报 +0.104、链 B 报 −0.135 的原因：链 B 没有这道
-       校验，用的是真平值档。
-       所以锚改成链内中位数——错配一档会让该档 dev 整整跳出一个档距，偏离
-       中位数「半个档距以上」才判掉；真基差是整条链共有的，被中位数吸收。 */
-    const cand = [];
-    for (const x of g.c) {
-      const p = pm.get(x.k);
-      if (!p) continue;
-      cand.push({ k: x.k, c: x.px, p: p.px, d: (x.px - p.px) - (S - x.k) });
-    }
-    if (!cand.length) continue;
-    const anchor = median(cand.map((r) => r.d));
-    const ks = [...new Set(cand.map((r) => r.k))].sort((a, b) => a - b);
-    const gaps = [];
-    for (let i = 1; i < ks.length; i++) gaps.push(ks[i] - ks[i - 1]);
-    /* 容差用「平值附近的档距」而不是整条链的中位档距。远月的行权价阶梯往往比近月粗
-       （159901 近月 0.05 一档、链上多数是 0.10），拿整条链的中位数当尺子会让容差
-       正好等于一个平值档距，错配一档的偏差恰好落在边界上被判为"通过"——校验看着有，
-       实际漏了。取两者较小值，保证容差 ≤ 半个平值档距。 */
-    const atmK = ks.slice().sort((a, b) => Math.abs(a - S) - Math.abs(b - S)).slice(0, 2);
-    const atmStep = atmK.length === 2 ? Math.abs(atmK[0] - atmK[1]) : 0;
-    const chainStep = gaps.length ? median(gaps) : 0;
-    const step = atmStep > 0 ? Math.min(chainStep || atmStep, atmStep) : chainStep;
-    // 一条链只有一个行权价时两种档距都拿不到，退回现货的 2%
-    const band = step > 0 ? step / 2 : S * 0.02;
-    const pairs = [];
-    for (const r of cand) {
-      if (Math.abs(r.d - anchor) > band) continue;
-      pairs.push({ k: r.k, c: r.c, p: r.p });
-    }
-    if (!pairs.length) continue;
-    const near = atmWindow(pairs, S);
-    if (!near.length) continue;
-    const syn = median(near.map((x) => x.k + x.c - x.p));
-    const volC = g.c.reduce((s, x) => s + x.vol, 0);
-    const volP = g.p.reduce((s, x) => s + x.vol, 0);
-    const basis = syn - S;
-    const bp = basis / S * 100;
-    const exp = new Date(Date.now() + 8 * 3600e3 + dte * 86400e3).toISOString().slice(0, 10);
-    // 远月的成交量常年个位数，量比会算出 0.07 这种没意义的数；没量就退回持仓量比
-    const oiC = g.c.reduce((s, x) => s + x.oi, 0);
-    const oiP = g.p.reduce((s, x) => s + x.oi, 0);
-    res.push({
-      dte, exp,
-      syn: +syn.toFixed(4), basis: +basis.toFixed(4), bp: +bp.toFixed(3),
-      ann: dte >= 3 ? +(bp * 365 / dte).toFixed(2) : null,
-      atm: near[0].k, n: near.length,
-      pcr: volC > 0 ? +(volP / volC).toFixed(2) : (oiC > 0 ? +(oiP / oiC).toFixed(2) : null),
-    });
-  }
-  res.sort((a, b) => a.dte - b.dte);
-  return res;
-}
-
-/** ETF 期权合成基差：清单走东财（缓存 6 小时），价格走新浪。
- *
- *  为什么换源（2026-11-10）：东财对 Cloudflare 出口的期权链只回 f18（昨收），
- *  f2（最新价）49 条全是 '-'，现货接口的 f2 却正常——于是整张卡只能按昨收算，
- *  凌晨拿到的 f18 还会比最新交易日早一天。新浪 CON_OP 快照同一出口实测 200、
- *  有最新价、一批能带 100 个合约，还直接给到期日和剩余自然日（省得自己推第三个周五）。
- *  新浪整批不通时退回老链路（serveFutOptEm），那边只有昨收但至少自洽。 */
-async function serveFutOpt(url, env, ctx) {
-  const g = url.searchParams.get('g') === 'rest' ? 'rest' : 'main';
-  const ttl = g === 'rest' ? 300 : 120;
-  const DBG = url.searchParams.get('dbg') === '1';
-  const cache = DBG ? null : await getCache();
-  const key = new Request('https://etf.internal/futopt/v2/' + g, { method: 'GET' });
-  if (cache) {
-    try {
-      const hit = await cache.match(key);
-      if (hit) return hit;
-    } catch (e) { /* 缓存读失败回源 */ }
-  }
-
-  const list = ETF_OPT[g];
-  const diag = {};
-  const partial = [];
-
-  const spotP = fetchEtfSpot(list.map((x) => x[0])).catch((e) => {
-    diag.spot = String((e && e.message) || e);
-    return null;
-  });
-  const listP = Promise.all(list.map(([sid, code]) => fetchOptList(sid).catch((e) => {
-    (diag[code] = diag[code] || []).push('清单 ' + String((e && e.message) || e));
-    return null;
-  })));
-  const lastP = loadFutLast(env).catch(() => null);
-  const [spot, lists, lastSnap] = await Promise.all([spotP, listP, lastP]);
-  // Δ 基准（上一交易日各标的的合成基差率），三处共用同一份取法
-  const optB = optBaseFromLast(lastSnap, futDataDate(lastSnap));
-
-  const codes = [];
-  for (const l of lists) if (l) for (const x of l) codes.push(x.code);
-  let quotes = new Map();
-  if (codes.length) {
-    try {
-      quotes = await fetchSinaOpts(codes);
-    } catch (e) {
-      diag.quotes = String((e && e.message) || e);
-    }
-  }
-
-  // 新浪那边一个价都没拿到（整批 4xx/超时），退老链路；东财好歹给昨收
-  if (!quotes.size) {
-    const r2 = await serveFutOptEm(url, env, ctx);
-    /* 降级原因必须能被看见。原来 diag 跟着函数 return 一起丢了，页面只显示
-       src=em，既不知道是新浪 403、超时，还是合约清单本身没拿到——排查时全靠猜。
-       ?dbg=1 时把新浪这一侧的原始诊断并进去。 */
-    if (DBG) {
-      try {
-        const j = await r2.clone().json();
-        j.fallback = 'sina-quotes-empty';
-        j.diagSina = diag;
-        return json(j, ttl);
-      } catch (e) { /* 不是 json 就原样返回 */ }
-    }
-    return r2;
-  }
-
-  if (!spot) partial.push('spot');
-  const items = [];
-  let td = '';
-  for (let i = 0; i < list.length; i++) {
-    const [, code, name] = list[i];
-    const l = lists[i];
-    const s = spot && spot[code];
-    if (!l || !l.length || !s) {
-      partial.push(code);
-      if (!diag[code]) diag[code] = [l ? l.length + ' 个合约' : '清单失败', s ? '现货 ok' : '现货缺'];
-      continue;
-    }
-    const rows = [];
-    for (const x of l) {
-      const q = quotes.get(x.code);
-      if (!q || !(q.px > 0)) continue;
-      rows.push({ k: q.k, px: q.px, dte: q.dte, vol: q.vol, oi: q.oi, side: q.side });
-    }
-    const months = calcEtfMonths(rows, s.p);
-    if (!months.length) {
-      partial.push(code);
-      diag[code] = ['报价 ' + rows.length + '/' + l.length + '，配不出月份'];
-      continue;
-    }
-    /* Δ基差率：拿「第 i 档」对「上一交易日第 i 档」。 */
-    applyEtfBpc(months, code, optB);
-    if (!td && s.d) td = s.d;
-    items.push({ c: code, n: name, S: s.p, chg: s.chg, months, on: 'live' });
-  }
-
-  const out = { ok: true, g, ts: Date.now(), items, partial, td, src: 'sina' };
-  out.optBaseTd = optB.baseTd;
-  out.mode = !items.length ? 'none' : 'live';
-  if (DBG || partial.length) out.diag = diag;
-  const res = json(out, ttl);
-  if (cache && ctx && typeof ctx.waitUntil === 'function') {
-    ctx.waitUntil(cache.put(key, res.clone()).catch(() => {}));
-  }
-  return res;
-}
-
-async function serveFutOptEm(url, env, ctx) {
-  const g = url.searchParams.get('g') === 'rest' ? 'rest' : 'main';
-  const ttl = g === 'rest' ? 300 : 120;
-  // ?dbg=1：把每条期权链的失败原因带回来。东财对 Cloudflare 出口和家宽出口
-  // 的态度可能不一样，沙箱里复现不了线上，只能让接口自己说哪里断了
-  const DBG = url.searchParams.get('dbg') === '1';
-  const cache = DBG ? null : await getCache();
-  const key = new Request('https://etf.internal/futopt/v1/' + g, { method: 'GET' });
-  if (cache) {
-    try {
-      const hit = await cache.match(key);
-      if (hit) return hit;
-    } catch (e) { /* 缓存读失败回源 */ }
-  }
-
-  const list = ETF_OPT[g];
-  const diag = {};
-  const grab = (sid, code, spt) => fetchOptChain(sid, spt).catch((e) => {
-    (diag[code] = diag[code] || []).push('spt' + spt + ' ' + String((e && e.message) || e));
-    return null;
-  });
-  // 分两批发：4 个标的的购 + 现货 = 5 个并发，回完再发 4 个沽。
-  // 9 个一起发会撞 Cloudflare 对同 host 的连接数上限，后面的排队，
-  // 单个请求的墙钟时间被顶到 5 秒以上（探针里 8 个并发最快那条也要 2.7s）
-  const spotP = fetchEtfSpotAny(list.map((x) => x[0])).catch((e) => {
-    diag.spot = String((e && e.message) || e);
-    return null;
-  });
-  const [spot, calls, emLastSnap] = await Promise.all([
-    spotP,
-    Promise.all(list.map(([sid, code]) => grab(sid, code, 9))),
-    loadFutLast(env).catch(() => null),
-  ]);
-  const puts = await Promise.all(list.map(([sid, code]) => grab(sid, code, 10)));
-  const optBEm = optBaseFromLast(emLastSnap, futDataDate(emLastSnap));
-  const chains = list.map(([, code], i) => ({ code, c: calls[i], p: puts[i] }));
-
-  const partial = [];
-  if (!spot) partial.push('spot');
-
-  const items = [];
-  for (const { code, c, p } of chains) {
-    const s = spot && spot[code];
-    if (!c || !p || !s) {
-      partial.push(code);
-      if (!diag[code]) diag[code] = [c ? 'call ' + c.length + ' 行' : 'call 失败',
-        p ? 'put ' + p.length + ' 行' : 'put 失败', s ? 'spot ok' : 'spot missing'];
-      continue;
-    }
-    // 整只用哪一套价：购和沽都过半有最新价才用最新价，否则（典型情况是东财对
-    // 境外出口只给昨收）两册一起退到昨收。一边实时一边昨收，合成期货会凭空
-    // 低/高出一个当日涨跌幅，看着像深度贴水，其实是数据错位。
-    const n2c = c.filter((x) => x.p2 > 0).length;
-    const n2p = p.filter((x) => x.p2 > 0).length;
-    const useLive = n2c >= c.length * 0.5 && n2p >= p.length * 0.5;
-    const S = useLive ? s.p : s.p0;
-    if (!(S > 0)) { partial.push(code); diag[code] = ['现价与昨收都缺']; continue; }
-    const rows = [];
-    for (const x of c) {
-      const px = useLive ? (x.p2 || x.p18) : x.p18;
-      if (px > 0) rows.push({ k: x.k, px, dte: x.dte, vol: x.vol, oi: x.oi, side: 'C' });
-    }
-    for (const x of p) {
-      const px = useLive ? (x.p2 || x.p18) : x.p18;
-      if (px > 0) rows.push({ k: x.k, px, dte: x.dte, vol: x.vol, oi: x.oi, side: 'P' });
-    }
-    const months = calcEtfMonths(rows, S);
-    if (!months.length) {
-      partial.push(code);
-      diag[code] = ['rows ' + rows.length + ' 配不出月份'];
-      continue;
-    }
-    applyEtfBpc(months, code, optBEm);
-    const name = (list.find((x) => x[1] === code) || [])[2] || code;
-    items.push({ c: code, n: name, S, chg: useLive ? s.chg : 0, months, on: useLive ? 'live' : 'prev' });
-  }
-
-  const out = { ok: true, g, ts: Date.now(), items, partial, src: 'em' };
-  out.optBaseTd = optBEm.baseTd;
-  // live = 期权用当日最新价；prev = 只能拿到昨收，整块按昨收算；
-  // none = 连昨收都不自洽（平价校验全挂），这时候不显示比显示错数好
-  out.mode = !items.length ? 'none' : (items.some((x) => x.on === 'live') ? 'live' : 'prev');
-  // 有标的没配对出来时把原因一并带上：这种时候最需要知道是「东财不通」还是
-  // 「配不出月份」，而线上又没法 attach 调试器
-  if (DBG || partial.length) out.diag = diag;
-  const res = json(out, ttl);
-  if (cache && ctx && typeof ctx.waitUntil === 'function') {
-    ctx.waitUntil(cache.put(key, res.clone()).catch(() => {}));
-  }
-  return res;
-}
-
-/** 东财期权链探针：一次性把几种地址/参数都试一遍，回状态码、耗时、字节数、
- *  以及 data.diff 的长度。2026-11-10 线上 g=main/g=rest 全空、现货接口却正常，
- *  沙箱里又复现不了（本地同样的 URL 能拿到 200 多档），只能让 Worker 自己逐个试。
- *  /api/optprobe?secid=1.510050 */
-const EM_UT = 'bd1d9ddb04089700cf9c27f6f7426281';
-const EM_FIELDS = 'f2,f5,f12,f14,f18,f108,f152,f161,f162';
-
-async function serveOptProbe(url) {
-  const secid = (url.searchParams.get('secid') || '1.510050').replace(/[^\d.]/g, '');
-  const q = (host, extra) => 'https://' + host + '/api/qt/slist/get?spt=9&fltt=2&invt=2'
-    + '&fields=' + EM_FIELDS + '&secid=' + secid + '&pn=1&pz=200&np=1&fid=f3' + (extra || '');
-  const cases = [
-    ['slist', q('push2.eastmoney.com')],
-    ['slist+ts', q('push2.eastmoney.com', '&_=' + Date.now())],
-    ['no-np', q('push2.eastmoney.com').replace('&np=1', '')],
-    ['delay', q('push2delay.eastmoney.com', '&ut=' + EM_UT)],
-    ['ut', q('push2.eastmoney.com', '&ut=' + EM_UT)],
-    ['ulist-spot', 'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&secids=' + secid + '&fields=f2,f3,f12,f14'],
-    // 备选源：新浪的期权快照。东财对境外出口只给昨收，新浪如果给最新价就直接换
-    ['sina-batch', 'https://hq.sinajs.cn/list=CON_OP_10012442,CON_OP_10012444,CON_OP_10011430', 'sina'],
-    ['sina-etf', 'https://hq.sinajs.cn/list=s_sh510050', 'sina'],
-  ];
-  const one = async ([n, u, kind]) => {
-    const t0 = Date.now();
-    try {
-      const r = await fetch(u, {
-        headers: {
-          'User-Agent': UA,
-          Referer: kind === 'sina' ? 'https://stock.finance.sina.com.cn/' : 'https://quote.eastmoney.com/',
-        },
-        signal: AbortSignal.timeout(9000),
-      });
-      // 新浪是 GBK，Workers 的 TextDecoder 只有 utf-8。中文字节会变成替换字符，
-      // 但我们只取价格/行权价/到期日这些 ASCII 字段，按逗号切分的下标不变
-      const txt = await r.text();
-      if (kind === 'sina') {
-        const lines = txt.split('\n').filter((x) => x.indexOf('hq_str_') >= 0);
-        const nonEmpty = lines.filter((x) => !/=""\s*;?\s*$/.test(x.trim()));
-        const f = nonEmpty.length ? nonEmpty[0].split('"')[1].split(',') : [];
-        return {
-          n, s: r.status, ms: Date.now() - t0, bytes: txt.length,
-          lines: lines.length, nonEmpty: nonEmpty.length,
-          sample: f.length ? { px: f[1], k: f[7], side: f[45], exp: f[46], dte: f[47], oi: f[41], flds: f.length } : null,
-        };
-      }
-      let diff = null, rc = null, sample = null, numF2 = 0, numF18 = 0;
-      try {
-        const j = JSON.parse(txt);
-        rc = j && j.rc;
-        const d = j && j.data;
-        const arr = d && (Array.isArray(d.diff) ? d.diff
-          : (d.diff && typeof d.diff === 'object' ? Object.values(d.diff) : []));
-        if (arr.length) {
-          diff = arr.length;
-          // 关键统计：最新价有几个能当数字用、昨收有几个能当数字用。
-          // 全是 '-' 的话就是「接口给了结构但不给价」，得换字段兜底
-          for (const x of arr) {
-            if (+x.f2 > 0) numF2++;
-            if (+x.f18 > 0) numF18++;
-          }
-          const f = arr[0] || {};
-          sample = { f12: f.f12, f2: f.f2, f18: f.f18, f161: f.f161, f162: f.f162 };
-        }
-      } catch (e) { /* 不是 JSON */ }
-      return { n, s: r.status, ms: Date.now() - t0, bytes: txt.length, rc, diff, numF2, numF18, sample };
-    } catch (e) {
-      return { n, s: 0, ms: Date.now() - t0, err: String((e && e.message) || e) };
-    }
-  };
-  const list = await Promise.all(cases.map(one));
-  const best = list.reduce((a, x) => Math.max(a, x.numF2 || 0, x.numF18 || 0, x.nonEmpty || 0), 0);
-  return json({
-    ok: true, secid, best, total: list.length,
-    hint: best ? '有 ' + best + ' 条能拿到价' : '所有变体都只有结构没有价，得换数据源',
-    list,
-  }, 15);
-}
-
-/** 250 天基线：原样透传 Actions 生成的 fut_daily.json。
- *  Worker 这边一个字段都不重算——历史序列一旦两边各算一遍，迟早会不一致。
- *
- *  eh 是 ETF 期权那段单独的历史（etfopt_hist.json），一起捎回去：前端只有在
- *  切到 ETF 组时才用它，多 1KB 换掉一次额外往返。它是「用今天仍在市的合约
- *  倒推」出来的，和中金所那份 XML 不是一回事，所以单独放一个字段，不混进 opt。
- *  口径从「隔季」改成「真近月」时（v:2）缓存键必须跟着升，否则 30 分钟内
- *  还会把旧口径那份发给新前端——旧文件里的 near 装的是远月。 */
-async function serveFutHist(env) {
-  const cache = await getCache();
-  const key = new Request('https://etf.internal/futhist/v3', { method: 'GET' });
-  if (cache) {
-    try {
-      const hit = await cache.match(key);
-      if (hit) return hit;
-    } catch (e) { /* 缓存读失败回源 */ }
-  }
-  let out;
-  try {
-    const [a, b] = await Promise.all([
-      readAsset(env, 'fut_daily.json'),
-      readAsset(env, 'etfopt_hist.json').catch(() => null),
-    ]);
-    if (!a) out = { ok: false, error: 'hist_not_ready', ts: Date.now() };
-    else {
-      const j = JSON.parse(await a.text());
-      let eh = null;
-      if (b) { try { eh = JSON.parse(await b.text()); } catch (e) { eh = null; } }
-      out = { ...j, ok: true, eh, ts: Date.now() };
-    }
-  } catch (e) {
-    out = { ok: false, error: 'hist_read_failed', msg: String((e && e.message) || e), ts: Date.now() };
-  }
-  const res = json(out, out.ok ? 1800 : 60);
-  if (cache && out.ok) {
-    try { await cache.put(key, res.clone()); } catch (e) { /* 写缓存失败不影响返回 */ }
-  }
-  return res;
-}
-
-// ---------------------------------------------------------------- 路由
-const CORS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
-  'Content-Type': 'application/json; charset=utf-8',
-};
-
-function json(o, maxAge = 0) {
-  const h = { ...CORS };
-  if (maxAge) h['Cache-Control'] = 'public, max-age=' + maxAge;
-  return new Response(JSON.stringify(o), { headers: h });
-}
-
-// 页面 HTML 是模块级常量，部署时内容就固定了。
-// 用内容哈希当 ETag：改版后哈希变、浏览器自然拿到新页面；
-// 没改就是 304，省掉每次 60KB 的重复下载。
-// 惰性求值：build.mjs 打包后 index.js 排在 page.js 前面，
-// 顶层直接引用 HTML 会撞上 TDZ（Cannot access 'HTML' before initialization）。
-function djb2(s) {
-  let h = 5381;
-  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
-  return (h >>> 0).toString(36);
-}
-let _etag = null;
-function htmlEtag() {
-  if (_etag === null) _etag = '"' + djb2(HTML) + '"';
-  return _etag;
-}
-
-// 沙箱版（server/app.mjs）用它做「没有 Cron 时的等价物」，和 Worker 的
-// scheduled 走的是同一个函数，不各写一份
-export { warmRound };
-
-export default {
-  async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-    const p = url.pathname;
-    if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
-
-    // 门禁先行：没通过口令的人，下面所有分支都到不了
-    const gate = await gateCheck(request, env, url);
-    if (gate) return gate;
-
-    // /research 与首页共用同一个 HTML：前端按 pathname 决定是整页因子面板
-    // 还是盯盘首页。一份模板，样式和渲染代码不会两边走偏。
-    if (p === '/' || p === '/index.html'
-        || p === '/research' || p === '/research/' || p === '/r' || p === '/r/'
-        || p === '/help' || p === '/help/' || p === '/h' || p === '/h/') {
-      const etag = htmlEtag();
-      if (request.headers.get('If-None-Match') === etag) {
-        return new Response(null, { status: 304, headers: { ETag: etag, Vary: 'Cookie', 'Cache-Control': 'private, no-cache' } });
-      }
-      return new Response(HTML, {
-        headers: {
-          'Content-Type': 'text/html; charset=utf-8',
-          // private + Vary:Cookie —— 防止任何中间缓存把「已登录才有的页面」
-          // 回放给没登录的人，把门禁绕过去
-          'Cache-Control': 'private, no-cache, must-revalidate',
-          Vary: 'Cookie',
-          ETag: etag,
-          'X-Robots-Tag': 'noindex, nofollow, noarchive',
-        },
-      });
-    }
-
-    if (p === '/api/hist') {
-      const code = (url.searchParams.get('code') || '').trim();
-      if (!/^\d{6}$/.test(code)) return json({ ok: false, error: 'code 需为 6 位数字' });
-      return serveHist(code, env, ctx);
-    }
-
-    /* 个股日线。和 /api/hist 分成两个接口不是洁癖：那边校验 6 位数字、
-       缓存键 hist-v1/<code>，个股带 sh/hk/gb_ 前缀会既过不了校验、又和 ETF
-       撞同一个键——撞了之后 600519 的图会画出 ETF 的走势，还查不出原因。 */
-    if (p === '/api/stkhist') {
-      return serveStkHist((url.searchParams.get('code') || '').trim(), env, ctx);
-    }
-
-    if (p === '/api/stkpatch') {
-      return serveStkPatch(
-        (url.searchParams.get('code') || '').trim(),
-        (url.searchParams.get('from') || '').replace(/\D/g, '').slice(0, 8),
-        env, ctx,
-      );
-    }
-
-    if (p === '/api/watch') {
-      if (request.method !== 'GET' && request.method !== 'POST') {
-        return json({ ok: false, error: '只支持 GET/POST' });
-      }
-      return serveWatch(request, env);
-    }
-
-    if (p === '/api/research') {
-      return serveResearch(env);
-    }
-
-    if (p === '/api/etfbase') {
-      return serveEtfBase(env);
-    }
-
-    if (p === '/api/idxpe') {
-      // 指数 PE 分位：不带 code 是汇总表，带 code 是单指数曲线
-      return serveIdxPe(env, url);
-    }
-
-    if (p === '/api/events') {
-      return serveEvents(env, ctx);
-    }
-
-    if (p === '/api/status') {
-      return serveStatus(env);
-    }
-
-    if (p === '/api/futprobe') {
-      // 第 1 步：确认 Cloudflare 出口能不能连中金所（只有 http 明文源）
-      return serveFutProbe(url);
-    }
-
-    if (p === '/api/optprobe') {
-      // 东财期权链逐个变体试探：线上拿不到 diff 时的定位工具
-      return serveOptProbe(url);
-    }
-
-    if (p === '/api/fut') {
-      // 期指基差 + 期权合成期货基差 + 前 20 会员多空（后者来自收盘日档）
-      return serveFut(env, ctx);
-    }
-
-    if (p === '/api/futopt') {
-      // 沪深 ETF 期权合成期货基差：g=main 4 个主标的 / g=rest 4 个冷门的
-      return serveFutOpt(url, env, ctx);
-    }
-
-    if (p === '/api/futhist') {
-      // 250 天基差基线（Actions 每天收盘后生成，data 分支静态文件）
-      return serveFutHist(env);
-    }
-
-    if (p === '/api/all') {
-      // 三层：边缘缓存 → KV 最近一次成功 → 现场拉（只在前两者都没有时才等上游）
-      return serveAll(env, ctx);
-    }
-
-    if (p === '/api/overnight') {
-      // 盘前卡：美股收盘 + 外盘期货 + 亚太指数。赛道→ETF 映射在前端用 IDX_GROUPS 做
-      return serveOvernight(env, ctx);
-    }
-
-    if (p === '/api/bond') {
-      // 十年美债收益率（隔夜卡用；单位 %，变动 bp）
-      return serveBond(env, ctx);
-    }
-
-    if (p === '/api/ovprobe') {
-      // 分时/K 线源排障：哪个域能出图、哪只真没分时、代码到底叫什么
-      return serveOvProbe(url);
-    }
-
-    if (p === '/api/shares') {
-      // 份额变化：last / ix / 单只三档，纯透传
-      return serveShares(url, env, ctx);
-    }
-
-    if (p === '/api/mkt') {
-      // 全 A 个股口径的集中度 / 宽度：盘中现算，收盘后读回算好的日档
-      return serveMkt(env, ctx);
-    }
-
-    if (p === '/api/senti') {
-      // 短线情绪：A 类直接看、B 类看绝对值、C 类强制与历史同刻对标
-      return serveSenti(env, ctx, url);
-    }
-
-    if (p === '/api/senti/curve') {
-      // 当日曾触板曲线：慢（两次 push2ex），所以独立于 /api/senti
-      return serveSentiCurve(env, ctx, url);
-    }
-
-    if (p === '/api/ind') {
-      // 某个三级行业的成分股 + 当日涨跌成交额（卡片上点行业名时用）
-      const q = (url.searchParams.get('n') || url.searchParams.get('i') || '').trim();
-      if (!q) return json({ ok: false, code: 'NO_ARG', error: '缺少 n（行业名）或 i（下标）' });
-      return serveInd(q, ctx);
-    }
-
-    if (p === '/api/mktprobe') {
-      // 盘中那条链的诊断口：?t=raw 打上游并计时，?t=agg 用内置样本验算，?t=kv 看快照
-      return serveMktProbe(url, env);
-    }
-
-    if (p === '/api/secdaily') {
-      return request.method === 'POST'
-        ? saveSecDaily(request, env)
-        : loadSecDaily(env);
-    }
-
-    if (p === '/api/quote') {
-      const codes = (url.searchParams.get('codes') || '')
-        .split(',').map((s) => s.trim()).filter((s) => /^\d{5,6}$/.test(s)).slice(0, 60);
-      if (!codes.length) return json({ ok: false, error: 'codes 为空' });
-      try {
-        const diff = await fetchQuote(codes);
-        return json({ ok: true, src: 'eastmoney', raw: diff });
-      } catch (e) {
-        return json({ ok: false, error: String(e.message || e), raw: [] });
-      }
-    }
-
-    /* 港股/美股个股的单只快照。A 股不用它（/api/quote 批量更省），
-       这里只补「点开港美成分股」缺的现价/昨收/成交额三样。 */
-    if (p === '/api/sq') {
-      const sym = (url.searchParams.get('code') || '').trim().toLowerCase();
-      if (!/^(?:hk\d{5}|gb_[a-z][a-z0-9_]{0,7})$/.test(sym)) {
-        return json({ ok: false, error: 'code 非法' });
-      }
-      const bucket = Math.floor(Date.now() / 15000);   // 15 秒一桶，盘中够用
-      const ck = new Request('https://etf-board.internal/sq/v1/' + sym + '/' + bucket);
-      const cache = await getCache();
-      if (cache) {
-        try {
-          const hit = await cache.match(ck);
-          if (hit) return hit;
-        } catch (e) { /* 缓存读失败不影响主流程 */ }
-      }
-      try {
-        const q = await fetchQuoteOne(sym);
-        const res = json({ ok: true, sym, ...q }, 15);
-        if (cache && ctx && typeof ctx.waitUntil === 'function') {
-          try { ctx.waitUntil(cache.put(ck, res.clone())); } catch (e) { /* 忽略 */ }
-        }
-        return res;
-      } catch (e) {
-        return json({ ok: false, sym, error: String(e.message || e) });
-      }
-    }
-
-    if (p === '/api/min') {
-      // 允许带市场前缀（bj920045 这类北交所代码不加前缀会被当深市，新浪返回空）
-      // 港美同理：hk00700 是港股，gb_aapl 是美股，新浪那条接口一个都不认
-      // 指数/期货走 ix_ / ft_ 前缀，由 IDX_META 决定 secid 与时区
-      const rawc = (url.searchParams.get('code') || '').trim().toLowerCase();
-      if (/^(?:hk\d{5}|gb_[a-z][a-z0-9_]{0,7}|ix_[a-z0-9]{2,10}|ft_[a-z0-9]{2,10})$/.test(rawc)) {
-        if ((rawc.startsWith('ix_') || rawc.startsWith('ft_')) && !IDX_META[rawc]) {
-          return json({ ok: false, code: 'BAD_SYM', error: '没有这个指数或期货' });
-        }
-        return serveMin(ctx, rawc);
-      }
-      const mm = /^(sh|sz|bj)?(\d{5,6})$/.exec(rawc);
-      if (!mm) return json({ ok: false, error: 'code 非法' });
-      return serveMin(ctx, (mm[1] || '') + mm[2]);
-    }
-
-    if (p === '/api/top3') {
-      const raw = (url.searchParams.get('codes') || '').trim();
-      const list = raw.split(',').map((x) => x.trim().replace(/^(sh|sz)/i, ''))
-        .filter((x) => /^\d{5,6}$/.test(x));
-      const uniq = [];
-      const seen = {};
-      for (const c of list) { if (!seen[c]) { seen[c] = 1; uniq.push(c); } }
-      if (!uniq.length) return json({ ok: false, error: 'codes 非法' });
-      if (uniq.length > TOP3_MAX) return json({ ok: false, error: '一次最多 ' + TOP3_MAX + ' 只' });
-      return serveTop3(ctx, uniq, env);
-    }
-
-    if (p === '/api/hold') {
-      const code = (url.searchParams.get('code') || '').trim().replace(/^(sh|sz)/i, '');
-      if (!/^\d{5,6}$/.test(code)) return json({ ok: false, error: 'code 非法' });
-      return serveHold(ctx, code, env);
-    }
-
-    // 手动跑一轮预热（Cron 之外的补刀）：换设备/改配置时用来确认链路通不通
-    if (p === '/api/pcfwarm') {
-      try {
-        return json({ ok: true, ...(await warmRound(env)) });
-      } catch (e) {
-        return json({ ok: false, error: String(e.message || e) });
-      }
-    }
-
-    if (p === '/api/speed') {
-      const raw = (url.searchParams.get('codes') || '').trim();
-      const list = raw.split(',').map((s) => s.trim().replace(/^(sh|sz)/i, ''))
-        .filter((s) => /^\d{5,6}$/.test(s));
-      // 去重但不改顺序：前端按成交额排好了，顺序本身是「流动性优先级」，
-      // 服务端返回时保持它，前端就不用再排一次
-      const seen = new Set();
-      const codes = list.filter((c) => (seen.has(c) ? false : (seen.add(c), true)));
-      if (!codes.length) return json({ ok: false, error: 'codes 为空' });
-      return serveSpeed(ctx, codes);
-    }
-
-    if (p === '/api/probe') {
-      const t0 = Date.now();
-      const emP = fetchEM().then((b) => {
-        const j = safeParse(b);
-        return { ok: j ? j.n : 0, ms: Date.now() - t0, src: 'eastmoney', hasIopv: true };
-      }).catch((e) => ({ ok: 0, ms: Date.now() - t0, src: 'eastmoney', err: e.message }));
-      const t1 = Date.now();
-      const snP = fetchSina().then((b) => {
-        const j = safeParse(b);
-        return { ok: j ? j.n : 0, ms: Date.now() - t1, src: 'sina', hasIopv: false };
-      }).catch((e) => ({ ok: 0, ms: Date.now() - t1, src: 'sina', err: e.message }));
-      const [em, sn] = await Promise.all([emP, snP]);
-      return json({
-        eastmoney: em, sina: sn,
-        note: 'ok>0 表示该源在当前离线环境可用。东财额外提供 IOPV/溢价率。',
-      });
-    }
-
-    // 注意 json() 的第二个参数是缓存秒数，不是状态码——想给 404 得自己构造
-    return new Response(JSON.stringify({ ok: false, error: 'not found' }), {
-      status: 404,
-      headers: { ...CORS, 'Content-Type': 'application/json; charset=utf-8' },
-    });
-  },
-
-  /**
-   * Cloudflare Cron Trigger（见 wrangler.toml 的 [triggers]）：
-   * 每分钟一轮 PCF 预热，从 09:00 跑到 16:00（北京时间）。预热完 1718 只大约
-   * 86 轮，之后每轮只读一次进度就返回。沙箱版没有 Cron，由 server/app.mjs
-   * 用同一个 warmRound 定时调用，两边逻辑不重复。
-   */
-  async scheduled(event, env, ctx) {
-    const job = warmRound(env).catch((e) => {
-      console.log('[pcfwarm] ' + String(e && e.message || e));
-      return null;
-    });
-    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(job);
-    else await job;
-  },
-};
+// ---- 内联的数据模块（由 build.mjs 生成，勿手改）----
+// 由 pipeline/gen_idx_data.mjs 生成，勿手改
+// 来源：天天基金基金档案"跟踪标的"字段，逐只抓取后归一化
+// 2026-12-02 · 480 组 / 1717 只
+const IDX_GROUPS = {"中证港股通内地金融港元":["158000","159091","513190","526090"],"国证价值100":["158001","158043","159037","159042","159079","159085","159096","159098","159263"],"中证港股通医疗主题":["158003","159137","159167","159366","513620","520510","520850","526010"],"中证工程机械主题":["158005","159065","159070","159138","159161","159177","159542","512420","515970","516250","516440","560280","560920","561030","561070"],"细分化工":["158006","158017","158032","159082","159087","159093","159129","159133","159870","516020","516120","516220","516690","561620"],"国证储能电池":["158008","159052","159071","159193","159305","159566"],"国证航天航空行业":["158009","158013","158030","159208","159227","159241","159267"],"中证医疗":["158010","159828","159847","512170","560260"],"创业板软件":["158011","158072","159107","159256"],"中证云计算50":["158012","159095","159099","560660","562110"],"中证电池主题":["158019","159077","159147","159155","159160","159175","159796","512460","560410","560910","561160","561910","562880"],"创业板综合":["158022","159287","159288","159289","159290","159291","159292","159293","159295","159541","159563"],"中证800红利低波动":["158023","159355","563980"],"创业板成长":["158025","159597"],"国证大盘成长":["158026","159203"],"中证工业互联网主题":["158027","159013","159075","159778"],"中证稀有金属主题":["158028","159045","159053","159055","159062","159608","159671","561050","561250","561390","561800","561970","562800"],"创业板人工智能":["158031","159242","159243","159246","159279","159363","159381","159382","159388"],"中证卫星产业":["158036","158046","159218","512630","562420","563230","563530","563790"],"中证机器人":["158037","159213","159258","159526","159551","159770","560630","560770","562360","562500"],"国证粮食产业":["158038","158047","158065","159030","159031","159033","159038","159060","159063","159072","159073","159587","159698"],"标普港股通低波红利":["158039","159117","159118","159220","513630","520610"],"中证科创创业人工智能":["158040","159022","159139","159140","159141","159142","588410","588420","588430","588470","588480","588510","588530","588560"],"创业板算力基础设施":["158041","158049","158050","158053","158055","158056","158057","158059","158061","158063"],"恒生科技":["158042","159740","159741","159742","513010","513130","513180","513260","513380","513580","513890","520570","520590","520920"],"中证金融科技主题":["158051","159086","159103","159299","159851","515720","516100","516860","562400","563570","563670"],"创业板金融科技":["158052","158058","158062","158067"],"中证大数据产业":["158066","515400","516000","516700"],"中证红利低波动":["158076","159525","159547","512890","560150","560730","563020","563690"],"创业板电池":["158078","158079","158081","158082","158088"],"中证畜牧养殖":["159007","159011","159020","159023","159027","159165","159172","159865","159867","512450","516670","516760","561400","561470","562690"],"中证全指证券公司":["159008","159058","159260","159841","159842","159848","512000","512570","512880","512900","515010","515560","515850","516200","560090","560400","562870"],"创业板新能源":["159009","159069","159076","159122","159149","159187","159190","159261","159368","159387"],"恒生港股通科技主题":["159010","159015","159120","159135","159152","159262","520670","520840"],"中证科创创业50":["159012","159603","159780","159781","159782","159783","588300","588310","588320","588330","588350","588360","588380","588390","588400","588660"],"中证证券公司30":["159016","159692","516730"],"国证石油天然气":["159017","159018","159019","159026","159148","159181","159189","159195","159197","159199","159588","159697"],"国证大盘价值":["159021","159391"],"中证家电龙头":["159025","159192","159328"],"恒生港股通汽车主题":["159028","159121","159186","159239","520730"],"中证有色金属矿业主题":["159029","159049","159163","159690","512940","560290","561330","561830","562450"],"中证工业有色金属主题":["159032","159157","159162","159168","159171","512470","515040","515540","560490","560860","560870","560970"],"中证软件服务":["159035","159852","560360","560790","562930"],"中证全指软件开发":["159036","561010"],"国证机器人产业":["159039","159048","159050","159272","159278","159530","159559"],"中证港股通互联网":["159040","159179","159568","159792","513040","513720","513770","520630","520650","520740","520790","520910"],"中证农业主题":["159041","159825","159827","512620","516810"],"中证全指食品":["159043","159151","515840","560130","560160","560320","560420","561020","563850"],"国证绿色电力":["159046","159061","159067","159625","159669"],"中证港股通信息技术综合港元":["159047","159131","159185","159196","159198","513240","520710","520750","526000","526030","526050","526060"],"中证全指医疗器械":["159051","159056","159057","159797","159883","159898","561810","562600"],"中证全指电力公用事业":["159059","159146","159158","159611","512140","516370","560270","560450","560460","560480","560580","560830","560930","561560","561700","562350"],"中证A股":["159066","159078","515440","561730","561890","563330"],"中证全指软件":["159068","159590","159899","515230"],"中证红利低波动100":["159083","159228","159307","159549","515100","515480","560520","560720"],"国证港股通互联网":["159089","159170","159280"],"巴西BOVESPA":["159100","520870"],"国证港股通科技":["159101","159125","159128","159191","159251","159636"],"恒生生物科技":["159102","159105","159130","159132","159169","159615","159892","513280","513930","520760","520930","526080"],"中证民企300":["159106"],"国证工业软件主题":["159108","159145","159180"],"恒生港股通50":["159109","520950"],"深证AAA科技创新公司债":["159110","159400"],"中证AAA科技创新公司债":["159111","159112","159113","159115","159116","159200","159600","159700","551500","551510","551520","551550","551560","551580","551800","551900"],"中证800自由现金流":["159119","159229","516460","563580","563680","563990"],"中证光伏产业":["159123","159609","159618","159857","159863","159864","515370","515790","516180","516230","516290","516880","560230","560310","561410","562970"],"中证港股通50港元":["159126","159711","159712","513550"],"中证港股通高股息投资港元":["159127","159277","159302","159331","513530","513820","513830","520810"],"中证A50":["159136","159390","159591","159592","159593","159595","159596","512030","512240","512250","560350","560820","561230","561750","562890","563080","563350"],"恒生港股通中国央企红利":["159143","513920"],"深证50":["159150","159350"],"国证消费电子主题":["159153","159178","159732"],"国证新能源车电池":["159156","159755","159757","159767","159775","159840"],"中证全指公用事业":["159159","159301","560190","560620"],"国证自由现金流":["159166","159201","159221","159222","159223","159225","159276"],"中证全指农牧渔":["159173","159275","560210"],"中证全指家用电器":["159176","159182","159996","515640","560880","561120"],"中证新能源汽车":["159183","159637","159806","159824","515030","516660"],"标普中国A股红利100":["159188"],"恒生互联网科技业":["159202","159688","513330"],"创业板指":["159205","159247","159675","159676","159808","159810","159821","159908","159915","159948","159952","159956","159957","159958","159964","159971","159977"],"国证商用卫星通信产业":["159206"],"中证智选高股息策略":["159207"],"中证全指红利质量":["159209","515460","560250","560370","561430","561490","561630","561650","562150","562200"],"中证港股通汽车产业主题":["159210","159237","159323","520600","520680","520720","520780"],"深证100":["159211","159212","159216","159219","159576","159706","159716","159721","159901","159961","159970","159975"],"中证A500":["159215","159226","159240","159249","159338","159339","159351","159352","159353","159356","159357","159358","159359","159360","159361","159362","159376","159379","159380","159386","512020","512050","512080","512370","560510","560530","560610","560750","561090","563220","563360","563500","563550","563600","563630","563650","563660","563800","563860","563880"],"国证港股通创新药":["159217","159286","159297","159567","159570"],"国证通用航空产业":["159230","159231","159255","159257","159378","159392"],"中证全指自由现金流":["159232","159233","159235","159236","512130","561080","561870","563390","563620","563760","563770","563780","563830"],"沪深300":["159238","159300","159330","159393","159673","159919","159925","510300","510310","510320","510330","510350","510360","510370","510380","510390","515130","515310","515330","515350","515360","515380","515390","515660","561000","561300","561930","561990","562070","563520"],"国证港股通消费主题":["159245","159265","159268","159285"],"中证人工智能主题":["159248","159819","512930","515070","515470","561460"],"中证银行":["159253","512410","512700","512730","512800","512820","515020","515280","515290","516210","516310","560670","561530"],"国证成长100":["159259"],"中证港股通央企红利":["159266","159281","159333","513910"],"中证港股通科技":["159269","159751","513020","513150","513560","513860","513980","520530","520860"],"创业板200":["159270","159571","159572","159573","159575"],"恒生指数":["159271","159920","513210","513600","513660"],"中证沪港深云计算产业":["159273","159738","517130","517230","517390"],"中证通用航空主题":["159283","561660","563320","563870"],"中证A500红利低波动":["159296","560570","561680","562180","563510","563590"],"创业板50":["159298","159367","159369","159370","159371","159372","159373","159375","159383","159681","159682","159949"],"恒生医疗保健":["159303","159557","513060"],"中证汽车零部件主题":["159306","159565","512740","562700"],"中证油气资源":["159309","561760","563150"],"中证芯片产业":["159310","159560","159599","516350","516640","516920"],"中证数字经济主题":["159311","159658","560800"],"恒指港股通":["159312","159318","159365","520770","520820","520940","520960","526070"],"中证沪深港黄金产业股票":["159315","159321","159322","159562","517400","517520"],"恒生港股通创新药":["159316"],"恒生A股电网设备":["159320","515940","560390","561380"],"中证半导体行业精选":["159325"],"中证电网设备主题":["159326","562720"],"中证半导体材料设备主题":["159327","159516","159558","560780","562590"],"富时沙特阿拉伯":["159329","520830"],"中证中央企业红利":["159332","561580"],"中证诚通央企科技创新":["159335"],"中证诚通央企红利":["159336"],"中证500":["159337","159500","159610","159678","159820","159922","159935","159968","159982","510500","510510","510530","510550","510560","510570","510580","510590","512500","512510","515190","515530","515550","560100","560950","561350","561550","561950","563030","563750"],"创业板医药卫生":["159377"],"中证诚通国企数字经济":["159385","159389","561220"],"深证基准做市信用债":["159395","159396","159397","159398"],"富时中国A股自由现金流聚焦":["159399"],"纳斯达克100":["159501","159513","159632","159659","159660","159696","159941","513100","513110","513300","513390","513870"],"标普生物科技精选行业":["159502"],"国证2000":["159505","159521","159543","159628","159907"],"恒生港股通创新药及医疗保健":["159506"],"国证通信":["159507","159695"],"国证生物医药":["159508","159839","159859"],"纳斯达克科技市值加权":["159509"],"中证智选300价值稳健策略":["159510"],"中证通信服务":["159511"],"中证全指汽车":["159512","516840"],"中证国有企业红利":["159515","561060","563890"],"中证800":["159517","159800","515800","515810"],"S&POil&GasExploration&ProductionSelectIndustry":["159518","513350"],"中证香港内地国有企业港元":["159519","513810"],"中证消费龙头":["159520","516130"],"中证智选300成长创新策略":["159523"],"中证云计算与大数据主题":["159527","159739","159890","516510","516630"],"中证国有企业改革":["159528"],"标普500消费精选":["159529"],"中证2000":["159531","159532","159533","159535","159536","159552","159553","159555","159556","560220","561370","562660","563200","563300"],"国证信息技术创新主题":["159537","159538","159539","159540"],"恒生港股通红利低波动":["159545","513950","520550","520890"],"中证全指集成电路":["159546","562820"],"中证沪港深互联网":["159550","159729","159856","517050","517200"],"法兰克福DAX":["159561","513030"],"国证港股通红利低波动率":["159569"],"MSCIUSA50Index":["159577","513850"],"深证主板50":["159578"],"中证红利":["159581","159589","515080","515180","515890","560020"],"中证半导体产业":["159582","561980"],"中证通信设备主题":["159583"],"中证全指计算机":["159586"],"MSCI中国A50互联互通":["159601","159602","560050","563000","563280"],"中证海外中国互联网30":["159605","159607"],"中证500质量成长":["159606","560500","562340"],"标准普尔500":["159612","159655","513500","513650"],"中证信息安全主题":["159613","562920"],"中证农牧主题":["159616"],"中证智选500价值稳健策略":["159617"],"中证基建工程":["159619","159635","516950","516970"],"中证智选500成长创新策略":["159620"],"MSCICHINAARMBESGUNIVERSALINDEX":["159621"],"中证沪港深创新药产业":["159622","159748","517110","517120"],"中证成渝地区双城经济圈":["159623"],"中证A100":["159627","159630","159631","159661","159686","159923","512060","512910","515670","560380","561180","561200","561770","561880","562000"],"中证1000":["159629","159633","159677","159679","159680","159685","159845","512100","516300","560010","560110","560590","561280","561590","561780"],"中证智选航空航天科技":["159638"],"中证上海环交所碳中和":["159639","159640","159641","159642","560060","560550","561190","562990"],"国证疫苗与生物科技":["159643","159645","159657"],"中证中药":["159647","560080","561510","562390"],"中债-1-5年国开行债券全价":["159649"],"中债-0-3年国开行债券全价":["159650","159651"],"细分有色":["159652","516650","560470"],"国证ESG300":["159653","159717"],"沪深300成长":["159656","562310"],"国证交通运输行业":["159662"],"中证机床":["159663","159667"],"国证半导体芯片":["159665","159801","159813","159995"],"中证全指运输":["159666"],"中证消费50":["159670","159798","515650"],"中证主要消费":["159672","159689","159928","512600","560680"],"富时亚太低碳精选":["159687"],"中证港股通高股息精选港元":["159691"],"恒生消费":["159699","513970","520520","520620"],"中证物联网主题":["159701","159895","159896","516260","516330"],"中证新材料主题":["159703","159761","159763","516360","516480","516710","516890"],"中证800地产":["159707"],"深证红利":["159708","159905"],"深圳物联网50":["159709"],"中证稀土产业":["159713","159715","516150","516780"],"中证港股通医药卫生综合港元":["159718","159776","513200","513700"],"富时中国国企开放共赢":["159719","517090","517180"],"中证智能电动汽车":["159720","516380","516590","560000"],"中证沪港深科技龙头":["159723","517270","517350"],"中证线上消费主题":["159725"],"恒生港股通中国内地企业红利":["159726"],"国证在线消费":["159728"],"国证龙头家电":["159730"],"中证石化产业":["159731","516570"],"中证港股通消费主题港元":["159735","513070","513230","513590"],"中证食品饮料":["159736"],"中证湖北新旧动能转换":["159743"],"中证全指建筑材料":["159745","159787","516750"],"中证香港科技":["159747","159750"],"中证内地新能源主题":["159752","516270"],"中证红利质量":["159758"],"国证公共卫生与医疗健康":["159760"],"中证旅游主题":["159766","562510"],"中证内地地产主题":["159768"],"创业板科技":["159773","159777"],"中证消费电子主题":["159779","561100","561310","561600","562950"],"中证虚拟现实主题":["159786"],"中证港股通中国100港元":["159788"],"中证内地低碳经济主题":["159790","159885","516070","560560","562300"],"沪深300ESG基准":["159791","516830","560180","561900"],"中证沪港深线上消费主题":["159793","517280"],"中证智能汽车主题":["159795","159888","159889","515250","516520"],"国证创业板中盘精选88":["159804"],"中证传媒":["159805","512980"],"中证科技50":["159807"],"中证5G产业50":["159811"],"黄金9999":["159812","159934","159937","518660","518800","518850","518880"],"创业板大盘":["159814","159991"],"中证0-4年期地方政府债":["159816"],"标普中国新经济行业":["159822"],"上海金":["159830","159831","159834","518600","518680","518860","518890"],"中证创新药产业":["159835","159858","159992","515120","516060","516080","560900"],"创业板300":["159836"],"中证生物科技主题":["159837","159849","516500","516930"],"中证医药50":["159838","515950"],"国证食品饮料行业":["159843"],"恒生中国企业":["159850","159954","159960","510900"],"中证影视主题":["159855","516620"],"中证环保产业50":["159861"],"细分食品":["159862","515170","515710"],"东京日经225":["159866","513000","513520","513880"],"中证动漫游戏":["159869","516010","516770"],"中证有色金属":["159871","159876","159881"],"中证车联网主题":["159872"],"中证全指医疗保健设备与服务":["159873","159877","159891","516610","516790"],"中证新能源":["159875","516090","516160","516580","516850"],"国证有色金属行业":["159880"],"细分机械":["159886","516960"],"中证800银行":["159887"],"中小企业100":["159902"],"深证":["159903","159943"],"深证成长40":["159906"],"深证电子信息传媒产业50":["159909"],"深证基本面120":["159910"],"深证300":["159912"],"深证300价值":["159913"],"深证基本面60":["159916"],"中小创业企业400":["159918"],"中证医药卫生":["159929"],"中证能源":["159930"],"中证金融地产":["159931","512640"],"沪深300金融地产":["159933"],"中证全指可选消费":["159936","562580"],"中证全指医药卫生":["159938"],"中证全指信息技术":["159939","562560"],"中证全指金融地产":["159940"],"中证全指原材料":["159944"],"中证全指能源":["159945"],"中证央企结构调整":["159959","512950","512960"],"央视财经50":["159965"],"创业板低波价值":["159966"],"创业板动量成长":["159967"],"中证5年期地方政府债":["159972"],"国证民企领先100":["159973"],"中证央企创新驱动":["159974","515600","515680","515900"],"粤港澳大湾区创新100":["159976"],"上期有色金属":["159980"],"易盛郑商所能源化工指数A":["159981"],"大商所豆粕期货":["159985"],"国证证券龙头":["159993"],"中证5G通信主题":["159994","515050"],"中证电子":["159997"],"中证计算机主题":["159998","512720"],"上证180公司治理":["510010"],"上证超级大盘":["510020"],"上证180价值":["510030"],"上证180":["510040","510180","510670","530080","530180","530280","530300","530580","530680","530800"],"上证50":["510050","510100","510190","510600","510680","510710","510800","510850","510950","530000","530050","563090"],"上证中央企业50":["510060"],"责任":["510090"],"上证中盘":["510130"],"上证综合":["510140","510210","510760","510910","510980","530060","562710","562810","563930"],"消费80":["510150"],"中证南方小康产业":["510160"],"上证商品":["510170"],"上证证券行业":["510200"],"上证180金融股":["510230"],"上证国企":["510270"],"上证380":["510290","530380"],"上证资源":["510410"],"上证主要消费行业":["510630"],"上证金融地产行业":["510650"],"上证医药卫生行业":["510660"],"上证国有企业红利":["510720","530880"],"上证G60战略新兴产业":["510770"],"中证上海国企":["510810"],"上证红利":["510880"],"中证180ESG":["510990"],"上证5年期国债":["511010"],"中证5-10年期国债活跃券":["511020"],"中债-中高等级公司债利差因子财富":["511030"],"上证5年期地方政府债":["511060"],"上证基准做市公司债":["511070","511110","511190","511200"],"中债-30年期国债财富":["511090"],"上证基准做市国债":["511100"],"上证AAA科技创新公司债":["511120","511150","551000","551030","551060","551300"],"上证30年期国债":["511130"],"中证1-3年国债":["511160"],"上证投资级可转债及可交换债券":["511180"],"上证城投债":["511220"],"上证10年期国债":["511260"],"上证10年期地方政府债":["511270"],"中证短融":["511360"],"中证可转债及可交换债券":["511380"],"中债-7-10年政策性金融债全价":["511520"],"中证国债及政策性金融债0-3年":["511580"],"沪深300医药卫生":["512010"],"中证国信价值":["512040"],"沪深300非银行金融":["512070"],"MSCI中国A股国际通":["512090","512160","512180","512280","512520","512990","515160"],"细分医药":["512120"],"富时中国A50":["512150","512550"],"中证浙江凤凰行动50":["512190"],"中证全指房地产":["512200","515060"],"中证科技传媒通信150":["512220"],"中证500行业中性低波动":["512260"],"中证生物医药":["512290"],"MSCI中国A股":["512320","512380","515770","515780"],"中证500信息技术":["512330"],"MSCI中国A股国际":["512360"],"MSCI中国A股低波":["512390"],"有色金属":["512400"],"中证家居家电":["512430","515730"],"中证全指半导体产品与设备":["512480"],"沪深300红利":["512530"],"中证军工":["512560","512660","512680","512810"],"中证环保产业":["512580"],"中证长三角一体化发展主题":["512650"],"中证国防":["512670"],"中证酒":["512690"],"中证军工龙头":["512710"],"中证锐联基本面50":["512750"],"中华交易服务半导体芯片行业":["512760"],"中国战略新兴产业":["512770"],"中证杭州湾区":["512870"],"中证粤港澳大湾区发展主题":["512970"],"中证海外中国互联网50":["513050"],"法国CAC40":["513080"],"中证香港证券投资主题港元":["513090"],"中证香港创新药":["513120"],"中证港股通金融服务":["513140"],"恒生港股通中国科技":["513160","520980"],"恒生中国央企":["513170"],"中证全球中国互联网":["513220"],"纳斯达克生物科技":["513290"],"中证韩交所中韩半导体":["513310"],"恒生港股通新经济":["513320"],"中证全球中国教育主题":["513360"],"道琼斯工业平均":["513400"],"恒生港股通红利":["513690"],"新交所泛东南亚科技":["513730"],"中证港股通非银行金融主题":["513750"],"中证港股通创新药":["513780","520700","520970"],"东证":["513800"],"中华港股通精选100港元":["513900"],"中证港股通消费主题":["513960"],"上证港股通":["513990"],"中证科技龙头":["515000","516050"],"中证可持续发展100":["515090"],"中证国企一带一路":["515110","515150","515990"],"中证研发创新100":["515200"],"中证钢铁":["515210"],"中证煤炭":["515220"],"中证电子50":["515260","515320"],"沪深300红利低波动":["515300"],"标普中国A股大盘红利低波50":["515450","561450"],"中证科技100":["515580"],"中证500等权重":["515590"],"中证800证券保险":["515630"],"中证新能源汽车产业":["515700","516390"],"中证科技50策略":["515750"],"中证浙江国资创新发展":["515760"],"中证新兴科技100策略":["515860"],"中证全指通信设备":["515880"],"MSCI中国A股国际质量":["515910"],"中证智能消费主题":["515920"],"中证医药健康100策略":["515960"],"中证人工智能产业":["515980"],"沪深300自由现金流":["516040","561420","562080","562170","563900"],"中证800汽车与零部件":["516110"],"中证文娱传媒":["516190"],"中证装备产业":["516320","562910"],"中证现代物流":["516530","516910"],"中证大农业":["516550"],"中证养老产业":["516560"],"消费服务":["516600"],"中证ESG120策略":["516720"],"中证智能制造主题":["516800"],"中证医药及医疗器械创新":["516820"],"食品饮料":["516900"],"中证证券公司先锋策略":["516980"],"中证沪港深500":["517000","517010","517080","517100","517170"],"中证沪港深300":["517030","517300"],"中证长江保护主题":["517160","517330"],"中证沪港深科技100":["517360","517960"],"恒生沪深港创新药精选50":["517380"],"中证沪港深消费龙头":["517550","517760"],"中证沪港深物联网主题":["517660"],"中证沪港深游戏及文化传媒":["517770"],"中证沪港深人工智能50":["517800"],"中证沪港深张江自主创新50":["517850"],"中证沪港深品牌消费50":["517880"],"中证银行AH价格优选":["517900"],"中证智选沪深港科技50":["517950"],"中证沪港深500医药卫生":["517990"],"恒生创新药":["520500"],"恒生中国30":["520560"],"iEdgeEmergingAsiaSelect50Index":["520580"],"中证国新港股通央企红利":["520660","520900","520990"],"恒生港股通创新药精选":["520690","520880"],"上证580":["530100","530530"],"中证800价值":["560030"],"中证国新央企股东回报":["560070","560700","561960"],"中证500自由现金流":["560120"],"中证国新央企科技引领":["560170","562380","563050"],"中证电信主题":["560300","560690","563010"],"沪深300价值":["560330","562320"],"中证企业核心竞争力50":["560650","561500"],"中证智选船舶产业":["560710"],"中证诚通央企ESG":["560810"],"中证信息技术应用创新产业":["560850","562030","562570"],"中证碳中和60":["560960"],"中证光伏龙头30":["560980"],"中证科技先锋":["560990"],"中证新华社民族品牌工程":["561130"],"中证绿色电力":["561170","561610","562550","562960"],"中证国新央企现代能源":["561260","561790","562850"],"中证内地运输主题":["561320"],"中证油气产业":["561360","561570"],"沪深300质量":["561690","563960"],"中证疫苗与生物技术":["561710","561920","562860"],"中证绿色能源":["562010"],"中证制药":["562050"],"标普中国A股红利机会":["562060"],"中证500价值":["562330"],"中证智选1000成长创新策略":["562520"],"中证智选1000价值稳健策略":["562530"],"中证现代农业主题":["562900"],"中证国资央企50":["563060"],"中证高股息策略":["563180"],"恒生A股专精特新企业":["563210"],"中证全指航空航天":["563380"],"中证科技优势成长50策略":["563560"],"中证红利价值":["563700"],"上证科创板50":["588000","588040","588050","588060","588080","588090","588150","588180","588280","588370","588450","588460","588720","588840","588870","588940","588950","589150","589360","589850"],"上证科创板新材料":["588010","588160","589180","589510"],"上证科创板成长":["588020","588070","588110","589490","589700"],"上证科创板100":["588030","588120","588190","588210","588220","588500","588680","588800","588880","588900","588980","589270","589950","589980"],"上证科创板新一代信息技术":["588100","588260","588770"],"上证科创板生物医药":["588130","588250","588700","588860"],"上证科创板200":["588140","588230","588240","588270","588820","589200","589220","589320","589330","589460","589780","589820"],"上证科创板半导体材料设备主题":["588170","588710","589020"],"上证科创板芯片":["588200","588290","588750","588810","588890","588920","588990","589100","589130","589160","589190"],"上证科创板综合":["588520","588550","588670","588690","589000","589050","589060","589080","589280","589300","589500","589580","589600","589630","589660","589680","589770","589800","589860","589880","589890","589900","589990"],"上证科创板人工智能":["588730","588760","588790","588930","589010","589090","589110","589230","589310","589380","589410","589450","589520","589560"],"上证科创板芯片设计主题":["588780","589030","589070","589170","589210","589250","589260","589290","589350","589390","589400","589420","589430","589480"],"上证科创板新能源主题":["588830","588960","589960"],"上证科创板工业机械":["588850"],"上证智选科创板创新价值":["588910"],"上证科创板创新药":["589120","589720"],"上证智选科创板价值50策略":["589550"]};
+
+// 由 pipeline/gen_mkt_hist.mjs 回算生成，勿手改。
+// 全 A 个股口径（新浪清单 + 腾讯日线 + EM2016 三级行业）：
+//   c = TOP3 三级行业成交额 ÷ 全 A 个股成交额（千分位，21.6% → 216）
+//   b = 上涨家数 ÷ (上涨+下跌) 家数（千分位；平盘/停牌不进分母，50% = 涨跌各半）
+//   n = 当日有成交的个股数（分母规模，随上市/停牌浮动）
+//   u / w = 当日上涨 / 下跌家数（绝对数，卡片直接显示）
+//   a = 当日全 A 成交额（亿元）
+//   t / t3p / t3a = 当日成交额 TOP3 行业的下标 / 涨幅（百分数×100）/ 成交额（亿元）
+// 250 个交易日（2025-11-21 → 2026-12-02）
+const MKT_HIST = {"d":["2025-11-21","2025-11-24","2025-11-25","2025-11-26","2025-11-27","2025-11-28","2025-12-01","2025-12-02","2025-12-03","2025-12-04","2025-12-05","2025-12-08","2025-12-09","2025-12-10","2025-12-11","2025-12-12","2025-12-15","2025-12-16","2025-12-17","2025-12-18","2025-12-19","2025-12-22","2025-12-23","2025-12-24","2025-12-25","2025-12-26","2025-12-29","2025-12-30","2025-12-31","2026-01-05","2026-01-06","2026-01-07","2026-01-08","2026-01-09","2026-01-12","2026-01-13","2026-01-14","2026-01-15","2026-01-16","2026-01-19","2026-01-20","2026-01-21","2026-01-22","2026-01-23","2026-01-26","2026-01-27","2026-01-28","2026-01-29","2026-01-30","2026-02-02","2026-02-03","2026-02-04","2026-02-05","2026-02-06","2026-02-09","2026-02-10","2026-02-11","2026-02-12","2026-02-13","2026-02-24","2026-02-25","2026-02-26","2026-02-27","2026-03-02","2026-03-03","2026-03-04","2026-03-05","2026-03-06","2026-03-09","2026-03-10","2026-03-11","2026-03-12","2026-03-13","2026-03-16","2026-03-17","2026-03-18","2026-03-19","2026-03-20","2026-03-23","2026-03-24","2026-03-25","2026-03-26","2026-03-27","2026-03-30","2026-03-31","2026-04-01","2026-04-02","2026-04-03","2026-04-07","2026-04-08","2026-04-09","2026-04-10","2026-04-13","2026-04-14","2026-04-15","2026-04-16","2026-04-17","2026-04-20","2026-04-21","2026-04-22","2026-04-23","2026-04-24","2026-04-27","2026-04-28","2026-04-29","2026-04-30","2026-05-06","2026-05-07","2026-05-08","2026-05-11","2026-05-12","2026-05-13","2026-05-14","2026-05-15","2026-05-18","2026-05-19","2026-05-20","2026-05-21","2026-05-22","2026-05-25","2026-05-26","2026-05-27","2026-05-28","2026-05-29","2026-06-01","2026-06-02","2026-06-03","2026-06-04","2026-06-05","2026-06-08","2026-06-09","2026-06-10","2026-06-11","2026-06-12","2026-06-15","2026-06-16","2026-06-17","2026-06-18","2026-06-22","2026-06-23","2026-06-24","2026-06-25","2026-06-26","2026-06-29","2026-06-30","2026-07-01","2026-07-02","2026-07-03","2026-07-06","2026-07-07","2026-07-08","2026-07-09","2026-07-10","2026-07-13","2026-07-14","2026-07-15","2026-07-16","2026-07-17","2026-07-20","2026-07-21","2026-07-22","2026-07-23","2026-07-24","2026-07-27","2026-07-28","2026-07-29","2026-07-30","2026-07-31","2026-08-03","2026-08-04","2026-08-05","2026-08-06","2026-08-07","2026-08-10","2026-08-11","2026-08-12","2026-08-13","2026-08-14","2026-08-17","2026-08-18","2026-08-19","2026-08-20","2026-08-21","2026-08-24","2026-08-25","2026-08-26","2026-08-27","2026-08-28","2026-08-31","2026-09-01","2026-09-02","2026-09-03","2026-09-04","2026-09-07","2026-09-08","2026-09-09","2026-09-10","2026-09-11","2026-09-14","2026-09-15","2026-09-16","2026-09-17","2026-09-18","2026-09-21","2026-09-22","2026-09-23","2026-09-24","2026-09-28","2026-09-29","2026-09-30","2026-10-08","2026-10-09","2026-10-12","2026-10-13","2026-10-14","2026-10-15","2026-10-16","2026-10-19","2026-10-20","2026-10-21","2026-10-22","2026-10-23","2026-10-26","2026-10-27","2026-10-28","2026-10-29","2026-10-30","2026-11-02","2026-11-03","2026-11-04","2026-11-05","2026-11-06","2026-11-09","2026-11-10","2026-11-11","2026-11-12","2026-11-13","2026-11-16","2026-11-17","2026-11-18","2026-11-19","2026-11-20","2026-11-23","2026-11-24","2026-11-25","2026-11-26","2026-11-27","2026-11-30","2026-12-01","2026-12-02"],"c":[107,121,128,154,163,137,145,144,140,132,130,151,164,160,159,165,143,131,146,148,143,153,142,154,143,125,130,141,140,136,130,137,131,128,122,119,126,123,146,139,135,156,156,136,121,133,143,115,131,146,147,129,123,118,137,124,118,132,127,134,128,147,138,121,125,119,142,118,115,128,128,120,112,127,129,144,126,147,120,128,138,130,124,120,131,135,126,146,154,157,164,168,164,165,163,151,167,157,158,170,173,192,187,170,157,177,188,178,166,191,190,186,187,195,200,206,218,218,226,242,242,251,239,230,223,220,239,230,235,216,233,216,216,206,208,219,244,234,218,219,230,243,241,247,244,231,219,211,217,222,234,251,251,246,259,230,228,232,220,236,248,218,214,218,245,233,242,236,202,219,235,218,231,221,199,210,209,207,240,221,219,192,199,202,191,176,207,208,190,176,168,162,165,207,197,189,182,212,212,216,228,223,238,215,229,201,186,198,185,179,190,178,161,177,168,186,176,188,190,183,190,193,182,173,189,180,178,164,179,188,185,175,172,176,201,216,198,180,190,193,203,184,194,206,182,188,204,218,214,217],"b":[64,793,812,326,551,790,629,302,278,280,814,639,252,469,146,508,439,171,699,552,833,570,290,799,726,358,388,344,475,782,761,410,701,746,769,300,508,429,445,673,423,591,665,736,302,364,321,338,466,144,902,616,314,513,861,427,395,392,281,738,698,474,627,216,106,320,760,795,271,845,380,287,284,544,161,675,95,119,55,942,900,172,813,558,177,834,174,135,747,945,218,732,460,700,334,802,413,639,378,527,256,393,627,328,737,531,719,644,668,599,249,602,197,332,456,662,311,129,736,416,256,182,542,282,684,268,321,251,588,128,637,297,263,724,723,515,310,384,531,501,269,233,146,470,568,784,417,690,357,124,302,471,686,151,764,624,465,78,333,564,282,778,103,948,470,772,322,864,752,672,682,522,527,756,307,761,211,461,803,362,81,765,478,271,772,544,637,552,592,608,244,355,448,605,637,339,181,117,585,204,774,494,780,822,451,343,213,169,643,464,320,586,216,552,179,77,603,435,674,389,86,826,411,111,767,147,166,851,399,850,883,139,404,788,673,162,144,216,238,250,123,57,847,360,110,333,965,898,295,695],"n":[5137,5133,5130,5129,5128,5127,5127,5129,5134,5133,5130,5133,5133,5129,5133,5135,5134,5135,5136,5137,5136,5133,5135,5139,5142,5141,5143,5142,5145,5146,5147,5149,5148,5147,5148,5141,5142,5144,5147,5149,5154,5152,5153,5154,5151,5151,5150,5151,5151,5153,5153,5156,5155,5155,5155,5156,5156,5161,5159,5160,5157,5156,5156,5155,5157,5158,5159,5159,5163,5161,5164,5164,5163,5162,5160,5160,5160,5161,5163,5161,5160,5161,5156,5153,5155,5159,5160,5161,5160,5164,5166,5167,5168,5171,5169,5170,5171,5167,5170,5171,5169,5168,5167,5162,5138,5142,5175,5177,5175,5174,5174,5178,5178,5178,5181,5176,5180,5183,5183,5185,5185,5184,5185,5184,5182,5181,5185,5185,5187,5185,5185,5183,5181,5182,5177,5182,5178,5175,5178,5182,5180,5180,5180,5177,5177,5180,5184,5184,5185,5184,5184,5184,5184,5188,5190,5191,5190,5189,5191,5191,5192,5192,5191,5186,5188,5187,5190,5191,5191,5190,5193,5193,5195,5199,5197,5198,5199,5199,5197,5197,5197,5197,5199,5202,5202,5204,5204,5202,5201,5201,5203,5205,5204,5203,5204,5203,5202,5203,5204,5204,5204,5207,5208,5208,5207,5209,5209,5209,5209,5210,5207,5208,5210,5209,5212,5212,5214,5211,5215,5214,5215,5216,5214,5214,5215,5214,5215,5215,5213,5216,5215,5216,5216,5215,5217,5216,5215,5216,5216,5216,5216,5215,5212,5218,5215,5220,5218,5220,5215,5216],"u":[327,3992,4045,1626,2720,3965,3124,1502,1394,1408,4115,3177,1272,2332,744,2533,2185,869,3465,2733,4222,2820,1468,3970,3587,1779,1949,1725,2347,3943,3821,2071,3519,3703,3858,1513,2552,2160,2242,3396,2128,2946,3357,3692,1530,1847,1626,1709,2347,735,4576,3128,1579,2566,4362,2140,1968,1993,1423,3754,3519,2389,3154,1103,547,1624,3853,4055,1374,4285,1915,1455,1426,2733,818,3422,487,613,286,4849,4602,875,4139,2800,898,4219,888,691,3797,4865,1113,3697,2307,3503,1694,4050,2086,3194,1907,2649,1301,1988,3174,1658,3726,2667,3641,3246,3372,3022,1273,3034,1008,1690,2306,3353,1594,665,3732,2116,1309,934,2747,1444,3510,1369,1641,1292,2978,661,3211,1518,1345,3701,3660,2617,1592,1957,2686,2548,1380,1195,750,2386,2894,4037,2106,3520,1814,638,1529,2376,3507,777,3914,3194,2341,404,1705,2867,1430,3993,534,4878,2370,3963,1632,4391,3862,3401,3423,2637,2669,3874,1554,3858,1079,2319,4065,1839,418,3911,2401,1380,3963,2757,3187,2795,2997,3090,1246,1802,2247,3038,3257,1728,929,604,2938,1053,3886,2502,3936,4214,2282,1757,1084,862,3260,2344,1633,2988,1109,2790,916,398,3061,2200,3432,1941,447,4196,2082,575,3871,756,852,4381,2021,4331,4537,716,2043,4000,3380,837,744,1108,1215,1277,637,297,4306,1837,567,1683,5024,4604,1498,3507],"w":[4793,1042,939,3356,2215,1052,1840,3477,3623,3619,940,1795,3785,2641,4358,2455,2794,4218,1491,2221,849,2125,3586,996,1353,3190,3068,3286,2594,1102,1197,2983,1502,1260,1158,3529,2476,2879,2793,1652,2906,2037,1691,1325,3531,3223,3442,3349,2693,4380,499,1950,3448,2434,707,2872,3018,3090,3637,1335,1524,2653,1873,4007,4590,3448,1216,1043,3696,787,3118,3615,3598,2293,4274,1650,4654,4518,4871,296,511,4217,952,2214,4173,838,4221,4443,1287,284,4000,1352,2708,1499,3374,998,2970,1806,3144,2377,3782,3070,1889,3396,1329,2354,1421,1794,1678,2022,3843,2004,4112,3399,2756,1711,3529,4485,1336,2973,3810,4207,2317,3669,1622,3737,3476,3847,2086,4504,1831,3591,3767,1410,1401,2466,3544,3134,2370,2540,3759,3935,4389,2686,2200,1109,2950,1580,3272,4524,3527,2670,1607,4371,1212,1927,2691,4753,3413,2215,3645,1139,4626,268,2670,1172,3444,693,1277,1662,1596,2410,2394,1249,3504,1212,4040,2714,996,3236,4756,1201,2624,3703,1172,2307,1820,2265,2069,1994,3855,3274,2771,1985,1855,3366,4191,4564,2081,4100,1133,2558,1109,913,2780,3365,4000,4244,1809,2712,3464,2107,4035,2265,4213,4789,2019,2861,1660,3054,4737,885,2988,4599,1175,4398,4290,766,3044,763,603,4429,3008,1073,1646,4317,4414,4019,3882,3822,4530,4896,779,3266,4585,3374,181,521,3582,1539],"p5":[388,413,418,437,439,413,411,413,414,416,422,441,449,431,441,443,429,416,434,434,409,428,442,431,422,430,430,441,447,438,432,434,425,418,396,408,405,414,416,402,403,410,421,404,394,410,433,434,420,428,456,441,421,417,424,421,429,429,424,413,417,423,424,406,400,413,427,407,411,420,423,415,409,417,413,427,419,439,394,412,434,429,419,408,421,421,407,418,425,426,439,458,450,456,446,440,446,445,442,453,455,468,450,427,438,444,448,447,437,440,444,447,450,451,438,442,446,441,457,468,476,485,479,476,475,483,508,484,493,468,489,477,482,486,478,487,502,510,498,510,507,523,526,519,514,505,494,490,484,492,507,533,525,503,532,508,498,489,482,502,533,511,500,500,520,502,509,506,474,491,517,497,507,496,482,477,486,474,496,480,479,466,472,478,449,444,473,470,447,424,425,428,425,462,449,439,434,449,451,460,475,481,477,438,456,424,419,430,420,418,427,417,410,416,410,425,407,411,423,440,438,424,426,407,425,423,404,402,432,427,442,435,423,417,448,464,444,429,433,437,454,431,428,467,436,435,448,467,459,468],"a":[19621,17251,18076,17815,17083,15839,18718,15918,16605,15472,17088,20349,19020,17750,18557,20908,17722,17209,17985,16513,17179,18578,18928,18759,19220,21570,21367,21318,20415,25438,28006,28510,27973,31198,35976,36474,39368,28998,30229,27039,27740,25981,26889,30820,32443,28918,29585,32229,28325,25821,25407,24778,21715,21430,22474,20958,19805,21396,19803,21996,24603,25361,24854,30184,31268,23635,23883,21969,26456,23963,25069,24405,23980,23234,22060,20446,21092,22849,24283,20807,21736,19419,18516,19138,19868,20090,18413,16549,16130,24288,21327,23174,21487,23819,24133,23329,24222,25773,23954,25580,28029,26287,25876,25348,25888,27365,32249,31423,30473,35315,32412,32388,33609,33384,28897,28843,29517,34794,28956,32043,32422,32291,29666,33173,28756,27915,31288,27562,30677,27912,26355,26180,25507,32133,30297,30636,30908,33088,37353,34390,32731,35922,35371,35161,32723,36579,34313,31811,30896,25800,25625,29125,33814,28166,27027,25689,24017,26531,27003,29539,26516,21939,19302,19344,20245,22950,23392,25402,19961,22053,26584,25264,26606,25219,23095,21513,25496,21417,23866,23925,24864,20771,18784,20065,18272,18072,21246,20995,21294,20282,17883,17575,20296,19434,19582,18525,16434,19648,16275,16123,18372,18207,20766,20311,21328,17646,16529,17025,14026,14292,16817,19001,15373,16683,14139,16293,15550,14369,14557,14289,15255,19555,16083,14601,16279,15559,16739,17829,16999,20370,21174,16574,14823,15028,16759,19316,16553,14841,14572,13694,13046,14218,15524,16547,13827,13171,19992,23229,18989,18161],"t3":["集成电路","电子元件","电子设备制造"],"t":[[235,213,155],[235,213,40],[213,235,40],[213,235,153],[213,235,153],[213,235,153],[235,213,153],[213,235,153],[213,235,153],[235,213,129],[213,235,155],[213,235,153],[153,213,235],[213,235,153],[213,235,153],[213,235,153],[213,235,153],[235,213,129],[213,235,153],[213,235,129],[213,235,129],[213,235,153],[213,235,153],[235,213,153],[235,213,129],[235,129,213],[235,129,153],[235,129,213],[129,235,213],[235,155,213],[235,213,155],[235,155,213],[235,213,129],[235,213,155],[235,155,213],[235,213,40],[213,235,198],[235,213,155],[235,155,213],[235,129,155],[235,155,129],[235,155,129],[235,155,213],[235,155,213],[235,155,129],[235,155,213],[235,213,155],[235,155,213],[235,213,155],[235,213,155],[235,213,155],[213,235,155],[235,213,82],[213,235,153],[213,235,82],[235,213,155],[213,235,92],[235,213,155],[235,213,155],[235,213,153],[235,153,155],[235,153,155],[235,213,153],[213,235,155],[235,213,155],[235,213,155],[213,155,235],[213,155,235],[235,155,213],[213,235,155],[213,235,155],[213,155,235],[235,155,213],[235,213,155],[153,235,213],[235,213,153],[235,213,155],[213,235,155],[235,213,155],[235,213,155],[213,235,155],[213,155,235],[213,235,155],[213,235,155],[213,235,155],[235,213,155],[213,235,155],[213,235,155],[213,235,155],[213,235,153],[213,235,153],[213,235,155],[213,235,153],[213,235,153],[235,213,153],[235,213,155],[213,235,153],[213,235,153],[213,153,235],[213,235,153],[213,235,153],[213,235,153],[235,213,155],[235,213,153],[235,153,155],[235,153,213],[235,155,153],[235,213,155],[235,213,153],[235,213,155],[235,213,153],[235,153,155],[235,155,153],[235,155,213],[235,155,153],[235,155,213],[235,155,213],[235,155,153],[235,153,155],[235,153,155],[235,153,155],[235,153,155],[235,153,155],[235,153,155],[235,153,155],[235,153,213],[235,153,213],[235,153,155],[213,235,153],[213,235,153],[213,153,235],[235,153,213],[213,235,153],[235,153,213],[235,153,213],[153,235,213],[235,153,155],[235,153,155],[235,153,155],[235,153,213],[235,153,155],[235,153,213],[235,153,213],[235,155,153],[235,155,153],[235,153,155],[235,153,155],[235,153,155],[235,153,155],[235,153,155],[235,153,155],[235,213,153],[235,213,155],[235,155,153],[235,213,153],[235,153,155],[235,155,153],[235,213,155],[235,213,155],[235,213,153],[235,213,155],[235,153,213],[235,155,153],[235,153,155],[235,213,153],[235,213,153],[235,213,153],[235,213,153],[235,153,213],[235,213,153],[235,213,153],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,213,153],[235,153,213],[235,153,213],[235,153,213],[235,213,153],[235,213,153],[235,213,153],[235,213,153],[235,153,213],[235,153,213],[235,153,155],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[153,235,213],[153,213,235],[153,235,213],[153,213,235],[153,235,213],[153,235,213],[235,153,213],[153,235,213],[235,153,213],[235,153,213],[235,153,213],[153,235,155],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,213,153],[235,153,213],[235,153,155],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,213,153],[235,213,153],[235,153,213],[235,153,213],[235,153,155],[235,153,155],[235,153,213],[235,153,155],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,213],[235,153,155]],"ind":["LED","PC、服务器及硬件","一般物业经营","专业工程","专业市场","专用计算机设备","丝绸","中药生产","乘用车","乳制品","云服务(含IDC、CDN)","仪器仪表","体育服务","保健护理产品","保险","信托","储能设备","光学元件","公交","其他专业服务","其他专用机械","其他专用车辆","其他互联网服务","其他互联网金融","其他交运设备","其他休闲服务","其他化学制品","其他化学原料","其他发电","其他基础建设","其他家电","其他建材","其他文娱用品","其他橡胶制品","其他电子器件","其他电气设备","其他电源设备","其他稀有小金属","其他纤维","其他纺织","其他软件服务","其他轻工","其他输变电设备","其他通用机械","其他酒类","其他金属新材料","其他铁路设备","其他非银行金融","养殖","内燃机","农产品加工","农用机械","农药","制冷空调设备","动漫","动物用药","包装印刷","化学制剂","化学原料药","化学新材料","化学辅料药","医疗器械","医疗服务","医药商业","半导体分立器件","半导体材料","卫星应用","印刷包装机械","印染","印染化学品","合成树脂","商用车","啤酒","园区开发","园林工程","国有银行","在线教育","地面装备","基础件","基础软件","塑料制品","复合肥","太阳能","娱乐用品","家具制造","家纺","小家电","工业机器人","工程机械","平面媒体","幼儿教育","建筑装饰设计","影视","成人教育","房地产开发","房地产服务","房屋建筑","摩托车","教育信息化服务","文化用品","新能源发电","旅游服务","无机盐","日用化学品","显示器件","普钢","景区","有线电视","服务机器人","服装","服饰辅料","木材加工","机场","机床设备","林业种植","棉纺","楼宇设备","毛纺","民爆用品","氟化工","氨纶","氮肥","氯碱","水利建设","水务","水泥","水电","汽车服务","汽车销售","汽车零部件","油田服务","海洋工程装备","海洋渔业","涂料涂漆","消费电子设备","涤纶","淡水渔业","港口","游戏娱乐","火电","热电","焦炭","煤炭开采洗选","照明设备","燃气","物流","特钢","环保","环保设备","玻璃","玻纤","珠宝首饰","生物医药","电子元件","电子商务B2B","电子设备制造","电机","电气仪表","电气自控设备","电池材料","电线电缆","白色家电","白酒","百货","石油加工","石油天然气开采","石油天然气贸易","矿山冶金机械","磁性材料","磷化工","磷肥","种子","种植业","稀土","空气","第三方支付","管材","粘胶纤维","纯碱","纺织服装机械","维纶","综合","综合互联网服务","综合电力设备商","网上购物","网络媒体","网络电视","耐火材料","聚氨酯","肉制品","股份制与城商行","航天装备","航空","航空装备","航运","船舶制造","营销服务","葡萄酒","行业应用软件","装修装饰","视听器材","证券","调味品","调查与咨询服务","贸易","赛事运营与传播","起重运输设备","超市","路桥建设","轨道交通设备","轮胎","软饮料","连锁","通信传输设备","通信终端设备","通信运营","通信配套服务","造纸","酒店","金属制品","钢结构","钨","钾肥","铁矿石","铁路专用设备及器材","铁路城轨建设","铁路车辆及动车组","铁路运输","铅锌","铜","铝","锂","锡","锦纶","陶瓷","集成电路","非金属新材料","风能","食品综合","餐饮","饲料","高速公路","黄酒","黄金"],"inds":244,"t3p":[[-419,-444,-424],[80,110,289],[723,234,327],[673,347,281],[109,215,18],[-37,169,211],[326,419,120],[37,64,-5],[-114,-303,-121],[215,3,95],[277,-18,85],[576,334,566],[513,256,57],[300,298,-91],[-396,225,-112],[259,172,46],[-169,-202,-213],[-187,-385,78],[632,150,451],[1,65,140],[135,-221,385],[577,260,392],[-138,67,162],[260,232,440],[188,47,452],[22,50,95],[34,337,128],[184,261,-42],[135,-220,63],[551,463,294],[302,-1,147],[235,194,257],[205,83,231],[209,235,250],[335,477,389],[-299,-166,-86],[367,237,542],[75,97,196],[426,496,-121],[12,216,-70],[-21,-41,-64],[497,162,148],[-16,319,331],[116,507,-15],[-303,-358,-419],[377,272,211],[256,154,15],[-392,-324,-81],[142,503,180],[-654,-175,-363],[95,327,547],[-239,-278,-322],[-108,-330,-434],[-24,-161,118],[652,439,466],[61,119,64],[-288,-98,-99],[386,300,266],[72,-403,5],[74,434,528],[129,472,193],[306,532,289],[40,-79,-150],[468,-159,113],[-622,-263,-518],[8,-54,365],[276,311,236],[-119,307,44],[-182,-8,-272],[639,360,414],[119,-131,184],[-47,-287,-100],[-36,-221,-133],[446,78,292],[-271,-274,-613],[390,610,467],[-345,-32,-97],[377,-104,-33],[-534,-356,-464],[335,362,237],[462,275,421],[-204,-356,-214],[75,113,29],[364,68,-23],[-111,-355,-359],[362,297,311],[28,-317,-207],[470,71,195],[159,378,92],[670,600,819],[395,105,151],[56,260,332],[-23,171,272],[149,338,393],[28,-171,-120],[199,404,83],[514,110,401],[249,172,205],[77,113,-172],[533,398,403],[-69,-224,-126],[-473,295,-81],[457,141,423],[-111,-221,-59],[13,225,211],[689,200,-7],[522,761,420],[257,629,333],[-194,333,188],[628,387,802],[45,315,160],[341,382,440],[-143,-122,-298],[82,-176,-439],[195,442,344],[402,113,59],[555,270,139],[-442,-265,-220],[388,862,465],[851,358,375],[132,136,-83],[-140,-79,4],[200,403,227],[-585,-80,-404],[-521,-326,-447],[159,416,765],[387,64,464],[254,422,294],[-142,-499,-313],[-215,-417,-346],[670,666,570],[-31,-295,-337],[-125,167,129],[-169,37,-127],[703,898,774],[412,231,554],[599,502,517],[493,251,302],[299,59,147],[-110,-520,-184],[645,412,376],[555,554,321],[-136,-332,-733],[385,266,-230],[418,381,427],[-197,-77,-276],[-686,-656,-832],[-71,21,146],[113,-395,-6],[63,-253,-179],[0,-319,-298],[894,613,583],[-556,-350,-322],[-421,-689,-872],[170,589,639],[-525,-306,-537],[-492,-563,-288],[-750,-1082,-1074],[-373,-72,-604],[1129,900,808],[24,-403,-280],[-540,-31,-60],[147,-97,-353],[-29,629,254],[-714,-1305,-769],[-60,171,-7],[-513,-817,-590],[317,434,420],[-570,-147,39],[483,1090,785],[573,-125,704],[219,385,228],[390,676,117],[-124,59,-394],[-98,28,113],[251,254,429],[-121,-158,-57],[156,255,466],[669,446,363],[-88,-101,-84],[-782,-864,-939],[-45,23,424],[105,324,241],[-379,-455,-393],[24,108,80],[104,5,5],[525,611,577],[-143,-12,-174],[285,313,325],[-199,-454,-127],[-189,-115,-226],[-33,106,-82],[-358,-218,-166],[263,698,806],[146,-110,26],[140,264,-54],[135,-68,-171],[251,264,-140],[216,-135,-295],[85,187,9],[429,293,558],[-228,60,111],[465,117,241],[91,270,224],[184,43,-86],[152,42,101],[-259,-456,-312],[-505,-674,-896],[122,341,-50],[-349,-296,-70],[-546,-148,-471],[-18,-431,-95],[-333,-393,-539],[-67,305,230],[-278,-31,-442],[-309,-166,-559],[-7,-266,45],[-191,-36,184],[197,154,56],[96,111,112],[-187,-747,-593],[529,91,204],[-331,-604,-383],[-412,-353,-350],[565,445,639],[-502,-709,-874],[-502,-446,-859],[176,-58,53],[-610,-703,-965],[1218,873,963],[199,-66,-350],[-352,-588,-700],[69,302,212],[313,231,361],[394,1184,625],[126,-380,-140],[-247,-734,-711],[-677,-796,-1003],[15,-193,-117],[182,451,298],[35,-39,119],[-535,-201,-569],[213,457,641],[223,30,-49],[-764,-411,-239],[5,338,341],[1542,1130,1645],[809,660,634],[-197,81,-293],[316,388,422]],"t3a":[[832,637,632],[736,678,667],[815,809,683],[1133,879,732],[1084,995,701],[772,770,620],[1079,930,713],[886,805,605],[1013,745,564],[793,714,537],[840,760,625],[1158,1057,858],[1091,1081,948],[989,986,866],[1206,939,808],[1290,1284,882],[927,917,686],[814,792,646],[1021,842,766],[970,844,626],[906,797,752],[1115,966,769],[989,929,778],[1042,924,922],[964,906,875],[930,915,848],[1008,894,882],[1083,1038,878],[1021,932,896],[1358,1065,1033],[1400,1144,1103],[1588,1178,1153],[1530,1102,1044],[1454,1308,1229],[1649,1433,1313],[1535,1466,1348],[1684,1684,1587],[1354,1121,1089],[1998,1247,1174],[1657,1084,1021],[1633,1078,1039],[2003,1062,992],[2046,1146,1010],[1794,1279,1119],[1657,1181,1102],[1766,1048,1045],[2098,1093,1037],[1744,1033,943],[1531,1151,1042],[1437,1382,947],[1425,1314,1000],[1231,1106,872],[1000,892,768],[969,875,685],[1184,1123,778],[989,913,695],[953,754,628],[1110,978,741],[1021,808,695],[1130,982,831],[1202,1062,896],[1413,1323,998],[1263,1121,1048],[1343,1216,1100],[1385,1376,1148],[995,928,883],[1217,1088,1087],[895,859,843],[1046,1023,977],[1073,1012,970],[1214,1029,968],[1031,1011,891],[913,893,869],[1162,905,882],[968,943,932],[1046,958,942],[934,875,839],[1296,1081,989],[1032,976,913],[944,896,828],[1105,978,922],[890,844,791],[812,761,715],[851,743,712],[998,868,731],[982,957,773],[874,796,654],[1119,682,623],[984,854,647],[1386,1386,1044],[1365,1142,997],[1521,1261,1113],[1275,1193,1049],[1333,1318,1283],[1420,1323,1183],[1271,1203,1056],[1483,1318,1249],[1477,1300,1268],[1302,1264,1230],[1606,1415,1321],[1806,1600,1439],[1854,1808,1392],[1947,1578,1322],[1714,1316,1279],[1622,1291,1142],[2362,1265,1213],[2831,1649,1577],[2366,1653,1574],[2113,1520,1433],[2827,2002,1923],[2421,1983,1753],[2480,1778,1765],[2518,1904,1859],[2918,1902,1695],[2481,1852,1460],[2659,1735,1547],[3228,1702,1507],[3528,2094,1949],[2753,2002,1780],[3538,2246,1982],[3585,2314,1950],[3752,2219,2139],[3190,2093,1815],[3235,2403,1988],[2672,2090,1637],[2301,2009,1824],[2910,2387,2192],[2366,2163,1818],[2654,2358,2212],[2088,1998,1944],[2155,2009,1985],[2101,1803,1738],[1889,1868,1742],[2554,2052,2006],[2306,2009,1999],[2446,2251,2017],[2781,2640,2130],[3178,2496,2080],[3223,2698,2234],[3124,2317,2088],[3479,2156,1907],[3669,2700,2364],[3678,2572,2280],[3840,2423,2421],[3603,2206,2173],[3853,2365,2215],[3374,2179,1960],[2980,1986,1761],[3065,1872,1768],[2826,1517,1392],[3103,1470,1430],[3631,1872,1793],[4292,2129,2062],[3703,1615,1605],[3499,1762,1749],[2875,1555,1471],[2648,1433,1401],[2925,1716,1518],[2836,1661,1444],[3317,1953,1689],[3281,1734,1555],[2351,1235,1191],[2206,980,936],[2153,1050,1023],[2489,1402,1067],[2815,1266,1256],[2771,1567,1328],[3012,1571,1419],[2131,977,929],[2175,1491,1159],[2669,2005,1566],[2414,1604,1502],[2555,1841,1762],[2261,1753,1560],[1864,1591,1132],[1851,1406,1266],[2211,1730,1393],[1827,1310,1289],[2573,1600,1554],[2435,1579,1269],[2529,1549,1366],[1790,1145,1050],[1471,1180,1095],[1766,1231,1051],[1420,1143,934],[1300,1003,877],[1756,1338,1308],[1561,1484,1319],[1691,1335,1022],[1431,1127,1014],[1189,923,890],[1065,1001,786],[1350,1126,880],[1471,1319,1226],[1414,1342,1102],[1227,1189,1081],[1167,984,836],[1511,1338,1309],[1445,1018,994],[1458,1153,868],[1517,1471,1208],[1388,1347,1323],[2073,1479,1396],[1673,1529,1172],[2045,1574,1268],[1337,1333,871],[1156,1137,789],[1284,1084,1000],[991,869,741],[1104,802,655],[1347,996,856],[1401,1099,886],[988,868,625],[1128,1009,809],[931,873,565],[1236,1034,757],[1157,925,651],[1160,869,670],[1222,848,693],[1020,864,733],[1196,873,834],[1738,1032,998],[1380,832,717],[1165,725,632],[1429,853,797],[1238,811,751],[1220,937,827],[1266,908,743],[1318,878,840],[1747,1057,1025],[1877,1043,1007],[1376,792,729],[1082,755,707],[1180,774,690],[1344,1078,954],[1920,1149,1111],[1506,925,845],[1257,714,707],[1412,697,661],[1275,737,629],[1463,617,566],[1320,715,576],[1349,902,757],[1488,1023,900],[1179,725,615],[1057,778,641],[1902,1121,1059],[2502,1362,1210],[1825,1272,972],[1757,1235,954]],"cVer":"em2016-l3","cStale":false};
+const MKT_INDS = ["LED","PC、服务器及硬件","一般物业经营","专业工程","专业市场","专用计算机设备","丝绸","中药生产","乘用车","乳制品","云服务(含IDC、CDN)","仪器仪表","体育服务","保健护理产品","保险","信托","储能设备","光学元件","公交","其他专业服务","其他专用机械","其他专用车辆","其他互联网服务","其他互联网金融","其他交运设备","其他休闲服务","其他化学制品","其他化学原料","其他发电","其他基础建设","其他家电","其他建材","其他文娱用品","其他橡胶制品","其他电子器件","其他电气设备","其他电源设备","其他稀有小金属","其他纤维","其他纺织","其他软件服务","其他轻工","其他输变电设备","其他通用机械","其他酒类","其他金属新材料","其他铁路设备","其他非银行金融","养殖","内燃机","农产品加工","农用机械","农药","制冷空调设备","动漫","动物用药","包装印刷","化学制剂","化学原料药","化学新材料","化学辅料药","医疗器械","医疗服务","医药商业","半导体分立器件","半导体材料","卫星应用","印刷包装机械","印染","印染化学品","合成树脂","商用车","啤酒","园区开发","园林工程","国有银行","在线教育","地面装备","基础件","基础软件","塑料制品","复合肥","太阳能","娱乐用品","家具制造","家纺","小家电","工业机器人","工程机械","平面媒体","幼儿教育","建筑装饰设计","影视","成人教育","房地产开发","房地产服务","房屋建筑","摩托车","教育信息化服务","文化用品","新能源发电","旅游服务","无机盐","日用化学品","显示器件","普钢","景区","有线电视","服务机器人","服装","服饰辅料","木材加工","机场","机床设备","林业种植","棉纺","楼宇设备","毛纺","民爆用品","氟化工","氨纶","氮肥","氯碱","水利建设","水务","水泥","水电","汽车服务","汽车销售","汽车零部件","油田服务","海洋工程装备","海洋渔业","涂料涂漆","消费电子设备","涤纶","淡水渔业","港口","游戏娱乐","火电","热电","焦炭","煤炭开采洗选","照明设备","燃气","物流","特钢","环保","环保设备","玻璃","玻纤","珠宝首饰","生物医药","电子元件","电子商务B2B","电子设备制造","电机","电气仪表","电气自控设备","电池材料","电线电缆","白色家电","白酒","百货","石油加工","石油天然气开采","石油天然气贸易","矿山冶金机械","磁性材料","磷化工","磷肥","种子","种植业","稀土","空气","第三方支付","管材","粘胶纤维","纯碱","纺织服装机械","维纶","综合","综合互联网服务","综合电力设备商","网上购物","网络媒体","网络电视","耐火材料","聚氨酯","肉制品","股份制与城商行","航天装备","航空","航空装备","航运","船舶制造","营销服务","葡萄酒","行业应用软件","装修装饰","视听器材","证券","调味品","调查与咨询服务","贸易","赛事运营与传播","起重运输设备","超市","路桥建设","轨道交通设备","轮胎","软饮料","连锁","通信传输设备","通信终端设备","通信运营","通信配套服务","造纸","酒店","金属制品","钢结构","钨","钾肥","铁矿石","铁路专用设备及器材","铁路城轨建设","铁路车辆及动车组","铁路运输","铅锌","铜","铝","锂","锡","锦纶","陶瓷","集成电路","非金属新材料","风能","食品综合","餐饮","饲料","高速公路","黄酒","黄金"];
+
+// 由 pipeline/gen_mkt_hist.mjs 生成，勿手改。
+// EM2016 三级行业映射：MKT_IND_OF[6 位代码] = MKT_IND_NAMES 的下标。
+// 顺序与 mkt_hist.js 的 MKT_INDS 严格一致（build.mjs 会断言）。
+// 5327 只 / 244 个行业（0 只没有三级归属，只计入全市场分母）。
+const MKT_IND_NAMES = ["LED","PC、服务器及硬件","一般物业经营","专业工程","专业市场","专用计算机设备","丝绸","中药生产","乘用车","乳制品","云服务(含IDC、CDN)","仪器仪表","体育服务","保健护理产品","保险","信托","储能设备","光学元件","公交","其他专业服务","其他专用机械","其他专用车辆","其他互联网服务","其他互联网金融","其他交运设备","其他休闲服务","其他化学制品","其他化学原料","其他发电","其他基础建设","其他家电","其他建材","其他文娱用品","其他橡胶制品","其他电子器件","其他电气设备","其他电源设备","其他稀有小金属","其他纤维","其他纺织","其他软件服务","其他轻工","其他输变电设备","其他通用机械","其他酒类","其他金属新材料","其他铁路设备","其他非银行金融","养殖","内燃机","农产品加工","农用机械","农药","制冷空调设备","动漫","动物用药","包装印刷","化学制剂","化学原料药","化学新材料","化学辅料药","医疗器械","医疗服务","医药商业","半导体分立器件","半导体材料","卫星应用","印刷包装机械","印染","印染化学品","合成树脂","商用车","啤酒","园区开发","园林工程","国有银行","在线教育","地面装备","基础件","基础软件","塑料制品","复合肥","太阳能","娱乐用品","家具制造","家纺","小家电","工业机器人","工程机械","平面媒体","幼儿教育","建筑装饰设计","影视","成人教育","房地产开发","房地产服务","房屋建筑","摩托车","教育信息化服务","文化用品","新能源发电","旅游服务","无机盐","日用化学品","显示器件","普钢","景区","有线电视","服务机器人","服装","服饰辅料","木材加工","机场","机床设备","林业种植","棉纺","楼宇设备","毛纺","民爆用品","氟化工","氨纶","氮肥","氯碱","水利建设","水务","水泥","水电","汽车服务","汽车销售","汽车零部件","油田服务","海洋工程装备","海洋渔业","涂料涂漆","消费电子设备","涤纶","淡水渔业","港口","游戏娱乐","火电","热电","焦炭","煤炭开采洗选","照明设备","燃气","物流","特钢","环保","环保设备","玻璃","玻纤","珠宝首饰","生物医药","电子元件","电子商务B2B","电子设备制造","电机","电气仪表","电气自控设备","电池材料","电线电缆","白色家电","白酒","百货","石油加工","石油天然气开采","石油天然气贸易","矿山冶金机械","磁性材料","磷化工","磷肥","种子","种植业","稀土","空气","第三方支付","管材","粘胶纤维","纯碱","纺织服装机械","维纶","综合","综合互联网服务","综合电力设备商","网上购物","网络媒体","网络电视","耐火材料","聚氨酯","肉制品","股份制与城商行","航天装备","航空","航空装备","航运","船舶制造","营销服务","葡萄酒","行业应用软件","装修装饰","视听器材","证券","调味品","调查与咨询服务","贸易","赛事运营与传播","起重运输设备","超市","路桥建设","轨道交通设备","轮胎","软饮料","连锁","通信传输设备","通信终端设备","通信运营","通信配套服务","造纸","酒店","金属制品","钢结构","钨","钾肥","铁矿石","铁路专用设备及器材","铁路城轨建设","铁路车辆及动车组","铁路运输","铅锌","铜","铝","锂","锡","锦纶","陶瓷","集成电路","非金属新材料","风能","食品综合","餐饮","饲料","高速公路","黄酒","黄金"];
+const MKT_IND_OF = {"300001":42,"300002":138,"300003":61,"300004":20,"300005":109,"300006":57,"300007":11,"300008":195,"300009":152,"300010":76,"300011":209,"300012":19,"300013":145,"300014":16,"300015":62,"300016":57,"300017":10,"300018":158,"300019":26,"300020":40,"300021":124,"300022":51,"300024":87,"300025":216,"300026":7,"300027":92,"300029":82,"300030":61,"300031":22,"300032":34,"300033":23,"300034":219,"300035":159,"300036":198,"300037":26,"300039":7,"300040":100,"300041":26,"300042":1,"300043":138,"300044":198,"300045":191,"300046":64,"300047":40,"300048":82,"300049":61,"300050":216,"300051":82,"300052":10,"300053":66,"300054":65,"300055":164,"300056":148,"300057":230,"300058":196,"300059":23,"300061":196,"300062":42,"300063":196,"300065":131,"300066":11,"300067":69,"300068":16,"300069":42,"300070":147,"300071":196,"300072":147,"300073":159,"300074":214,"300075":198,"300076":104,"300077":235,"300078":155,"300079":214,"300080":82,"300081":185,"300082":26,"300083":113,"300084":167,"300085":198,"300086":57,"300087":171,"300088":104,"300091":43,"300092":43,"300093":82,"300094":136,"300095":20,"300096":198,"300097":43,"300098":214,"300099":167,"300100":129,"300101":191,"300102":0,"300103":20,"300105":148,"300106":9,"300107":26,"300108":7,"300109":59,"300110":57,"300111":152,"300112":11,"300113":22,"300114":193,"300115":34,"300116":16,"300117":82,"300118":82,"300119":55,"300120":104,"300121":33,"300122":152,"300123":191,"300124":87,"300125":35,"300126":43,"300127":168,"300128":134,"300129":237,"300130":5,"300131":153,"300132":103,"300133":92,"300134":213,"300135":164,"300136":155,"300137":11,"300138":50,"300139":243,"300140":147,"300141":158,"300142":152,"300143":62,"300144":106,"300145":43,"300146":238,"300147":7,"300148":89,"300149":152,"300150":198,"300151":43,"300152":147,"300153":36,"300154":43,"300155":155,"300157":43,"300158":7,"300159":51,"300160":149,"300161":113,"300162":0,"300163":39,"300164":130,"300165":11,"300166":198,"300167":216,"300168":198,"300169":26,"300170":40,"300171":61,"300172":124,"300173":20,"300174":26,"300175":50,"300176":129,"300177":5,"300179":236,"300180":80,"300181":7,"300182":92,"300183":214,"300184":34,"300185":78,"300187":147,"300188":40,"300189":171,"300190":147,"300191":165,"300192":26,"300193":43,"300194":57,"300195":67,"300196":150,"300197":74,"300198":88,"300199":57,"300200":27,"300201":21,"300203":11,"300204":152,"300205":214,"300206":61,"300207":155,"300208":3,"300209":154,"300210":20,"300211":213,"300212":198,"300213":214,"300214":26,"300215":19,"300217":20,"300218":80,"300219":0,"300220":155,"300221":80,"300222":155,"300223":235,"300224":168,"300225":133,"300226":154,"300227":153,"300228":20,"300229":40,"300230":80,"300231":40,"300232":0,"300233":57,"300234":236,"300235":198,"300236":65,"300237":129,"300238":61,"300239":152,"300240":145,"300241":0,"300242":196,"300243":26,"300244":63,"300245":40,"300246":61,"300247":86,"300248":198,"300249":5,"300250":40,"300251":92,"300252":213,"300253":198,"300254":57,"300255":58,"300256":104,"300257":43,"300258":129,"300259":11,"300260":78,"300261":52,"300262":147,"300263":43,"300264":198,"300265":160,"300266":148,"300267":58,"300268":132,"300269":104,"300270":155,"300271":198,"300272":86,"300274":16,"300275":155,"300276":20,"300277":43,"300278":43,"300279":155,"300280":196,"300281":20,"300282":98,"300283":42,"300284":203,"300285":59,"300286":157,"300287":198,"300288":62,"300289":61,"300290":40,"300291":92,"300292":213,"300293":20,"300294":152,"300295":22,"300296":0,"300298":61,"300299":138,"300300":198,"300301":0,"300302":5,"300303":0,"300304":129,"300305":80,"300306":11,"300307":179,"300308":213,"300310":216,"300311":40,"300313":48,"300314":61,"300315":138,"300316":82,"300317":82,"300318":152,"300319":104,"300320":33,"300321":80,"300322":214,"300323":0,"300324":40,"300326":61,"300327":235,"300328":219,"300329":83,"300331":104,"300332":144,"300333":198,"300334":147,"300335":147,"300337":230,"300338":76,"300339":198,"300340":159,"300341":35,"300342":161,"300343":59,"300344":198,"300345":16,"300346":65,"300347":62,"300348":198,"300349":11,"300350":145,"300351":224,"300352":198,"300353":213,"300354":11,"300355":147,"300357":152,"300358":61,"300359":98,"300360":157,"300363":58,"300364":92,"300365":40,"300366":40,"300368":5,"300369":198,"300370":158,"300371":11,"300373":64,"300374":199,"300375":129,"300376":16,"300377":198,"300378":40,"300379":79,"300380":198,"300381":152,"300382":20,"300383":10,"300384":19,"300385":148,"300386":5,"300387":81,"300388":124,"300389":0,"300390":159,"300391":7,"300393":82,"300394":17,"300395":236,"300396":61,"300397":155,"300398":17,"300399":216,"300400":20,"300401":58,"300402":219,"300403":161,"300404":62,"300405":26,"300406":152,"300407":158,"300408":153,"300409":229,"300410":11,"300411":43,"300412":20,"300413":185,"300414":216,"300415":20,"300416":19,"300417":11,"300418":22,"300419":40,"300420":206,"300421":43,"300422":147,"300423":35,"300424":193,"300425":148,"300426":92,"300427":158,"300428":129,"300429":26,"300430":61,"300432":159,"300433":155,"300434":152,"300435":43,"300436":152,"300437":26,"300438":16,"300439":61,"300440":198,"300441":43,"300442":215,"300443":237,"300444":158,"300445":11,"300446":129,"300447":42,"300448":198,"300449":5,"300450":43,"300451":198,"300452":58,"300453":61,"300454":198,"300455":5,"300456":235,"300457":20,"300458":235,"300459":22,"300460":153,"300461":20,"300462":5,"300463":152,"300464":78,"300465":198,"300466":157,"300467":40,"300468":198,"300469":40,"300470":43,"300471":20,"300472":88,"300473":129,"300474":155,"300475":153,"300476":153,"300477":42,"300478":80,"300479":40,"300480":20,"300481":26,"300482":61,"300483":165,"300484":158,"300485":57,"300486":20,"300487":26,"300488":78,"300489":17,"300490":158,"300491":16,"300492":93,"300493":235,"300494":138,"300495":74,"300496":40,"300497":159,"300498":48,"300499":43,"300500":91,"300501":56,"300502":213,"300503":113,"300504":214,"300505":169,"300506":3,"300507":129,"300508":11,"300509":67,"300510":158,"300511":50,"300512":67,"300513":216,"300514":157,"300515":11,"300516":155,"300517":208,"300518":154,"300519":7,"300520":198,"300521":20,"300522":26,"300523":22,"300525":198,"300527":77,"300528":92,"300529":61,"300530":36,"300531":214,"300532":40,"300533":138,"300534":7,"300535":26,"300536":10,"300537":26,"300538":204,"300539":80,"300540":20,"300541":198,"300542":198,"300543":155,"300545":104,"300546":155,"300547":129,"300548":213,"300549":78,"300550":198,"300551":5,"300552":5,"300553":11,"300554":43,"300555":213,"300556":40,"300557":11,"300558":57,"300559":40,"300560":216,"300561":198,"300562":61,"300563":213,"300564":91,"300565":216,"300566":17,"300567":11,"300568":159,"300569":237,"300570":213,"300571":215,"300572":11,"300573":57,"300575":52,"300576":26,"300577":39,"300578":215,"300579":40,"300580":129,"300581":193,"300582":0,"300583":58,"300584":57,"300585":129,"300586":27,"300587":26,"300588":198,"300589":195,"300590":214,"300591":110,"300592":154,"300593":36,"300594":224,"300595":61,"300596":26,"300597":216,"300598":40,"300599":176,"300600":195,"300601":152,"300602":34,"300603":216,"300604":235,"300605":40,"300606":43,"300607":87,"300608":40,"300609":40,"300610":26,"300611":129,"300612":196,"300613":235,"300614":28,"300615":213,"300616":84,"300617":160,"300618":37,"300619":20,"300620":213,"300621":199,"300622":212,"300623":64,"300624":40,"300625":0,"300626":156,"300627":214,"300628":214,"300629":213,"300630":58,"300631":148,"300632":0,"300633":61,"300634":40,"300635":19,"300636":58,"300637":26,"300638":213,"300639":152,"300640":41,"300641":26,"300642":152,"300643":129,"300644":80,"300645":182,"300647":159,"300648":11,"300649":19,"300650":64,"300651":83,"300652":129,"300653":152,"300654":89,"300655":27,"300656":5,"300657":153,"300658":39,"300659":198,"300660":156,"300661":235,"300662":19,"300663":198,"300664":124,"300665":133,"300666":65,"300667":11,"300668":19,"300669":116,"300670":42,"300671":235,"300672":235,"300673":240,"300674":22,"300675":19,"300676":152,"300677":61,"300678":40,"300679":34,"300680":129,"300681":129,"300682":198,"300683":152,"300684":59,"300685":152,"300686":155,"300687":198,"300688":19,"300689":214,"300690":237,"300691":17,"300692":124,"300693":16,"300694":129,"300695":129,"300696":193,"300697":229,"300698":213,"300699":38,"300700":20,"300701":17,"300702":58,"300703":99,"300705":57,"300706":65,"300707":129,"300708":0,"300709":155,"300710":213,"300711":214,"300712":19,"300713":36,"300715":31,"300716":82,"300717":80,"300718":78,"300719":193,"300720":11,"300721":26,"300722":191,"300723":57,"300724":82,"300725":152,"300726":153,"300727":26,"300729":84,"300730":40,"300731":33,"300732":203,"300733":129,"300735":155,"300736":216,"300737":31,"300738":10,"300739":153,"300740":103,"300741":238,"300742":129,"300743":5,"300745":129,"300746":19,"300747":17,"300748":168,"300749":84,"300750":16,"300751":82,"300752":104,"300753":61,"300755":212,"300756":20,"300757":20,"300758":69,"300759":152,"300760":61,"300761":48,"300762":213,"300763":42,"300765":152,"300766":22,"300767":33,"300768":198,"300769":159,"300770":186,"300771":155,"300772":156,"300773":175,"300774":147,"300775":193,"300776":155,"300777":38,"300778":19,"300779":147,"300780":43,"300781":196,"300782":235,"300783":238,"300784":80,"300785":184,"300786":148,"300787":155,"300788":89,"300789":5,"300790":17,"300791":13,"300792":196,"300793":155,"300795":25,"300796":52,"300797":19,"300798":69,"300799":40,"300800":148,"300801":26,"300802":155,"300803":23,"300804":52,"300805":196,"300806":59,"300807":5,"300808":143,"300809":113,"300810":131,"300811":168,"300812":155,"300813":20,"300814":155,"300815":19,"300816":148,"300817":78,"300818":167,"300819":39,"300820":35,"300821":26,"300822":134,"300823":20,"300824":30,"300825":127,"300826":203,"300827":183,"300828":219,"300829":238,"300830":198,"300831":64,"300832":61,"300833":143,"300834":27,"300835":168,"300836":43,"300837":167,"300838":157,"300839":164,"300840":109,"300841":152,"300842":45,"300843":153,"300844":19,"300845":198,"300846":10,"300847":5,"300848":80,"300849":80,"300850":43,"300851":209,"300852":153,"300853":43,"300854":147,"300855":45,"300856":26,"300857":134,"300858":238,"300859":101,"300860":25,"300861":20,"300862":11,"300863":129,"300864":147,"300865":167,"300866":134,"300867":147,"300868":134,"300869":61,"300870":155,"300871":55,"300872":198,"300873":145,"300875":77,"300876":38,"300877":39,"300878":7,"300879":20,"300880":11,"300881":146,"300882":11,"300883":56,"300884":116,"300885":219,"300886":26,"300887":19,"300888":115,"300889":129,"300890":159,"300891":26,"300892":238,"300893":129,"300894":86,"300895":182,"300896":61,"300897":11,"300898":9,"300899":148,"300900":193,"300901":19,"300902":20,"300903":155,"300904":43,"300905":26,"300906":224,"300907":43,"300908":202,"300909":34,"300910":103,"300911":30,"300912":148,"300913":213,"300915":238,"300916":155,"300917":95,"300918":117,"300919":159,"300920":80,"300921":22,"300922":77,"300923":209,"300925":40,"300926":129,"300927":27,"300928":129,"300929":147,"300930":45,"300931":116,"300932":155,"300933":160,"300935":198,"300936":213,"300937":63,"300938":127,"300939":155,"300940":155,"300941":40,"300942":57,"300943":43,"300945":151,"300946":219,"300947":95,"300948":74,"300949":74,"300950":20,"300951":34,"300952":39,"300953":20,"300955":103,"300956":134,"300957":103,"300958":147,"300959":216,"300960":24,"300961":147,"300962":19,"300963":45,"300964":155,"300965":193,"300966":58,"300967":48,"300968":155,"300969":129,"300970":50,"300971":78,"300972":212,"300973":238,"300975":204,"300976":34,"300977":19,"300978":129,"300979":110,"300980":80,"300981":61,"300982":183,"300983":91,"300984":78,"300985":219,"300986":3,"300987":182,"300988":219,"300989":19,"300990":53,"300991":153,"300992":51,"300993":38,"300994":24,"300995":26,"300996":198,"300997":211,"300998":129,"300999":50,"301000":80,"301001":22,"301002":153,"301003":80,"301004":219,"301005":129,"301006":11,"301007":129,"301008":35,"301009":217,"301010":31,"301011":83,"301012":42,"301013":20,"301015":63,"301016":206,"301017":63,"301018":148,"301019":80,"301020":78,"301021":155,"301022":129,"301023":156,"301024":91,"301025":89,"301026":204,"301027":203,"301028":20,"301029":78,"301030":82,"301031":153,"301032":43,"301033":61,"301035":52,"301036":69,"301037":133,"301038":19,"301039":71,"301040":219,"301041":153,"301042":134,"301043":116,"301045":104,"301046":100,"301047":152,"301048":224,"301049":147,"301050":155,"301051":34,"301052":89,"301053":179,"301055":219,"301056":43,"301057":135,"301058":19,"301059":57,"301060":63,"301061":84,"301062":56,"301063":20,"301065":58,"301066":6,"301067":34,"301068":147,"301069":27,"301070":43,"301071":236,"301072":129,"301073":218,"301075":57,"301076":26,"301077":59,"301078":163,"301079":43,"301080":152,"301081":148,"301082":160,"301083":20,"301085":5,"301086":134,"301087":61,"301088":109,"301089":152,"301090":188,"301091":19,"301092":70,"301093":61,"301095":40,"301096":152,"301097":61,"301098":74,"301099":34,"301100":26,"301101":41,"301102":185,"301103":62,"301105":20,"301106":104,"301107":43,"301108":103,"301109":147,"301110":22,"301111":7,"301112":20,"301113":84,"301115":19,"301116":189,"301117":40,"301118":27,"301119":129,"301120":35,"301121":134,"301122":61,"301123":134,"301125":43,"301126":63,"301127":147,"301128":20,"301129":11,"301130":58,"301131":80,"301132":153,"301133":129,"301135":155,"301136":203,"301137":219,"301138":20,"301139":216,"301141":168,"301148":147,"301149":27,"301150":153,"301151":43,"301152":159,"301153":198,"301155":35,"301156":240,"301157":5,"301158":20,"301159":40,"301160":219,"301161":88,"301162":198,"301163":219,"301165":214,"301166":63,"301167":91,"301168":35,"301169":203,"301170":129,"301171":196,"301172":40,"301173":129,"301175":147,"301176":153,"301177":151,"301178":40,"301179":42,"301180":153,"301181":129,"301182":153,"301183":17,"301185":40,"301186":129,"301187":86,"301188":149,"301189":134,"301190":26,"301191":214,"301192":129,"301193":80,"301195":40,"301196":80,"301197":40,"301198":80,"301199":20,"301200":20,"301201":152,"301202":43,"301203":147,"301205":213,"301206":202,"301207":152,"301208":40,"301209":27,"301210":159,"301211":58,"301212":26,"301213":198,"301215":127,"301216":59,"301217":153,"301218":198,"301219":159,"301220":103,"301221":198,"301222":16,"301223":56,"301225":129,"301226":35,"301227":41,"301228":19,"301229":129,"301230":152,"301231":90,"301232":237,"301233":33,"301234":61,"301235":62,"301236":40,"301237":80,"301238":159,"301239":62,"301246":58,"301248":40,"301251":153,"301252":53,"301255":43,"301256":27,"301257":19,"301258":58,"301259":147,"301260":51,"301261":43,"301262":186,"301263":63,"301265":147,"301266":82,"301267":62,"301268":219,"301269":198,"301270":79,"301272":53,"301273":43,"301275":198,"301276":39,"301277":58,"301278":42,"301279":43,"301280":34,"301281":58,"301282":34,"301283":26,"301285":153,"301286":27,"301287":83,"301288":148,"301289":19,"301290":61,"301291":42,"301292":26,"301293":62,"301295":42,"301296":56,"301297":19,"301298":129,"301299":22,"301300":103,"301301":152,"301302":198,"301303":11,"301305":147,"301306":19,"301307":219,"301308":155,"301309":43,"301310":160,"301311":43,"301312":20,"301313":198,"301314":34,"301315":198,"301316":40,"301317":43,"301318":155,"301319":153,"301320":155,"301321":17,"301322":24,"301323":168,"301325":20,"301326":134,"301327":16,"301328":153,"301329":34,"301330":198,"301331":7,"301332":86,"301333":62,"301335":83,"301336":84,"301337":198,"301338":20,"301339":40,"301345":24,"301348":64,"301349":159,"301353":43,"301355":56,"301356":80,"301357":77,"301358":159,"301359":35,"301360":20,"301361":158,"301362":143,"301363":61,"301365":199,"301366":34,"301367":61,"301368":43,"301369":64,"301370":61,"301371":103,"301372":147,"301373":26,"301376":84,"301377":219,"301378":40,"301379":5,"301380":22,"301381":154,"301382":22,"301383":134,"301386":158,"301387":134,"301388":42,"301389":153,"301390":19,"301391":5,"301392":43,"301393":57,"301395":27,"301396":40,"301397":129,"301398":129,"301399":43,"301408":63,"301413":11,"301418":134,"301419":214,"301421":17,"301428":22,"301429":59,"301439":160,"301446":43,"301448":43,"301449":19,"301456":20,"301458":155,"301459":127,"301468":20,"301469":217,"301479":17,"301486":134,"301487":159,"301488":155,"301489":34,"301491":134,"301498":238,"301499":129,"301500":147,"301501":41,"301502":156,"301503":1,"301505":19,"301507":152,"301508":19,"301509":152,"301510":11,"301511":155,"301512":155,"301513":20,"301515":61,"301516":36,"301517":153,"301518":27,"301519":124,"301520":152,"301522":219,"301525":35,"301526":150,"301528":11,"301529":129,"301531":153,"301533":51,"301535":129,"301536":235,"301538":80,"301539":129,"301548":43,"301550":129,"301551":186,"301552":129,"301555":70,"301556":40,"301557":35,"301558":154,"301559":43,"301560":129,"301563":154,"301565":80,"301566":153,"301567":153,"301568":155,"301569":58,"301571":17,"301575":219,"301577":153,"301578":34,"301580":61,"301581":129,"301583":65,"301584":61,"301585":69,"301586":193,"301587":219,"301588":80,"301589":5,"301590":35,"301591":80,"301592":77,"301595":236,"301596":43,"301598":127,"301599":20,"301600":155,"301601":20,"301602":61,"301603":113,"301606":134,"301607":129,"301608":155,"301609":35,"301611":65,"301613":129,"301616":78,"301617":26,"301618":69,"301622":168,"301626":153,"301628":153,"301629":64,"301630":70,"301631":153,"301632":19,"301633":20,"301636":35,"301638":40,"301655":129,"301656":129,"301658":35,"301660":235,"301662":20,"301665":52,"301666":5,"301667":129,"301668":42,"301669":35,"301677":219,"301678":65,"301680":129,"301682":153,"301683":133,"301686":80,"301687":26,"301688":26,"301689":11,"301696":35,"301697":159,"301699":43,"301707":235,"301716":34,"301717":65,"301718":214,"302132":193,"600000":190,"600004":112,"600006":71,"600007":94,"600008":124,"600009":112,"600010":105,"600011":139,"600012":241,"600015":190,"600016":190,"600017":137,"600018":137,"600019":105,"600020":241,"600021":139,"600022":105,"600023":139,"600025":126,"600026":194,"600027":139,"600028":164,"600029":192,"600030":201,"600031":88,"600032":100,"600033":241,"600035":241,"600036":190,"600037":107,"600038":193,"600039":3,"600048":94,"600050":215,"600051":140,"600052":124,"600053":3,"600054":106,"600055":61,"600056":63,"600057":145,"600058":204,"600059":242,"600060":200,"600061":201,"600062":57,"600063":180,"600064":94,"600066":71,"600067":160,"600070":22,"600071":17,"600072":3,"600073":238,"600075":122,"600076":111,"600078":169,"600079":57,"600080":152,"600081":129,"600082":73,"600083":204,"600084":197,"600085":7,"600088":92,"600089":42,"600094":94,"600095":201,"600096":170,"600097":132,"600098":139,"600099":24,"600100":155,"600101":126,"600103":217,"600104":8,"600105":213,"600106":241,"600107":109,"600108":172,"600109":201,"600110":159,"600111":173,"600112":42,"600113":4,"600114":219,"600115":192,"600116":126,"600117":146,"600118":191,"600119":145,"600120":47,"600121":142,"600123":142,"600125":227,"600126":105,"600127":50,"600128":204,"600129":7,"600130":214,"600131":215,"600132":72,"600133":147,"600135":26,"600136":95,"600137":109,"600138":101,"600141":169,"600143":59,"600148":129,"600149":140,"600150":195,"600151":129,"600152":16,"600153":145,"600155":201,"600156":204,"600157":139,"600158":12,"600159":94,"600160":119,"600161":152,"600162":94,"600163":28,"600165":26,"600166":71,"600167":28,"600168":124,"600169":20,"600170":96,"600171":235,"600172":236,"600173":94,"600176":150,"600177":109,"600178":129,"600179":145,"600180":142,"600182":210,"600183":153,"600184":77,"600185":204,"600186":202,"600187":124,"600188":142,"600189":211,"600190":137,"600191":50,"600192":158,"600193":199,"600195":55,"600196":152,"600197":162,"600198":235,"600199":162,"600200":63,"600201":55,"600202":53,"600203":134,"600206":37,"600207":45,"600208":94,"600210":56,"600211":152,"600212":16,"600213":71,"600215":20,"600216":58,"600217":147,"600218":49,"600219":230,"600220":117,"600221":192,"600222":7,"600223":103,"600225":198,"600226":140,"600227":121,"600228":154,"600229":89,"600230":188,"600231":105,"600232":39,"600233":145,"600234":199,"600235":217,"600236":126,"600237":153,"600238":44,"600239":95,"600241":16,"600243":116,"600246":94,"600248":3,"600249":103,"600250":101,"600251":50,"600252":7,"600255":229,"600256":142,"600257":62,"600258":218,"600259":173,"600261":143,"600262":167,"600265":111,"600266":94,"600267":58,"600268":158,"600269":241,"600271":5,"600272":63,"600273":26,"600276":57,"600277":122,"600278":204,"600279":137,"600280":163,"600281":37,"600282":146,"600283":124,"600284":208,"600285":7,"600287":204,"600288":40,"600289":216,"600292":126,"600293":149,"600295":223,"600297":128,"600298":238,"600299":240,"600300":211,"600301":232,"600302":179,"600303":129,"600305":202,"600306":163,"600307":105,"600308":217,"600309":188,"600310":126,"600312":42,"600313":171,"600315":103,"600316":193,"600318":47,"600319":26,"600320":206,"600321":111,"600322":94,"600323":147,"600325":94,"600326":125,"600327":62,"600328":102,"600329":7,"600330":153,"600331":169,"600332":63,"600333":144,"600335":128,"600336":161,"600337":84,"600338":228,"600339":130,"600340":94,"600343":43,"600345":213,"600346":164,"600348":142,"600350":241,"600351":7,"600352":69,"600353":34,"600354":171,"600355":198,"600356":217,"600358":196,"600359":172,"600360":64,"600361":230,"600362":229,"600363":0,"600365":197,"600366":168,"600367":102,"600368":241,"600369":201,"600370":27,"600371":171,"600372":193,"600373":89,"600375":71,"600376":94,"600377":241,"600378":26,"600379":35,"600380":57,"600381":7,"600382":223,"600383":94,"600386":128,"600387":166,"600388":148,"600389":52,"600390":47,"600391":191,"600392":173,"600395":142,"600396":139,"600397":167,"600398":109,"600399":146,"600400":109,"600403":142,"600405":16,"600406":158,"600408":141,"600409":177,"600410":40,"600415":204,"600416":156,"600418":8,"600419":9,"600420":57,"600421":43,"600422":7,"600423":27,"600425":125,"600426":121,"600428":194,"600429":9,"600433":217,"600435":77,"600436":7,"600438":82,"600439":41,"600444":43,"600446":198,"600448":68,"600449":125,"600452":183,"600455":98,"600456":37,"600458":26,"600459":37,"600460":235,"600461":124,"600462":103,"600463":73,"600467":132,"600468":42,"600469":210,"600470":170,"600475":147,"600476":198,"600477":220,"600478":16,"600479":7,"600480":129,"600481":82,"600482":195,"600483":139,"600486":52,"600487":213,"600488":58,"600489":243,"600490":229,"600491":29,"600493":115,"600495":224,"600496":220,"600497":228,"600498":213,"600499":20,"600500":27,"600501":78,"600502":3,"600503":94,"600505":126,"600506":164,"600507":105,"600508":142,"600509":28,"600510":94,"600511":63,"600512":3,"600513":57,"600515":112,"600516":236,"600517":42,"600518":7,"600519":162,"600520":43,"600521":58,"600522":213,"600523":129,"600525":42,"600526":148,"600527":38,"600528":209,"600529":61,"600530":13,"600531":228,"600533":94,"600535":7,"600536":79,"600537":82,"600538":63,"600539":204,"600540":172,"600543":80,"600545":179,"600546":142,"600547":243,"600548":241,"600549":221,"600550":42,"600551":89,"600552":104,"600556":22,"600557":7,"600558":219,"600559":162,"600560":167,"600561":18,"600562":155,"600563":153,"600565":94,"600566":57,"600567":217,"600568":152,"600569":105,"600570":198,"600571":198,"600572":7,"600573":72,"600575":139,"600576":101,"600577":160,"600578":28,"600579":20,"600580":156,"600581":105,"600582":167,"600583":130,"600584":235,"600585":125,"600586":149,"600587":61,"600588":10,"600589":22,"600590":36,"600592":78,"600593":106,"600594":7,"600595":230,"600596":52,"600597":9,"600598":172,"600599":26,"600600":72,"600601":153,"600602":40,"600603":227,"600604":73,"600605":95,"600606":94,"600608":204,"600609":129,"600610":26,"600611":18,"600612":151,"600613":7,"600615":51,"600616":242,"600617":144,"600618":122,"600619":161,"600620":16,"600621":201,"600622":95,"600623":26,"600624":63,"600626":129,"600628":163,"600629":3,"600630":109,"600633":138,"600635":144,"600636":98,"600637":107,"600638":94,"600639":94,"600640":182,"600641":65,"600642":139,"600643":47,"600644":126,"600645":152,"600647":19,"600648":204,"600649":94,"600650":18,"600651":129,"600653":128,"600654":19,"600655":212,"600657":94,"600658":94,"600660":129,"600661":76,"600662":19,"600663":94,"600664":57,"600665":94,"600666":10,"600667":3,"600668":125,"600671":7,"600673":181,"600674":126,"600675":94,"600676":145,"600678":31,"600679":24,"600681":144,"600682":181,"600683":94,"600684":95,"600685":195,"600686":71,"600688":164,"600689":204,"600690":161,"600691":121,"600692":94,"600693":163,"600694":163,"600696":162,"600697":163,"600698":129,"600699":129,"600702":162,"600703":0,"600704":145,"600705":47,"600706":106,"600707":104,"600708":94,"600710":204,"600711":229,"600712":163,"600713":63,"600714":102,"600715":92,"600716":94,"600717":137,"600718":40,"600719":140,"600720":3,"600721":62,"600722":27,"600724":125,"600725":141,"600726":139,"600727":133,"600728":40,"600729":163,"600730":98,"600731":52,"600732":82,"600733":129,"600734":40,"600735":41,"600736":94,"600737":50,"600738":4,"600739":204,"600740":141,"600741":129,"600742":129,"600743":2,"600744":139,"600745":34,"600746":26,"600748":94,"600749":106,"600750":7,"600751":194,"600753":204,"600754":218,"600755":204,"600756":198,"600757":89,"600758":142,"600759":165,"600760":193,"600761":88,"600763":62,"600764":131,"600765":193,"600766":204,"600768":42,"600769":124,"600770":64,"600771":7,"600773":94,"600774":63,"600775":40,"600776":213,"600777":165,"600778":163,"600779":162,"600780":139,"600782":105,"600783":20,"600784":45,"600785":163,"600787":145,"600789":57,"600790":4,"600791":94,"600792":141,"600793":217,"600794":145,"600795":139,"600796":124,"600797":40,"600798":194,"600800":27,"600801":125,"600802":125,"600803":144,"600804":216,"600805":181,"600807":61,"600808":105,"600809":162,"600810":38,"600811":50,"600812":57,"600814":163,"600815":88,"600816":15,"600817":148,"600818":24,"600819":149,"600820":208,"600821":100,"600822":128,"600823":94,"600824":163,"600825":89,"600826":19,"600827":163,"600828":163,"600829":63,"600830":47,"600831":107,"600833":63,"600834":18,"600835":116,"600836":56,"600837":201,"600838":163,"600839":134,"600841":49,"600843":179,"600844":26,"600845":198,"600846":96,"600847":16,"600848":94,"600850":182,"600851":58,"600853":208,"600854":161,"600855":155,"600857":163,"600858":163,"600859":163,"600860":219,"600861":19,"600862":193,"600863":139,"600864":201,"600865":163,"600866":50,"600867":152,"600868":126,"600869":160,"600871":130,"600872":202,"600873":240,"600874":124,"600875":183,"600876":149,"600877":235,"600879":191,"600880":40,"600881":125,"600882":9,"600883":50,"600884":17,"600885":158,"600886":126,"600887":9,"600888":230,"600889":219,"600892":138,"600893":191,"600894":116,"600895":94,"600897":112,"600898":134,"600900":126,"600901":47,"600903":144,"600905":100,"600906":201,"600908":190,"600909":201,"600916":151,"600917":144,"600918":201,"600919":190,"600925":142,"600926":190,"600927":47,"600928":190,"600929":102,"600930":100,"600933":129,"600935":122,"600936":40,"600938":165,"600939":96,"600941":215,"600955":27,"600956":144,"600958":201,"600959":107,"600960":129,"600961":228,"600962":211,"600963":217,"600965":238,"600966":217,"600967":77,"600968":165,"600969":126,"600970":3,"600971":142,"600973":160,"600975":48,"600976":7,"600977":92,"600979":126,"600980":167,"600981":204,"600982":28,"600983":161,"600984":88,"600985":142,"600986":196,"600987":68,"600988":243,"600989":27,"600990":77,"600992":219,"600993":7,"600995":126,"600996":107,"600997":142,"600998":63,"600999":201,"601000":137,"601001":142,"601002":78,"601003":105,"601005":146,"601006":227,"601007":218,"601008":137,"601009":190,"601010":163,"601011":141,"601012":82,"601015":141,"601016":100,"601018":137,"601019":89,"601020":228,"601021":192,"601022":194,"601026":59,"601028":243,"601033":147,"601038":51,"601058":210,"601059":201,"601061":204,"601065":178,"601066":201,"601068":96,"601069":243,"601077":190,"601083":194,"601086":163,"601088":142,"601089":57,"601091":43,"601096":42,"601098":89,"601099":201,"601100":78,"601101":142,"601106":167,"601107":241,"601108":201,"601111":192,"601112":38,"601113":233,"601116":207,"601117":3,"601118":172,"601121":223,"601123":223,"601126":158,"601127":8,"601128":190,"601133":3,"601136":201,"601137":45,"601138":134,"601139":144,"601155":94,"601156":192,"601158":124,"601162":201,"601163":210,"601166":190,"601168":229,"601169":190,"601177":78,"601179":42,"601186":225,"601187":190,"601188":241,"601198":201,"601199":124,"601200":147,"601208":59,"601211":201,"601212":229,"601216":122,"601218":237,"601222":157,"601225":142,"601226":3,"601228":137,"601229":190,"601231":155,"601233":135,"601236":201,"601238":8,"601279":129,"601288":75,"601298":137,"601311":16,"601318":14,"601319":14,"601326":137,"601328":75,"601330":147,"601333":227,"601336":14,"601339":115,"601360":40,"601366":163,"601368":124,"601369":43,"601375":201,"601377":201,"601388":230,"601390":225,"601398":75,"601399":167,"601456":201,"601500":210,"601512":73,"601515":56,"601518":241,"601519":23,"601528":190,"601555":201,"601566":109,"601567":157,"601568":122,"601577":190,"601579":242,"601588":94,"601595":92,"601598":145,"601599":117,"601600":230,"601601":14,"601606":77,"601607":63,"601608":167,"601609":229,"601611":3,"601615":35,"601616":42,"601618":3,"601619":100,"601628":14,"601633":8,"601636":149,"601658":75,"601665":190,"601666":142,"601668":96,"601669":123,"601677":230,"601678":188,"601686":146,"601688":201,"601689":129,"601696":201,"601698":215,"601699":142,"601700":42,"601702":230,"601717":167,"601718":109,"601727":183,"601728":215,"601766":226,"601777":8,"601778":82,"601788":201,"601789":96,"601798":20,"601799":129,"601800":208,"601801":89,"601808":130,"601811":98,"601816":227,"601818":190,"601825":190,"601827":147,"601828":4,"601838":190,"601857":165,"601858":89,"601860":190,"601865":82,"601866":194,"601868":29,"601869":213,"601872":194,"601877":42,"601878":201,"601880":137,"601881":201,"601882":113,"601886":199,"601888":163,"601890":195,"601898":142,"601899":243,"601900":89,"601901":201,"601908":100,"601916":190,"601918":142,"601919":194,"601921":89,"601928":89,"601929":107,"601933":207,"601939":75,"601949":89,"601952":172,"601956":53,"601958":37,"601963":190,"601965":19,"601966":210,"601968":56,"601969":165,"601975":194,"601985":100,"601988":75,"601989":195,"601990":201,"601991":139,"601992":125,"601995":201,"601996":111,"601997":190,"601998":190,"601999":89,"603000":185,"603001":110,"603002":26,"603003":22,"603004":59,"603005":235,"603006":129,"603007":129,"603008":84,"603009":129,"603010":26,"603011":113,"603012":167,"603013":129,"603014":61,"603015":20,"603016":42,"603017":3,"603018":203,"603019":5,"603020":202,"603021":149,"603022":56,"603023":129,"603025":155,"603026":27,"603027":202,"603028":82,"603029":20,"603030":199,"603031":16,"603032":20,"603033":59,"603035":129,"603036":20,"603037":129,"603038":31,"603039":198,"603040":129,"603041":188,"603042":213,"603043":238,"603045":35,"603048":129,"603049":210,"603050":158,"603051":80,"603052":153,"603053":144,"603055":233,"603056":145,"603057":238,"603058":57,"603059":41,"603060":19,"603061":235,"603062":133,"603063":158,"603065":27,"603066":145,"603067":102,"603068":235,"603069":18,"603070":35,"603071":204,"603072":168,"603073":39,"603075":30,"603076":20,"603077":52,"603078":65,"603079":238,"603080":144,"603081":20,"603082":43,"603083":214,"603085":129,"603086":52,"603087":152,"603088":43,"603089":129,"603090":43,"603091":41,"603092":43,"603093":47,"603095":179,"603096":89,"603097":42,"603098":3,"603099":101,"603100":11,"603101":163,"603102":13,"603103":92,"603105":82,"603106":5,"603107":129,"603108":63,"603109":43,"603110":69,"603111":209,"603112":219,"603113":27,"603115":153,"603116":110,"603117":137,"603118":214,"603119":129,"603120":26,"603121":129,"603122":63,"603123":47,"603124":45,"603125":26,"603126":148,"603127":62,"603128":145,"603129":24,"603130":39,"603131":113,"603132":228,"603133":153,"603135":167,"603136":106,"603137":199,"603138":79,"603139":7,"603150":80,"603151":240,"603153":19,"603155":26,"603156":211,"603158":129,"603159":80,"603160":153,"603161":129,"603162":194,"603163":3,"603165":217,"603166":129,"603167":194,"603168":57,"603169":20,"603170":202,"603171":198,"603172":27,"603173":43,"603175":153,"603176":3,"603177":147,"603178":129,"603179":129,"603180":84,"603181":26,"603182":50,"603183":3,"603185":82,"603186":153,"603187":53,"603188":69,"603189":198,"603190":129,"603191":42,"603192":188,"603193":103,"603194":206,"603195":35,"603196":27,"603197":129,"603198":162,"603199":101,"603200":147,"603201":129,"603202":129,"603203":20,"603205":61,"603206":216,"603207":58,"603208":84,"603209":194,"603210":129,"603211":129,"603212":17,"603213":122,"603214":212,"603215":86,"603216":84,"603217":26,"603218":219,"603219":30,"603220":216,"603221":84,"603222":62,"603223":137,"603225":135,"603226":84,"603227":118,"603228":153,"603229":58,"603230":89,"603231":238,"603232":198,"603233":63,"603235":238,"603236":216,"603237":238,"603238":39,"603239":129,"603248":20,"603255":26,"603256":150,"603257":19,"603258":138,"603259":57,"603260":26,"603261":193,"603262":238,"603266":80,"603267":153,"603268":195,"603269":43,"603270":43,"603271":230,"603272":41,"603273":20,"603275":11,"603276":27,"603277":53,"603278":219,"603279":43,"603280":20,"603281":26,"603282":148,"603283":20,"603284":217,"603285":59,"603286":129,"603288":202,"603289":20,"603290":64,"603291":124,"603293":155,"603296":134,"603297":17,"603298":88,"603299":102,"603300":19,"603301":61,"603303":0,"603305":129,"603306":129,"603307":39,"603308":78,"603309":61,"603310":26,"603311":53,"603312":35,"603313":84,"603315":20,"603316":65,"603317":202,"603318":144,"603319":129,"603320":156,"603321":116,"603322":216,"603323":190,"603324":235,"603325":43,"603326":84,"603327":134,"603328":153,"603329":145,"603330":80,"603331":78,"603332":135,"603333":160,"603334":26,"603335":129,"603336":50,"603337":179,"603338":20,"603339":53,"603341":214,"603344":156,"603345":238,"603348":129,"603350":156,"603351":26,"603352":129,"603353":166,"603355":86,"603356":43,"603357":203,"603358":129,"603359":147,"603360":26,"603363":240,"603365":85,"603366":161,"603367":57,"603368":63,"603369":162,"603370":219,"603373":19,"603375":155,"603376":129,"603377":127,"603378":133,"603379":119,"603380":155,"603381":35,"603382":70,"603383":198,"603385":41,"603386":153,"603387":61,"603388":74,"603389":37,"603390":129,"603391":43,"603392":61,"603393":144,"603395":26,"603396":82,"603398":82,"603399":37,"603400":78,"603402":101,"603406":38,"603407":102,"603408":84,"603409":129,"603416":11,"603418":129,"603421":214,"603429":56,"603435":153,"603439":7,"603444":138,"603448":129,"603456":58,"603458":203,"603459":153,"603466":19,"603468":24,"603477":48,"603486":108,"603488":158,"603489":156,"603496":213,"603499":56,"603500":224,"603501":235,"603505":119,"603506":95,"603507":237,"603508":198,"603511":109,"603515":143,"603516":5,"603517":189,"603518":109,"603519":30,"603520":58,"603527":229,"603528":198,"603529":24,"603530":42,"603533":22,"603535":145,"603536":238,"603538":58,"603551":30,"603555":50,"603556":11,"603557":110,"603558":109,"603559":216,"603565":194,"603566":55,"603567":7,"603568":147,"603569":145,"603577":42,"603578":161,"603579":86,"603580":80,"603583":35,"603585":52,"603586":129,"603587":109,"603588":147,"603589":162,"603590":152,"603595":153,"603596":129,"603598":196,"603599":52,"603600":84,"603601":150,"603602":216,"603603":147,"603605":103,"603606":160,"603607":56,"603608":109,"603609":48,"603610":84,"603611":88,"603612":26,"603613":154,"603615":34,"603616":31,"603617":43,"603618":160,"603619":130,"603626":219,"603628":82,"603629":153,"603630":103,"603633":129,"603636":40,"603637":3,"603638":88,"603639":52,"603648":145,"603650":27,"603655":129,"603656":20,"603657":30,"603658":152,"603659":159,"603660":5,"603661":84,"603662":11,"603663":37,"603665":39,"603666":87,"603667":78,"603668":240,"603669":57,"603676":57,"603677":161,"603678":153,"603679":0,"603680":46,"603681":26,"603682":2,"603683":26,"603685":143,"603686":147,"603687":56,"603688":236,"603689":144,"603690":20,"603693":100,"603696":202,"603697":238,"603698":20,"603699":78,"603700":11,"603701":129,"603703":104,"603706":144,"603707":58,"603708":207,"603709":84,"603711":211,"603712":214,"603713":145,"603716":63,"603717":48,"603718":61,"603719":238,"603721":92,"603722":26,"603725":234,"603726":53,"603727":130,"603728":156,"603729":196,"603730":129,"603733":217,"603737":133,"603738":153,"603739":240,"603755":202,"603757":43,"603758":129,"603759":65,"603766":97,"603767":129,"603768":129,"603773":104,"603776":24,"603777":238,"603778":82,"603779":197,"603786":129,"603787":24,"603788":129,"603789":51,"603790":69,"603797":124,"603798":164,"603799":37,"603800":20,"603801":84,"603803":213,"603806":82,"603808":109,"603809":129,"603810":52,"603811":57,"603813":145,"603815":208,"603816":84,"603817":147,"603818":84,"603819":156,"603822":26,"603823":133,"603825":196,"603826":133,"603828":199,"603829":42,"603833":84,"603836":145,"603838":234,"603839":109,"603843":208,"603848":84,"603855":20,"603856":176,"603858":7,"603859":40,"603860":203,"603861":42,"603863":217,"603866":238,"603867":26,"603868":86,"603869":40,"603871":145,"603876":230,"603877":109,"603878":105,"603879":70,"603880":61,"603881":10,"603882":62,"603883":63,"603885":192,"603886":238,"603887":10,"603888":185,"603889":117,"603890":155,"603893":235,"603895":20,"603896":7,"603897":160,"603898":84,"603899":99,"603900":151,"603901":67,"603903":147,"603906":159,"603908":39,"603909":3,"603912":20,"603915":78,"603916":26,"603917":129,"603918":198,"603919":162,"603920":153,"603922":129,"603926":129,"603927":198,"603928":27,"603929":3,"603931":26,"603933":34,"603936":153,"603937":230,"603938":26,"603939":63,"603948":27,"603949":129,"603950":129,"603955":74,"603956":148,"603958":109,"603959":19,"603960":129,"603963":7,"603966":88,"603967":145,"603968":26,"603969":219,"603970":52,"603976":61,"603977":118,"603978":45,"603979":3,"603980":69,"603982":129,"603983":103,"603985":78,"603986":235,"603987":61,"603988":156,"603989":153,"603990":198,"603991":65,"603992":30,"603993":229,"603995":146,"603997":129,"603998":7,"603999":89,"605001":209,"605003":39,"605005":129,"605006":150,"605007":217,"605008":33,"605009":41,"605011":140,"605016":238,"605018":129,"605020":26,"605028":139,"605033":52,"605050":145,"605055":39,"605056":43,"605058":34,"605060":43,"605066":35,"605068":129,"605069":123,"605077":202,"605080":83,"605081":147,"605086":234,"605088":129,"605089":238,"605090":144,"605098":98,"605099":41,"605100":49,"605108":239,"605111":64,"605116":58,"605117":16,"605118":17,"605122":125,"605123":193,"605128":129,"605133":129,"605136":184,"605138":109,"605151":129,"605155":91,"605158":219,"605162":140,"605166":59,"605167":3,"605168":196,"605169":144,"605177":58,"605178":3,"605179":238,"605180":39,"605183":26,"605186":20,"605188":207,"605189":68,"605196":160,"605198":211,"605199":152,"605208":230,"605218":104,"605222":160,"605228":129,"605255":129,"605258":155,"605259":43,"605266":63,"605268":219,"605277":160,"605286":43,"605287":199,"605288":35,"605289":3,"605296":48,"605298":224,"605299":83,"605300":238,"605303":74,"605305":43,"605318":31,"605319":129,"605333":129,"605336":86,"605337":211,"605338":238,"605339":9,"605358":65,"605365":143,"605366":26,"605368":144,"605369":61,"605376":37,"605377":217,"605378":16,"605388":9,"605389":78,"605398":40,"605399":27,"605488":80,"605499":211,"605500":217,"605507":58,"605555":86,"605566":69,"605567":189,"605577":89,"605580":140,"605588":104,"605589":59,"605598":3,"605599":151,"688001":20,"688002":155,"688003":11,"688004":40,"688005":159,"688006":20,"688007":200,"688008":155,"688009":209,"688010":17,"688011":155,"688012":235,"688013":61,"688015":24,"688016":61,"688017":43,"688018":235,"688019":65,"688020":153,"688021":148,"688022":20,"688023":40,"688025":155,"688026":152,"688027":216,"688028":43,"688029":61,"688030":40,"688031":79,"688032":42,"688033":224,"688035":59,"688036":134,"688037":20,"688038":40,"688039":198,"688041":235,"688045":235,"688046":152,"688047":235,"688048":65,"688049":235,"688050":61,"688051":182,"688052":235,"688053":19,"688055":155,"688056":11,"688057":148,"688058":40,"688059":219,"688060":22,"688061":235,"688062":152,"688063":35,"688065":59,"688066":66,"688067":61,"688068":61,"688069":147,"688070":193,"688071":129,"688072":235,"688073":152,"688075":152,"688076":152,"688077":168,"688078":198,"688079":17,"688080":213,"688081":216,"688082":155,"688083":198,"688084":87,"688085":61,"688087":80,"688088":40,"688089":238,"688090":20,"688091":152,"688092":20,"688093":153,"688095":198,"688096":148,"688097":20,"688098":152,"688099":235,"688100":198,"688101":147,"688102":229,"688103":34,"688105":152,"688106":27,"688107":235,"688108":61,"688109":40,"688110":64,"688111":79,"688112":11,"688113":20,"688114":61,"688115":11,"688116":159,"688117":57,"688118":198,"688119":187,"688120":155,"688121":20,"688122":45,"688123":235,"688125":20,"688126":65,"688127":17,"688128":20,"688129":133,"688130":235,"688131":58,"688132":214,"688133":19,"688135":235,"688136":152,"688137":152,"688138":65,"688139":61,"688141":235,"688143":155,"688146":59,"688147":235,"688148":159,"688150":17,"688151":61,"688152":40,"688153":155,"688155":129,"688156":240,"688157":69,"688158":22,"688159":214,"688160":20,"688161":61,"688162":129,"688163":152,"688165":87,"688166":58,"688167":64,"688168":198,"688169":108,"688170":155,"688171":40,"688172":235,"688173":235,"688175":213,"688176":152,"688177":152,"688178":147,"688179":57,"688180":152,"688181":155,"688182":213,"688183":155,"688184":159,"688185":152,"688186":146,"688187":209,"688188":40,"688189":57,"688190":168,"688191":198,"688192":152,"688193":152,"688195":17,"688196":26,"688197":152,"688198":61,"688199":26,"688200":155,"688201":40,"688202":152,"688203":38,"688205":213,"688206":198,"688207":155,"688208":5,"688209":153,"688210":155,"688211":43,"688212":61,"688213":235,"688215":20,"688216":235,"688217":57,"688218":87,"688219":80,"688220":235,"688221":152,"688222":63,"688223":82,"688225":40,"688226":42,"688227":198,"688228":40,"688229":22,"688230":64,"688231":45,"688232":198,"688233":65,"688234":65,"688235":152,"688236":61,"688237":193,"688238":152,"688239":193,"688244":198,"688246":198,"688247":152,"688248":158,"688249":235,"688251":198,"688252":235,"688253":152,"688255":87,"688256":235,"688257":219,"688258":198,"688259":235,"688260":155,"688261":64,"688262":235,"688265":152,"688266":57,"688267":26,"688268":27,"688269":26,"688270":235,"688271":61,"688272":77,"688273":61,"688275":159,"688276":152,"688277":61,"688278":152,"688279":235,"688280":129,"688281":193,"688282":77,"688283":11,"688285":225,"688286":34,"688287":193,"688288":155,"688289":152,"688290":87,"688291":198,"688292":22,"688293":152,"688295":38,"688296":40,"688297":191,"688298":152,"688299":17,"688300":59,"688301":61,"688302":152,"688303":82,"688305":113,"688306":129,"688307":17,"688308":219,"688309":148,"688310":61,"688311":214,"688312":20,"688313":34,"688314":61,"688315":62,"688316":40,"688317":152,"688318":40,"688319":152,"688320":11,"688321":57,"688322":155,"688323":80,"688325":235,"688326":129,"688327":40,"688328":20,"688329":61,"688330":35,"688331":152,"688332":235,"688333":155,"688334":19,"688335":148,"688336":152,"688337":11,"688338":61,"688339":16,"688343":198,"688345":16,"688347":235,"688348":42,"688349":237,"688350":26,"688351":61,"688352":235,"688353":26,"688355":219,"688356":60,"688357":26,"688358":61,"688359":26,"688360":43,"688361":20,"688362":235,"688363":152,"688365":40,"688366":152,"688367":46,"688368":235,"688369":198,"688370":147,"688371":155,"688372":65,"688373":152,"688375":235,"688376":148,"688377":20,"688378":17,"688379":219,"688380":235,"688381":235,"688382":152,"688383":20,"688385":235,"688386":33,"688387":182,"688388":159,"688389":61,"688390":82,"688391":235,"688392":20,"688393":152,"688395":156,"688396":235,"688398":26,"688399":61,"688400":20,"688401":17,"688403":153,"688408":35,"688409":235,"688410":61,"688411":36,"688416":153,"688418":213,"688419":20,"688420":20,"688425":209,"688426":152,"688428":152,"688429":35,"688432":65,"688433":20,"688435":40,"688439":235,"688443":152,"688448":43,"688449":235,"688450":35,"688455":43,"688456":45,"688458":235,"688459":209,"688466":147,"688468":61,"688469":65,"688472":35,"688475":155,"688478":155,"688479":198,"688480":148,"688484":235,"688485":148,"688486":235,"688488":57,"688489":5,"688496":34,"688498":155,"688499":20,"688500":22,"688501":148,"688502":17,"688503":159,"688505":152,"688506":152,"688507":198,"688508":235,"688509":19,"688510":193,"688511":155,"688512":235,"688513":57,"688515":235,"688516":16,"688517":42,"688518":20,"688519":155,"688520":152,"688521":235,"688522":77,"688523":191,"688525":155,"688526":55,"688528":11,"688529":20,"688530":65,"688531":20,"688533":129,"688535":59,"688536":235,"688538":104,"688539":153,"688543":193,"688545":235,"688548":26,"688549":235,"688550":26,"688551":36,"688552":193,"688553":57,"688556":155,"688557":43,"688558":113,"688559":20,"688560":82,"688561":40,"688562":22,"688563":191,"688565":148,"688566":152,"688567":16,"688568":198,"688569":224,"688570":40,"688571":59,"688573":155,"688575":61,"688576":61,"688577":113,"688578":57,"688579":40,"688580":61,"688581":61,"688582":153,"688583":11,"688584":65,"688585":70,"688586":193,"688588":40,"688589":235,"688590":40,"688591":235,"688592":66,"688593":235,"688595":235,"688596":20,"688597":11,"688598":59,"688599":35,"688600":11,"688601":235,"688602":26,"688603":153,"688605":64,"688606":152,"688607":61,"688608":235,"688609":214,"688610":11,"688611":35,"688612":129,"688613":61,"688615":40,"688616":11,"688617":61,"688618":22,"688619":40,"688620":235,"688621":152,"688622":11,"688623":20,"688625":26,"688626":61,"688627":155,"688628":11,"688629":155,"688630":20,"688631":40,"688633":20,"688635":17,"688636":193,"688638":20,"688639":26,"688646":16,"688648":43,"688651":40,"688652":64,"688653":235,"688655":34,"688656":152,"688657":198,"688658":57,"688659":148,"688660":237,"688661":153,"688662":34,"688663":42,"688665":155,"688667":129,"688668":153,"688669":80,"688670":152,"688671":11,"688676":42,"688677":61,"688678":78,"688679":147,"688680":82,"688681":35,"688682":77,"688683":36,"688685":193,"688686":11,"688687":152,"688689":64,"688690":27,"688691":235,"688692":40,"688693":235,"688695":198,"688696":134,"688697":113,"688698":11,"688699":235,"688700":20,"688701":148,"688702":235,"688707":159,"688708":59,"688709":235,"688710":152,"688711":153,"688712":61,"688716":70,"688717":16,"688718":148,"688719":35,"688720":65,"688721":65,"688722":38,"688726":155,"688727":65,"688728":235,"688729":20,"688733":236,"688737":26,"688739":152,"688750":37,"688755":20,"688757":19,"688758":26,"688759":152,"688765":152,"688766":64,"688767":61,"688768":11,"688772":16,"688775":155,"688776":34,"688777":40,"688778":159,"688779":159,"688781":104,"688783":65,"688785":65,"688786":45,"688787":182,"688788":155,"688789":35,"688790":235,"688793":86,"688795":235,"688796":152,"688797":65,"688798":235,"688799":57,"688800":153,"688801":235,"688802":235,"688805":61,"688806":152,"688807":235,"688808":11,"688809":64,"688811":45,"688813":20,"688816":155,"688818":16,"688819":16,"688820":235,"688825":235,"688826":17,"688827":43,"688828":11,"688835":20,"688836":108,"688837":57,"688845":11,"688981":235,"000001":190,"000002":94,"000006":94,"000007":128,"000008":224,"000009":181,"000010":29,"000011":94,"000012":149,"000014":104,"000017":151,"000019":204,"000020":104,"000021":1,"000025":95,"000026":151,"000027":139,"000028":63,"000029":94,"000030":129,"000031":94,"000032":3,"000034":40,"000035":147,"000036":94,"000037":139,"000039":24,"000042":94,"000045":104,"000048":48,"000049":16,"000050":104,"000055":31,"000056":2,"000058":4,"000059":164,"000060":228,"000061":4,"000062":153,"000063":213,"000065":3,"000066":1,"000068":3,"000069":101,"000070":213,"000078":63,"000088":137,"000089":112,"000090":96,"000096":166,"000099":192,"000100":153,"000151":204,"000153":57,"000155":100,"000156":107,"000157":88,"000158":40,"000159":166,"000166":201,"000301":164,"000333":161,"000338":129,"000400":158,"000401":125,"000402":94,"000403":152,"000404":43,"000407":144,"000408":222,"000409":22,"000410":113,"000411":63,"000415":47,"000417":163,"000419":163,"000420":177,"000421":144,"000422":122,"000423":7,"000425":88,"000426":228,"000428":218,"000429":241,"000430":101,"000488":217,"000498":208,"000501":163,"000503":198,"000504":26,"000505":50,"000506":243,"000507":100,"000509":104,"000510":122,"000513":57,"000514":94,"000516":62,"000517":94,"000518":114,"000519":77,"000520":194,"000521":161,"000523":202,"000524":101,"000525":52,"000526":98,"000528":88,"000529":189,"000530":53,"000531":139,"000532":47,"000533":42,"000534":152,"000536":104,"000537":100,"000538":7,"000539":139,"000541":143,"000543":139,"000544":147,"000545":27,"000546":147,"000547":77,"000548":241,"000550":71,"000551":148,"000552":142,"000553":52,"000554":166,"000555":40,"000557":227,"000558":101,"000559":129,"000560":95,"000561":214,"000563":15,"000564":163,"000565":133,"000566":57,"000567":47,"000568":162,"000570":49,"000571":142,"000572":8,"000573":147,"000576":36,"000581":129,"000582":137,"000586":213,"000589":210,"000590":7,"000591":82,"000592":111,"000593":144,"000595":28,"000596":162,"000597":58,"000598":124,"000599":210,"000600":139,"000601":126,"000603":228,"000605":124,"000607":196,"000608":94,"000609":94,"000610":101,"000612":230,"000615":62,"000617":47,"000619":31,"000620":94,"000623":7,"000625":8,"000626":204,"000628":96,"000629":37,"000630":229,"000631":140,"000632":181,"000633":45,"000635":122,"000636":153,"000637":164,"000639":238,"000650":7,"000651":161,"000652":147,"000655":223,"000656":94,"000657":221,"000659":56,"000661":152,"000663":111,"000665":107,"000668":145,"000669":144,"000670":65,"000672":125,"000676":196,"000677":177,"000678":129,"000679":163,"000680":88,"000681":22,"000682":158,"000683":178,"000685":124,"000686":201,"000688":37,"000690":100,"000691":27,"000692":140,"000695":159,"000697":193,"000698":188,"000700":129,"000701":204,"000702":240,"000703":135,"000705":63,"000707":178,"000708":146,"000709":105,"000710":62,"000711":147,"000712":201,"000713":171,"000715":163,"000716":238,"000717":105,"000718":94,"000719":89,"000720":160,"000721":239,"000722":126,"000723":141,"000725":104,"000726":115,"000727":104,"000728":201,"000729":72,"000731":121,"000733":153,"000735":48,"000736":95,"000737":229,"000738":193,"000739":58,"000750":201,"000751":228,"000752":72,"000753":181,"000755":241,"000756":58,"000757":129,"000758":228,"000759":207,"000761":105,"000762":37,"000766":57,"000767":139,"000768":193,"000776":201,"000777":78,"000778":105,"000779":203,"000782":233,"000783":201,"000785":4,"000786":31,"000788":57,"000789":125,"000790":7,"000791":139,"000792":222,"000793":89,"000795":168,"000796":101,"000797":94,"000798":132,"000799":162,"000800":71,"000801":134,"000802":92,"000803":147,"000807":230,"000809":237,"000810":213,"000811":53,"000812":56,"000813":152,"000815":40,"000816":43,"000818":188,"000819":164,"000820":147,"000821":82,"000822":178,"000823":153,"000825":105,"000826":147,"000828":241,"000829":212,"000830":59,"000831":173,"000833":181,"000837":113,"000838":147,"000839":216,"000848":211,"000850":115,"000852":167,"000856":20,"000858":162,"000859":80,"000860":162,"000862":100,"000863":94,"000868":8,"000869":197,"000875":139,"000876":240,"000877":125,"000878":229,"000880":43,"000881":27,"000882":2,"000883":126,"000885":147,"000886":241,"000887":129,"000888":106,"000889":216,"000890":219,"000892":92,"000893":222,"000895":189,"000897":94,"000898":105,"000899":139,"000900":204,"000901":129,"000902":81,"000903":129,"000905":137,"000906":145,"000908":57,"000909":94,"000910":84,"000911":202,"000912":121,"000913":97,"000915":57,"000917":107,"000919":57,"000920":26,"000921":161,"000922":156,"000923":223,"000925":209,"000926":94,"000927":209,"000928":3,"000929":72,"000930":50,"000931":152,"000932":105,"000933":230,"000935":47,"000936":135,"000937":142,"000938":40,"000948":40,"000949":177,"000950":63,"000951":71,"000952":58,"000953":152,"000955":39,"000957":71,"000958":100,"000959":105,"000960":232,"000962":37,"000963":63,"000965":94,"000966":139,"000967":148,"000968":165,"000969":45,"000970":168,"000972":50,"000973":80,"000975":243,"000977":1,"000978":106,"000980":8,"000981":129,"000983":142,"000985":164,"000987":47,"000988":155,"000989":7,"000990":26,"000993":126,"000995":162,"000997":155,"000998":171,"000999":57,"001201":48,"001202":145,"001203":223,"001205":194,"001206":13,"001207":27,"001208":160,"001209":109,"001210":140,"001211":41,"001212":31,"001213":227,"001215":238,"001216":234,"001217":27,"001218":103,"001219":238,"001220":145,"001221":219,"001222":83,"001223":80,"001225":43,"001226":78,"001227":190,"001228":145,"001229":155,"001230":147,"001231":52,"001232":155,"001233":210,"001234":109,"001236":47,"001237":161,"001238":84,"001239":219,"001246":37,"001248":100,"001255":70,"001256":67,"001257":37,"001258":28,"001259":86,"001260":129,"001266":16,"001267":17,"001268":43,"001269":82,"001270":235,"001277":20,"001278":129,"001279":56,"001280":37,"001282":129,"001283":16,"001285":129,"001286":139,"001287":204,"001288":206,"001289":100,"001296":236,"001298":153,"001299":144,"001300":83,"001301":159,"001306":43,"001308":134,"001309":235,"001311":129,"001312":39,"001313":240,"001314":155,"001316":204,"001317":145,"001318":9,"001319":129,"001322":234,"001323":84,"001324":24,"001325":33,"001326":143,"001328":103,"001330":92,"001331":166,"001332":219,"001333":26,"001335":133,"001336":148,"001337":243,"001338":72,"001339":155,"001356":80,"001358":27,"001359":236,"001360":167,"001365":129,"001366":240,"001367":58,"001368":83,"001369":26,"001373":34,"001376":140,"001378":80,"001379":43,"001380":129,"001381":59,"001382":160,"001386":234,"001387":161,"001388":214,"001389":153,"001390":39,"001391":192,"001393":35,"001395":20,"001396":19,"001399":65,"001400":20,"001696":129,"001872":137,"001896":139,"001914":95,"001965":241,"001979":94,"002001":13,"002003":110,"002004":52,"002005":0,"002006":20,"002007":152,"002008":155,"002009":20,"002010":57,"002011":53,"002012":217,"002014":56,"002015":100,"002016":94,"002017":214,"002019":152,"002020":57,"002021":179,"002022":152,"002023":193,"002024":212,"002025":153,"002026":78,"002027":185,"002028":158,"002029":109,"002030":152,"002031":20,"002032":86,"002033":106,"002034":147,"002035":86,"002036":17,"002037":118,"002038":152,"002039":126,"002040":137,"002041":171,"002042":115,"002043":31,"002044":62,"002045":155,"002046":78,"002047":199,"002048":129,"002049":235,"002050":43,"002051":3,"002052":36,"002053":100,"002054":69,"002055":155,"002056":34,"002057":168,"002058":159,"002059":101,"002060":29,"002061":208,"002062":225,"002063":198,"002064":120,"002065":198,"002066":187,"002067":217,"002068":26,"002069":132,"002072":204,"002073":20,"002074":16,"002075":146,"002076":0,"002077":235,"002078":217,"002079":82,"002080":150,"002081":199,"002082":61,"002083":115,"002084":219,"002085":129,"002086":50,"002088":187,"002090":158,"002091":204,"002092":122,"002093":93,"002094":103,"002095":154,"002096":118,"002097":88,"002098":110,"002099":58,"002100":240,"002101":129,"002102":204,"002103":99,"002104":214,"002105":24,"002106":104,"002107":7,"002108":80,"002109":27,"002110":105,"002111":193,"002112":42,"002114":228,"002115":196,"002116":29,"002117":56,"002119":65,"002120":145,"002121":157,"002122":78,"002123":216,"002124":240,"002125":159,"002126":129,"002127":154,"002128":142,"002129":82,"002130":34,"002131":196,"002132":219,"002133":94,"002134":153,"002135":220,"002136":26,"002137":155,"002138":153,"002139":155,"002140":3,"002141":153,"002142":190,"002144":39,"002145":26,"002146":94,"002148":216,"002149":45,"002150":16,"002151":214,"002152":5,"002153":198,"002154":109,"002155":243,"002156":235,"002157":240,"002158":53,"002159":101,"002160":230,"002161":155,"002162":234,"002163":199,"002164":167,"002165":188,"002166":152,"002167":37,"002168":42,"002169":158,"002170":81,"002171":229,"002172":62,"002173":62,"002174":138,"002175":11,"002176":156,"002177":95,"002178":40,"002179":155,"002180":1,"002181":89,"002182":45,"002183":204,"002184":158,"002185":235,"002186":239,"002187":163,"002188":95,"002189":17,"002190":35,"002191":56,"002192":231,"002193":117,"002194":213,"002195":22,"002196":156,"002197":40,"002198":7,"002199":153,"002200":74,"002201":150,"002202":237,"002203":229,"002204":20,"002205":125,"002206":135,"002207":130,"002208":94,"002209":67,"002210":147,"002211":26,"002212":22,"002213":64,"002214":155,"002215":52,"002216":238,"002217":104,"002218":82,"002219":62,"002221":164,"002222":153,"002223":61,"002224":33,"002225":187,"002226":118,"002227":16,"002228":56,"002229":56,"002230":198,"002232":198,"002233":125,"002234":48,"002235":217,"002236":1,"002237":243,"002238":107,"002239":129,"002240":45,"002241":155,"002242":86,"002243":56,"002244":94,"002245":35,"002246":26,"002247":199,"002248":113,"002249":156,"002250":52,"002251":207,"002252":152,"002253":198,"002254":120,"002255":43,"002256":133,"002258":52,"002259":144,"002261":198,"002262":57,"002263":80,"002264":182,"002265":77,"002266":147,"002267":144,"002268":40,"002269":109,"002270":42,"002271":31,"002272":43,"002273":17,"002274":26,"002275":7,"002276":160,"002277":163,"002278":20,"002279":79,"002281":213,"002282":43,"002283":129,"002284":129,"002285":95,"002286":50,"002287":7,"002289":10,"002290":161,"002291":22,"002292":54,"002293":85,"002294":57,"002295":229,"002296":214,"002297":219,"002298":42,"002299":238,"002300":160,"002301":99,"002302":125,"002303":56,"002304":162,"002305":2,"002306":239,"002307":208,"002309":160,"002310":100,"002311":240,"002312":169,"002313":214,"002314":94,"002315":154,"002316":216,"002317":7,"002318":146,"002319":133,"002320":194,"002321":48,"002322":198,"002323":220,"002324":80,"002326":119,"002327":85,"002328":129,"002329":9,"002330":189,"002331":40,"002332":57,"002333":31,"002334":35,"002335":16,"002337":20,"002338":11,"002339":158,"002340":36,"002342":219,"002343":92,"002344":4,"002345":151,"002346":42,"002347":78,"002348":83,"002349":7,"002350":158,"002351":134,"002352":145,"002353":130,"002354":196,"002355":129,"002356":166,"002357":18,"002358":42,"002360":118,"002361":70,"002362":198,"002363":129,"002364":16,"002365":58,"002366":20,"002367":116,"002368":40,"002369":155,"002370":57,"002371":65,"002372":176,"002373":40,"002374":219,"002375":199,"002376":5,"002377":164,"002378":221,"002379":230,"002380":40,"002381":33,"002382":61,"002383":66,"002384":34,"002385":240,"002386":159,"002387":17,"002388":155,"002389":193,"002390":63,"002391":52,"002392":187,"002393":57,"002394":115,"002395":80,"002396":214,"002397":85,"002398":31,"002399":152,"002400":196,"002401":40,"002402":155,"002403":86,"002404":6,"002405":198,"002406":129,"002407":59,"002408":27,"002409":65,"002410":198,"002412":7,"002413":191,"002414":155,"002415":1,"002416":134,"002418":20,"002419":163,"002420":129,"002421":198,"002422":57,"002423":47,"002424":7,"002425":138,"002426":134,"002427":135,"002428":37,"002429":200,"002430":174,"002431":74,"002432":61,"002434":129,"002436":153,"002437":57,"002438":78,"002439":40,"002440":69,"002441":35,"002442":26,"002443":146,"002444":219,"002445":219,"002446":213,"002448":129,"002449":0,"002451":160,"002452":42,"002453":26,"002454":129,"002455":26,"002456":17,"002457":31,"002458":48,"002459":82,"002460":231,"002461":72,"002462":63,"002463":153,"002465":213,"002466":231,"002467":215,"002468":145,"002469":27,"002470":81,"002471":160,"002472":129,"002474":40,"002475":134,"002476":26,"002478":146,"002479":139,"002480":209,"002481":238,"002482":199,"002483":206,"002484":153,"002485":204,"002486":109,"002487":219,"002488":129,"002489":84,"002490":20,"002491":213,"002492":145,"002493":164,"002494":109,"002495":202,"002496":166,"002497":231,"002498":160,"002500":201,"002501":230,"002506":82,"002507":238,"002508":86,"002510":129,"002511":217,"002512":153,"002513":82,"002514":219,"002515":189,"002516":39,"002517":138,"002518":16,"002519":77,"002520":113,"002521":217,"002522":80,"002523":206,"002524":62,"002526":167,"002527":87,"002528":1,"002529":20,"002530":43,"002531":237,"002532":230,"002533":160,"002534":36,"002535":167,"002536":129,"002537":129,"002538":81,"002539":81,"002540":45,"002541":220,"002542":3,"002543":86,"002544":216,"002545":222,"002546":157,"002547":129,"002548":240,"002549":26,"002550":152,"002551":61,"002552":153,"002553":129,"002554":130,"002555":138,"002556":204,"002557":238,"002558":138,"002559":113,"002560":160,"002561":163,"002562":26,"002563":109,"002564":20,"002565":56,"002566":7,"002567":240,"002568":44,"002569":109,"002570":9,"002571":41,"002572":84,"002573":147,"002574":151,"002575":204,"002576":156,"002577":134,"002578":230,"002579":153,"002580":16,"002581":152,"002582":238,"002583":214,"002584":26,"002585":80,"002586":123,"002587":0,"002588":81,"002589":63,"002590":129,"002591":26,"002592":129,"002593":220,"002594":8,"002595":20,"002596":31,"002597":26,"002598":43,"002599":56,"002600":153,"002601":26,"002602":138,"002603":7,"002605":22,"002606":42,"002607":93,"002608":28,"002609":198,"002611":20,"002612":109,"002613":149,"002614":86,"002615":219,"002616":100,"002617":160,"002620":199,"002622":62,"002623":82,"002624":138,"002625":191,"002626":13,"002627":101,"002628":208,"002629":3,"002630":36,"002631":84,"002632":26,"002633":78,"002634":109,"002635":155,"002636":153,"002637":103,"002638":0,"002639":53,"002640":154,"002641":176,"002642":198,"002643":26,"002644":7,"002645":147,"002646":162,"002647":175,"002648":27,"002649":40,"002650":202,"002651":20,"002652":219,"002653":57,"002654":196,"002655":155,"002656":109,"002657":40,"002658":11,"002659":98,"002660":155,"002661":238,"002662":129,"002663":74,"002664":129,"002666":26,"002667":231,"002668":161,"002669":26,"002670":201,"002671":31,"002672":147,"002673":201,"002674":110,"002675":58,"002676":80,"002677":86,"002678":83,"002679":114,"002681":134,"002682":145,"002683":118,"002685":88,"002686":43,"002687":109,"002688":55,"002689":116,"002690":20,"002691":167,"002692":160,"002693":58,"002694":176,"002695":189,"002696":240,"002697":212,"002698":167,"002700":144,"002701":56,"002702":238,"002703":129,"002705":86,"002706":42,"002707":101,"002708":129,"002709":159,"002712":196,"002713":199,"002714":48,"002715":129,"002716":37,"002717":147,"002718":31,"002719":238,"002721":151,"002722":219,"002723":86,"002724":143,"002725":129,"002726":189,"002727":63,"002728":7,"002729":34,"002730":36,"002732":9,"002733":16,"002734":52,"002735":56,"002736":201,"002737":7,"002738":231,"002739":92,"002741":26,"002742":58,"002743":220,"002745":0,"002746":48,"002747":87,"002748":26,"002749":52,"002752":56,"002753":26,"002755":57,"002756":231,"002757":20,"002758":81,"002759":26,"002760":219,"002761":3,"002762":109,"002763":109,"002765":129,"002766":129,"002767":11,"002768":80,"002769":181,"002771":40,"002772":50,"002773":57,"002774":116,"002775":74,"002777":40,"002778":147,"002779":20,"002780":109,"002782":155,"002783":118,"002785":96,"002786":20,"002787":219,"002788":63,"002789":199,"002790":41,"002791":31,"002792":213,"002793":58,"002795":43,"002796":155,"002797":201,"002798":84,"002799":56,"002800":145,"002801":156,"002802":70,"002803":154,"002805":159,"002806":129,"002807":190,"002809":26,"002810":26,"002811":91,"002812":159,"002813":129,"002815":153,"002816":43,"002817":58,"002818":4,"002819":155,"002820":238,"002821":58,"002822":2,"002823":156,"002824":129,"002825":56,"002826":7,"002827":118,"002828":130,"002829":191,"002830":199,"002831":56,"002832":109,"002833":20,"002835":5,"002836":56,"002837":20,"002838":80,"002839":190,"002840":189,"002841":153,"002842":221,"002843":43,"002845":104,"002846":56,"002847":238,"002848":134,"002849":11,"002850":219,"002851":35,"002852":50,"002853":84,"002855":153,"002856":199,"002857":11,"002858":205,"002859":155,"002860":161,"002861":134,"002862":32,"002863":129,"002864":7,"002865":82,"002866":153,"002867":151,"002868":55,"002869":155,"002870":129,"002871":78,"002872":63,"002873":7,"002875":109,"002876":104,"002877":11,"002878":196,"002879":160,"002880":152,"002881":213,"002882":160,"002883":203,"002884":43,"002885":34,"002886":80,"002887":74,"002888":134,"002889":145,"002890":51,"002891":238,"002892":156,"002893":140,"002895":169,"002896":43,"002897":213,"002899":32,"002900":57,"002901":61,"002902":34,"002903":113,"002905":92,"002906":129,"002907":57,"002908":40,"002909":26,"002910":9,"002911":144,"002912":198,"002913":153,"002915":119,"002916":153,"002917":118,"002918":234,"002919":138,"002920":129,"002921":129,"002922":36,"002923":57,"002925":134,"002926":201,"002927":42,"002928":192,"002929":216,"002930":145,"002931":51,"002932":61,"002933":193,"002935":191,"002936":190,"002937":155,"002938":153,"002939":201,"002940":57,"002941":208,"002942":52,"002943":43,"002945":201,"002946":9,"002947":155,"002948":190,"002949":91,"002950":61,"002951":16,"002952":104,"002953":160,"002955":104,"002956":238,"002957":43,"002958":190,"002959":86,"002960":116,"002961":47,"002962":17,"002963":199,"002965":129,"002966":190,"002967":19,"002968":95,"002969":56,"002970":40,"002971":27,"002972":224,"002973":147,"002975":20,"002976":129,"002977":191,"002978":37,"002979":11,"002980":11,"002981":155,"002982":48,"002983":17,"002984":210,"002985":193,"002986":59,"002987":22,"002988":230,"002989":199,"002990":198,"002991":238,"002992":155,"002993":235,"002995":22,"002996":230,"002997":129,"002998":135,"002999":52,"003000":238,"003001":3,"003002":118,"003003":56,"003004":40,"003005":198,"003006":41,"003007":198,"003008":19,"003009":191,"003010":4,"003011":84,"003012":234,"003013":225,"003015":17,"003016":109,"003017":27,"003018":56,"003019":104,"003020":58,"003021":88,"003022":59,"003023":134,"003025":20,"003026":65,"003027":147,"003028":35,"003029":40,"003030":238,"003031":155,"003032":98,"003033":97,"003035":19,"003036":179,"003037":125,"003038":230,"003039":124,"003040":214,"003041":85,"003042":52,"003043":219,"003816":28,"000004":40,"000005":147,"000016":134,"000023":31,"000040":100,"000413":104,"000416":47,"000584":87,"000622":129,"000627":14,"000638":50,"000836":213,"000851":10,"000861":4,"000961":94,"000971":10,"000976":209,"000982":117,"000996":47,"002002":26,"002087":115,"002089":213,"002231":214,"002280":154,"002288":153,"002308":5,"002325":199,"002336":207,"002341":59,"002433":7,"002435":57,"002502":138,"002505":204,"002610":82,"002621":90,"002665":20,"002699":54,"002731":243,"002740":151,"002750":7,"002808":34,"002898":1};
+// 反向表：行业下标 → 成分股代码。给「点行业名看有哪些票」用。
+const MKT_IND_MEM = [["002005","002076","002449","002587","002638","002745","300102","300162","300219","300232","300241","300296","300301","300303","300323","300389","300582","300625","300632","300708","600363","600703","603303","603679"],["000021","000066","000977","002180","002236","002415","002528","002898","300042","301503"],["000056","000882","002305","002822","600743","603682"],["000032","000065","000068","000928","002051","002140","002542","002629","002761","003001","300208","300506","300986","600039","600053","600072","600248","600502","600512","600629","600667","600720","600970","601117","601133","601226","601611","601618","603017","603098","603163","603176","603183","603637","603909","603929","603979","605167","605178","605289","605598"],["000058","000061","000785","000861","002344","002818","003010","600113","600738","600790","601828"],["002152","002308","002376","002835","300130","300177","300249","300302","300368","300386","300449","300455","300462","300551","300552","300656","300743","300789","300807","300847","301085","301157","301379","301391","301589","301666","600271","603019","603106","603516","603660","688208","688489"],["002404","301066"],["000423","000538","000590","000623","000650","000790","000989","002107","002198","002275","002287","002317","002349","002412","002424","002433","002566","002603","002644","002728","002737","002750","002826","002864","002873","300026","300039","300108","300147","300158","300181","300391","300519","300534","300878","301111","301331","600085","600129","600222","600252","600285","600329","600351","600381","600422","600436","600479","600518","600535","600557","600572","600594","600613","600671","600750","600771","600976","600993","603139","603439","603567","603858","603896","603963","603998"],["000572","000625","000868","000980","002594","600104","600418","601127","601238","601633","601777"],["001318","002329","002570","002732","002910","002946","300106","300898","600419","600429","600597","600882","600887","605339","605388"],["000851","000971","002289","300017","300052","300383","300536","300738","300846","600588","600666","603881","603887"],["002175","002338","002658","002767","002849","002857","002877","002979","002980","300007","300066","300112","300137","300165","300203","300259","300306","300349","300354","300371","300410","300417","300445","300508","300515","300553","300557","300567","300572","300648","300667","300720","300862","300880","300882","300897","301006","301129","301303","301413","301510","301528","301689","603100","603275","603416","603556","603662","603700","688003","688056","688112","688115","688283","688320","688337","688528","688583","688597","688600","688610","688616","688622","688628","688671","688686","688698","688768","688808","688828","688845"],["600158"],["001206","002001","002626","300791","600530","603102"],["000627","601318","601319","601336","601601","601628"],["000563","600816"],["000049","001266","001283","002074","002150","002227","002335","002364","002518","002580","002733","002951","300014","300068","300116","300274","300345","300376","300438","300491","300693","300750","301222","301327","600152","600212","600241","600405","600478","600620","600847","601311","603031","605117","605378","688339","688345","688516","688567","688646","688717","688772","688818","688819"],["001267","002036","002189","002273","002387","002456","002962","002983","003015","300394","300398","300489","300566","300691","300701","300747","300790","301183","301321","301421","301479","301571","600071","600884","603212","603297","605118","688010","688079","688127","688150","688195","688299","688307","688378","688401","688502","688635","688826"],["002357","600561","600611","600650","600834","603069"],["001396","002967","003008","003035","300012","300215","300384","300416","300635","300649","300662","300668","300675","300688","300712","300746","300778","300797","300815","300844","300887","300901","300962","300977","300989","301038","301058","301091","301115","301228","301257","301289","301297","301306","301390","301449","301505","301508","301632","600647","600654","600662","600826","600861","601965","603060","603153","603257","603300","603373","603466","603959","688053","688133","688334","688509","688757"],["000856","001277","001395","001400","002006","002009","002031","002073","002204","002278","002337","002366","002418","002490","002529","002564","002595","002611","002651","002665","002690","002757","002779","002786","002833","002837","002975","003025","300004","300095","300103","300173","300210","300217","300228","300276","300281","300293","300382","300400","300412","300415","300457","300461","300471","300480","300486","300521","300540","300619","300700","300756","300757","300813","300823","300861","300879","300902","300950","300953","301013","301028","301063","301083","301105","301112","301128","301138","301158","301199","301200","301312","301325","301338","301360","301456","301468","301513","301599","301601","301633","301662","600169","600215","600499","600579","600783","601798","603015","603029","603032","603036","603076","603081","603169","603203","603248","603273","603280","603283","603289","603315","603338","603656","603690","603698","603800","603855","603895","603912","605186","688001","688006","688022","688037","688090","688092","688097","688113","688121","688125","688128","688160","688215","688312","688328","688361","688377","688383","688392","688400","688419","688420","688433","688499","688518","688529","688531","688559","688596","688623","688630","688633","688638","688700","688729","688755","688813","688835"],["300201"],["000409","000681","002195","002212","002291","002605","002987","002995","300031","300113","300295","300418","300459","300523","300674","300766","300921","301001","301110","301299","301380","301382","301428","600070","600556","600589","603003","603533","688060","688158","688229","688292","688500","688562","688618"],["300033","300059","300803","601519"],["000039","001324","002105","300960","300994","301322","301345","600099","600679","600818","603129","603468","603529","603776","603787","688015"],["300795","300860"],["000504","000920","000990","001333","001369","002002","002068","002136","002145","002211","002246","002274","002442","002453","002455","002476","002549","002562","002584","002591","002597","002601","002632","002643","002666","002669","002741","002748","002753","002759","002809","002810","002909","300019","300037","300041","300082","300107","300169","300174","300192","300214","300243","300405","300429","300437","300481","300487","300522","300535","300537","300576","300587","300596","300610","300637","300641","300721","300727","300801","300821","300856","300886","300891","300905","300995","301076","301100","301190","301212","301283","301292","301373","301617","301687","301688","600135","600165","600273","600319","600378","600458","600599","600610","600623","600746","600844","603002","603010","603120","603125","603155","603181","603217","603255","603260","603281","603310","603334","603351","603360","603395","603612","603681","603683","603722","603822","603867","603916","603931","603938","603968","605020","605183","605366","688196","688199","688267","688269","688350","688353","688357","688359","688398","688548","688550","688602","688625","688639","688737","688758"],["000545","000691","000881","001207","001217","001358","002109","002408","002469","002648","002971","003017","300200","300586","300655","300834","300927","301069","301118","301149","301209","301256","301286","301395","301518","600370","600423","600500","600722","600800","600955","600989","603026","603065","603113","603172","603196","603276","603650","603928","603948","605399","688106","688268","688690"],["000595","001258","002608","003816","300614","600163","600167","600509","600578","600982"],["000010","002060","002116","600491","601868"],["300824","300911","603075","603219","603519","603551","603657","603992"],["000023","000055","000619","000786","001212","002043","002271","002333","002398","002457","002596","002671","002718","002791","300715","300737","301010","600678","603038","603616","605318"],["002862","002899"],["001325","002224","002381","300121","300320","300731","300767","301233","605008","688386"],["001373","002056","002130","002384","002729","002808","002885","002902","300032","300115","300184","300602","300679","300909","300951","300976","301051","301067","301099","301280","301282","301314","301329","301366","301489","301578","301716","600353","600745","603615","603933","605058","688103","688286","688313","688496","688655","688662","688776"],["001393","002190","002245","002334","002441","002851","003028","300125","300341","300423","300820","301008","301120","301155","301168","301226","301359","301525","301557","301590","301609","301636","301658","301669","301696","600379","601615","603045","603070","603195","603312","603381","603583","605066","605288","688063","688330","688408","688429","688450","688472","688599","688611","688681","688719","688789"],["000576","002052","002340","002534","002630","002730","002922","300153","300530","300593","300713","301516","600590","688411","688551","688683"],["000629","000688","000762","000962","001246","001257","001280","002167","002428","002716","002978","300618","600206","600281","600456","600459","601958","603389","603399","603663","603799","605376","688750"],["300699","300777","300876","300993","600527","600810","601112","603406","688203","688295","688722"],["000955","001312","001390","002144","002516","300163","300577","300658","300819","300877","300952","301276","600232","603073","603130","603238","603307","603665","603908","605003","605055","605180"],["000004","000034","000158","000555","000815","000938","000948","002178","002197","002268","002331","002368","002373","002380","002401","002439","002474","002649","002657","002771","002777","002908","002970","003004","003029","300020","300047","300170","300188","300229","300231","300245","300250","300290","300311","300324","300365","300366","300378","300419","300467","300469","300479","300496","300532","300556","300559","300579","300598","300605","300608","300609","300624","300634","300678","300730","300799","300925","300941","301095","301117","301159","301172","301178","301185","301195","301197","301208","301236","301248","301316","301339","301378","301396","301556","301638","600288","600410","600602","600718","600728","600734","600775","600797","600880","600936","601360","603636","603859","603869","605398","688004","688023","688030","688038","688058","688088","688109","688152","688171","688188","688201","688225","688228","688296","688316","688318","688327","688365","688435","688561","688570","688579","688588","688590","688615","688619","688631","688651","688692","688777"],["001211","002571","002790","003006","300640","301101","301227","301501","600439","600735","603059","603091","603272","603385","605009","605099"],["000533","002112","002168","002270","002298","002346","002358","002452","002606","002706","002927","300001","300062","300069","300283","300447","300477","300670","300763","301012","301179","301278","301291","301295","301388","301668","600089","600112","600312","600468","600517","600525","600550","600768","601096","601179","601616","601700","601877","603016","603097","603191","603530","603577","603829","603861","688032","688226","688348","688517","688663","688676"],["000404","000816","000880","001225","001268","001306","001379","002050","002255","002272","002282","002530","002598","002686","002795","002816","002843","002884","002896","002943","002957","300091","300092","300097","300126","300145","300151","300154","300157","300193","300257","300263","300277","300278","300411","300421","300435","300441","300450","300470","300499","300554","300606","300780","300836","300850","300853","300904","300907","300943","301032","301056","301070","301079","301107","301125","301151","301202","301255","301261","301273","301279","301309","301311","301317","301353","301368","301392","301399","301446","301448","301548","301559","301596","301699","600343","600421","600444","600520","601091","601369","603082","603088","603090","603092","603109","603173","603269","603270","603279","603325","603356","603391","603617","603757","605056","605060","605259","605286","605305","688017","688028","688211","688360","688448","688455","688557","688648","688827"],["002568","600238"],["000633","000969","002149","002182","002240","002540","300842","300855","300930","300963","600207","600784","601137","603124","603978","688122","688231","688456","688786","688811"],["603680","688367"],["000415","000416","000532","000567","000617","000935","000987","000996","001236","002423","002961","600120","600318","600390","600643","600705","600830","600901","600927","603093","603123"],["000048","000735","001201","002234","002321","002458","002714","002746","002982","300313","300498","300761","300967","600975","603477","603609","603717","605296"],["000570","600218","600841","605100"],["000505","000638","000930","000972","002086","002286","002772","002852","300138","300175","300511","300970","300999","600127","600191","600251","600737","600811","600866","600883","603182","603336","603555"],["002890","002931","300022","300159","300992","301260","301533","600615","601038","603789"],["000525","000553","001231","002004","002215","002250","002258","002391","002734","002749","002942","002999","003042","300261","300575","300796","300804","301035","301665","600389","600486","600596","600731","603077","603086","603585","603599","603639","603810","603970","605033"],["000530","000811","002011","002158","002639","300990","301252","301272","600202","601956","603187","603277","603311","603339","603726"],["002292","002699"],["002688","002868","300119","300871","600195","600201","603566","688526"],["000659","000812","001279","002014","002117","002191","002228","002229","002243","002303","002565","002599","002701","002735","002752","002799","002825","002831","002836","002846","002969","003003","003018","300501","300883","301062","301223","301296","301355","600210","600836","601515","601968","603022","603429","603499","603607","603687"],["000153","000513","000566","000766","000788","000908","000915","000919","000999","002010","002020","002262","002294","002332","002370","002393","002422","002435","002437","002653","002755","002773","002900","002907","002923","002940","300006","300016","300086","300110","300194","300199","300233","300254","300485","300558","300573","300584","300705","300723","300942","301059","301075","301393","600062","600079","600276","600380","600420","600513","600566","600664","600789","600812","601089","603058","603168","603259","603367","603669","603676","603811","688117","688179","688189","688217","688266","688321","688488","688513","688553","688578","688658","688799","688837"],["000597","000739","000756","000952","001367","002099","002365","002675","002693","002742","002793","002817","002821","003020","300255","300267","300363","300401","300452","300583","300630","300636","300702","300966","301065","301130","301211","301246","301258","301277","301281","301569","600216","600267","600488","600521","600851","603207","603229","603456","603520","603538","603707","605116","605177","605507","688131","688166"],["000830","001381","002341","002407","002986","003022","300109","300285","300343","300684","300806","301077","301216","301429","600143","601026","601208","603004","603033","603285","605166","605589","688035","688065","688146","688300","688535","688571","688598","688708"],["688356"],["002082","002223","002382","002432","002551","002901","002932","002950","300003","300030","300049","300171","300206","300238","300246","300289","300298","300314","300326","300358","300396","300430","300439","300453","300482","300529","300562","300595","300633","300677","300753","300760","300832","300869","300896","300981","301033","301087","301093","301097","301122","301234","301290","301363","301367","301370","301515","301580","301584","301602","600055","600529","600587","600807","603014","603205","603301","603309","603387","603392","603718","603880","603976","603987","605369","688013","688016","688029","688050","688067","688068","688085","688108","688114","688139","688151","688161","688198","688212","688236","688271","688273","688277","688301","688310","688314","688329","688338","688351","688358","688389","688399","688410","688468","688575","688576","688580","688581","688607","688613","688617","688626","688677","688712","688767","688805"],["000516","000615","000710","002044","002172","002173","002219","002524","002622","300015","300143","300288","300347","300404","301103","301235","301239","301267","301293","301333","600257","600327","600721","600763","603127","603222","603882","688315"],["000028","000078","000411","000705","000950","000963","002390","002462","002589","002727","002788","002872","300244","300937","301015","301017","301060","301126","301166","301263","301408","600056","600200","600272","600332","600511","600538","600624","600713","600774","600829","600833","600998","601607","603108","603122","603233","603368","603716","603883","603939","605266","688222"],["002213","300046","300373","300623","300650","300831","301348","301369","301629","600360","600770","603290","605111","688110","688167","688230","688261","688605","688652","688689","688766","688809"],["000670","001399","002119","002371","002409","003026","300054","300236","300346","300666","300706","301583","301611","301678","301717","600641","603078","603316","603759","603991","605358","688019","688048","688126","688138","688233","688234","688372","688432","688469","688530","688584","688720","688721","688727","688783","688785","688797"],["002383","300053","688066","688592"],["001256","002209","300195","300509","300512","603901"],["600448","600987","605189"],["002054","002440","300067","300758","300798","301036","301585","301618","600352","603110","603188","603790","603980","605566","688157"],["001255","002361","002802","301092","301555","301630","603382","603879","688585","688716"],["000550","000800","000951","000957","301039","600006","600066","600166","600213","600375","600686"],["000729","000752","000929","001338","002461","600132","600573","600600"],["600082","600463","600604","601512"],["002200","002431","002663","002775","002887","300197","300495","300948","300949","301098","603388","603955","605303"],["601288","601328","601398","601658","601939","601988"],["300010","300338","600661"],["000519","000547","002265","002519","300527","300875","300922","301357","301592","600184","600435","600967","600990","601606","688272","688282","688522","688682"],["000777","001226","002026","002046","002122","002347","002438","002633","002871","300185","300260","300464","300488","300549","300718","300817","300971","300984","301020","301029","301616","600501","600592","601002","601100","601177","603308","603331","603400","603667","603699","603915","603985","605389","688678"],["002279","300379","301270","600536","603138","688031","688111"],["000859","000973","001223","001356","001378","002108","002263","002324","002395","002522","002585","002676","002768","002838","002886","300180","300218","300221","300230","300305","300321","300478","300539","300644","300717","300784","300848","300849","300920","300980","301000","301003","301019","301131","301193","301196","301198","301237","301356","301538","301565","301588","301591","301686","600543","603051","603150","603159","603266","603330","603580","605488","688087","688219","688323","688669"],["000902","002170","002470","002538","002539","002588","002758","300387"],["000591","000821","001269","002079","002129","002218","002459","002506","002513","002610","002623","002865","300029","300048","300051","300080","300093","300117","300118","300316","300317","300393","300716","300724","300751","301030","301266","600438","600481","600537","600732","601012","601778","601865","603028","603105","603185","603396","603398","603628","603778","603806","688223","688303","688390","688560","688680"],["001222","001300","001368","002348","002678","300329","300651","301011","301287","301335","605080","605299"],["000910","001238","001323","002489","002572","002631","002798","002853","003011","300616","300729","300749","301061","301113","301336","301376","600337","603008","603180","603208","603216","603221","603226","603313","603326","603408","603600","603610","603661","603709","603801","603816","603818","603833","603848","603898"],["002293","002327","002397","003041","603365"],["001259","002032","002035","002242","002403","002508","002543","002614","002677","002705","002723","002959","300247","300272","300894","301187","301332","603215","603355","603579","603868","605336","605555","688793"],["000584","002527","002747","300024","300124","300607","603666","688084","688165","688218","688255","688290"],["000157","000425","000528","000680","002097","002685","003021","300198","300472","301161","600031","600761","600815","600984","603298","603611","603638","603966"],["000719","000793","002181","300148","300654","300788","301025","301052","600229","600373","600551","600757","600825","601019","601098","601801","601858","601900","601921","601928","601949","601999","603096","603230","603999","605577"],["002621","301231"],["002811","002949","300500","300564","300983","301024","301167","605155"],["000802","000892","001330","002343","002739","002905","300027","300133","300182","300251","300291","300364","300426","300528","600088","600715","600977","601595","603103","603721"],["002093","002607","300492"],["000002","000006","000011","000029","000031","000036","000042","000402","000514","000517","000608","000609","000620","000656","000718","000797","000863","000897","000909","000926","000961","000965","001979","002016","002133","002146","002208","002244","002314","600007","600048","600064","600094","600159","600162","600173","600208","600246","600266","600322","600325","600340","600376","600383","600503","600510","600533","600565","600606","600638","600639","600649","600657","600658","600663","600665","600675","600683","600692","600708","600716","600736","600748","600773","600791","600823","600848","600895","601155","601588"],["000025","000560","000736","001914","002177","002188","002285","002968","300917","300947","600136","600239","600605","600622","600684","603506"],["000090","000628","002785","600170","600846","600939","601068","601668","601789"],["000913","003033","603766"],["000526","002659","003032","300282","300359","600455","600636","600730","601811","605098"],["002103","002301","300703","603899"],["000040","000155","000507","000537","000690","000862","000958","001248","001289","002015","002053","002310","002616","300040","301046","600032","600821","600905","600930","601016","601619","601908","601985","603693"],["000069","000430","000524","000558","000610","000796","002059","002159","002627","002707","300859","600138","600250","600576","603099","603199","603402"],["600328","600367","600714","600929","603067","603299","603407"],["001218","001328","002094","002637","300132","300740","300910","300955","300957","301108","301220","301300","301371","600223","600249","600315","600462","603193","603605","603630","603983"],["000014","000020","000045","000050","000413","000509","000536","000725","000727","002106","002217","002845","002876","002952","002955","003019","300076","300088","300120","300256","300269","300319","300331","300545","300752","301045","301106","600552","600707","603703","603773","605218","605588","688538","688781"],["000709","000717","000761","000778","000825","000898","000932","000959","002110","600010","600019","600022","600126","600231","600307","600507","600569","600581","600782","600808","601003","603878"],["000888","000978","002033","300144","600054","600593","600706","600749","603136"],["000156","000665","000917","002238","600037","600637","600831","600959","600996","601929"],["603486","688169","688836"],["001209","001234","002029","002154","002269","002486","002494","002563","002569","002612","002634","002656","002687","002762","002763","002780","002832","002875","003016","300005","300840","301088","600107","600137","600177","600398","600400","600630","601566","601718","603511","603518","603558","603587","603608","603808","603839","603877","603958","605138"],["002003","002098","002674","300591","300979","603001","603116","603557"],["000592","000663","600076","600265","600321","601996"],["000089","600004","600009","600515","600897"],["000410","000837","002248","002520","002559","002903","300083","300161","300503","300809","301603","601882","603011","603131","688305","688558","688577","688697"],["000518","002679"],["000726","000850","002042","002083","002087","002394","300888","600493","601339"],["002367","002689","002774","002960","300669","300884","300931","301043","600243","600835","600894","603321"],["000982","002193","300918","600220","601599","603889"],["002037","002096","002226","002360","002683","002783","002827","002917","003002","603227","603977"],["002326","002915","600160","603379","603505"],["002064","002254"],["000731","000912","600227","600426","600691"],["000422","000510","000635","002092","600075","600277","600618","600935","601216","601568","603213"],["002586","601669","605069"],["000598","000605","000685","003039","300021","300172","300388","300664","300692","301519","600008","600052","600168","600187","600283","600461","600769","600796","600874","601158","601199","601368","603291","603797"],["000401","000672","000789","000877","002205","002233","002302","003037","600326","600425","600449","600585","600668","600724","600801","600802","600881","601992","605122"],["000601","000722","000883","000993","002039","600025","600101","600116","600236","600292","600310","600505","600644","600674","600868","600886","600900","600969","600979","600995"],["300825","300938","301215","301459","301598","603377"],["000007","600297","600335","600386","600653","600822"],["000030","000338","000559","000581","000622","000678","000700","000757","000887","000901","000903","000981","001260","001278","001282","001285","001311","001319","001365","001380","001696","002048","002085","002101","002126","002239","002283","002284","002328","002355","002363","002406","002420","002434","002448","002454","002472","002488","002510","002536","002537","002547","002553","002590","002592","002662","002664","002703","002708","002715","002725","002765","002766","002806","002813","002824","002863","002870","002906","002920","002921","002965","002976","002997","300100","300176","300237","300258","300304","300375","300428","300446","300473","300507","300547","300580","300585","300611","300643","300652","300680","300681","300694","300695","300707","300733","300742","300745","300863","300889","300893","300926","300928","300969","300978","300998","301005","301007","301022","301072","301119","301133","301170","301173","301181","301186","301192","301225","301229","301298","301397","301398","301499","301529","301535","301539","301550","301552","301560","301581","301607","301613","301655","301656","301667","301680","600081","600148","600151","600178","600303","600480","600523","600609","600626","600651","600660","600698","600699","600733","600741","600742","600933","600960","601279","601689","601799","603006","603007","603009","603013","603023","603035","603037","603040","603048","603085","603089","603107","603119","603121","603158","603161","603166","603178","603179","603190","603197","603201","603202","603210","603211","603239","603286","603305","603306","603319","603335","603348","603352","603358","603376","603390","603409","603418","603448","603586","603596","603633","603655","603701","603730","603758","603767","603768","603786","603788","603809","603917","603922","603926","603949","603950","603960","603982","603997","605005","605018","605068","605088","605128","605133","605151","605228","605255","605319","605333","688071","688155","688162","688280","688306","688326","688533","688612","688667"],["002207","002353","002554","002828","300164","600339","600583","600871","601808","603619","603727"],["300065","300810","600764"],["000798","002069","300268","600097","600467"],["000565","001335","002256","002319","300225","300665","301037","301683","600727","603062","603378","603737","603823","603826","688129"],["000016","000801","001308","002351","002416","002426","002475","002577","002681","002848","002861","002888","002925","003023","300128","300822","300857","300866","300868","300956","301042","301086","301121","301123","301189","301326","301383","301387","301418","301486","301491","301606","600203","600839","600898","601138","603296","603327","688036","688696"],["000703","000936","002206","002427","002998","301057","601233","603225","603332"],["300094"],["000088","000582","000905","001872","002040","600017","600018","600190","600279","600717","601000","601008","601018","601228","601298","601326","601880","603117","603223"],["002174","002425","002502","002517","002555","002558","002602","002624","002919","300002","300043","300299","300315","300494","300533","600633","600892","603258","603444"],["000027","000037","000531","000539","000543","000600","000767","000791","000875","000899","000966","001286","001896","002479","600011","600021","600023","600027","600098","600157","600396","600483","600575","600642","600726","600744","600780","600795","600863","601991","605028"],["000631","000692","001210","001376","002893","600051","600149","600226","600719","605011","605162","605580"],["000723","600408","600725","600740","600792","601011","601015"],["000552","000571","000937","000983","002128","600121","600123","600180","600188","600256","600348","600395","600403","600508","600546","600758","600925","600971","600985","600997","601001","601088","601101","601225","601666","601699","601898","601918"],["000541","001326","002724","300808","300833","301362","600261","603515","603685","605365"],["000407","000421","000593","000669","001299","002259","002267","002700","002911","300332","600333","600617","600635","600681","600803","600903","600917","600956","601139","603053","603080","603318","603393","603689","603706","605090","605169","605368"],["000668","000906","001202","001220","001228","001317","002120","002352","002468","002492","002682","002800","002889","002930","300013","300240","300350","300873","600057","600119","600153","600179","600233","600676","600704","600787","600794","601598","603056","603066","603128","603329","603535","603569","603648","603713","603813","603836","603871","603967","605050"],["000708","002075","002318","002443","002478","300881","600117","600282","600399","601005","601686","603995","688186"],["000005","000035","000544","000546","000573","000652","000711","000803","000820","000826","000838","000885","001230","002034","002210","002266","002573","002645","002672","002717","002778","002973","003027","300070","300072","300140","300152","300187","300190","300262","300334","300335","300355","300422","300774","300779","300854","300864","300867","300929","300958","300961","301049","301068","301109","301127","301148","301175","301203","301259","301265","301305","301372","301500","600133","600217","600323","600475","601033","601200","601330","601827","603177","603200","603359","603568","603588","603603","603686","603817","603903","605081","688069","688101","688178","688370","688466","688679"],["000551","000967","001336","300056","300105","300266","300385","300425","300631","300786","300800","300816","300899","300912","301018","301081","301288","600388","600526","600817","603126","603282","603956","688021","688057","688096","688309","688335","688376","688480","688485","688501","688565","688659","688701","688718"],["000012","002613","300160","301188","600293","600586","600819","600876","601636","603021"],["002080","002201","300196","301526","600176","603256","603601","605006"],["000017","000026","002345","002574","002721","002740","002867","300945","301177","600612","600916","603900","605599"],["000403","000534","000661","000813","000931","000953","002007","002019","002022","002030","002038","002166","002252","002399","002550","002581","002880","300009","300111","300122","300142","300149","300204","300239","300294","300318","300357","300381","300406","300434","300436","300463","300601","300639","300642","300653","300676","300683","300685","300725","300759","300765","300841","301047","301080","301089","301096","301201","301207","301230","301301","301507","301509","301520","600080","600161","600196","600211","600568","600645","600867","603087","603590","603658","605199","688026","688046","688062","688073","688075","688076","688091","688098","688105","688136","688137","688163","688176","688177","688180","688185","688192","688193","688197","688202","688221","688235","688238","688247","688253","688265","688276","688278","688289","688293","688298","688302","688317","688319","688331","688336","688363","688366","688373","688382","688393","688426","688428","688443","688505","688506","688520","688566","688606","688621","688656","688670","688687","688710","688739","688759","688765","688796","688806"],["000062","000100","000636","000733","000823","001298","001389","002025","002134","002138","002141","002199","002222","002288","002436","002463","002484","002512","002552","002579","002600","002636","002815","002841","002855","002866","002913","002916","002938","300131","300227","300408","300460","300475","300476","300657","300726","300739","300843","300852","300991","301002","301031","301041","301132","301150","301176","301180","301182","301217","301251","301285","301319","301328","301389","301517","301531","301566","301567","301577","301626","301628","301631","301682","600183","600237","600330","600563","600601","603052","603115","603133","603160","603175","603186","603228","603267","603328","603386","603435","603459","603595","603629","603678","603738","603920","603936","603989","688020","688093","688209","688403","688416","688539","688582","688603","688661","688668","688711","688800"],["002095","002127","002280","002315","002640","002803","300209","300226","300518","300592","301381","301558","301563","600228","603613"],["000988","000997","001229","001232","001314","001339","002008","002045","002055","002137","002139","002161","002179","002214","002241","002369","002388","002402","002414","002635","002655","002660","002782","002796","002819","002859","002869","002937","002947","002981","002992","003031","300078","300136","300155","300207","300220","300222","300270","300275","300279","300397","300433","300474","300516","300543","300546","300686","300709","300735","300771","300776","300787","300793","300802","300812","300814","300870","300903","300916","300932","300939","300940","300964","300968","301021","301050","301135","301308","301318","301320","301458","301488","301511","301512","301568","301600","301608","600100","600562","600855","601231","603025","603293","603375","603380","603890","605258","688002","688008","688011","688025","688055","688082","688120","688143","688153","688170","688181","688183","688200","688207","688210","688260","688288","688322","688333","688371","688475","688478","688498","688511","688519","688525","688556","688573","688627","688629","688665","688726","688775","688788","688816"],["000922","002176","002196","002249","002576","002801","002823","002892","300626","300660","300772","301023","301502","600416","600580","603320","603344","603350","603489","603728","603819","603988","688395"],["002121","002546","300286","300360","300466","300514","300838","601222","601567"],["000400","000682","002028","002090","002169","002184","002339","002350","300018","300141","300370","300407","300427","300444","300484","300490","300510","301361","301386","600192","600268","600406","600885","601126","603050","603063","603488","688248"],["000695","001301","002058","002125","002386","002709","002805","002812","300035","300073","300340","300390","300432","300497","300568","300647","300769","300890","300919","301152","301210","301219","301238","301349","301358","301487","301697","600110","603659","603906","688005","688116","688148","688184","688275","688388","688503","688707","688778","688779"],["000720","001208","001382","002276","002300","002309","002451","002471","002498","002533","002560","002617","002692","002879","002882","002953","300265","300617","300933","301082","301310","301439","600067","600577","600869","600973","603333","603606","603618","603897","605196","605222","605277"],["000333","000521","000651","000921","001237","001387","002290","002668","002860","300342","300403","600336","600619","600690","600854","600983","603366","603578","603677"],["000568","000596","000799","000858","000860","000995","002304","002646","600197","600199","600519","600559","600696","600702","600779","600809","603198","603369","603589","603919"],["000417","000419","000501","000564","000679","000715","002187","002277","002419","002561","301078","600280","600306","600628","600693","600694","600697","600712","600729","600778","600785","600814","600824","600827","600828","600838","600857","600858","600859","600865","601010","601086","601366","601888","603101"],["000059","000301","000637","000819","000985","002221","002377","002493","300055","300135","300839","600028","600346","600506","600688","603798"],["000968","300191","300483","600759","600777","600938","600968","601857","601969"],["000096","000159","000554","001331","002356","002496","600387","603353"],["000852","001360","002164","002526","002535","002691","002698","300084","300099","300818","300837","300865","600262","600397","600560","600582","600980","601106","601399","601608","601717","603012","603135"],["000795","000970","002057","300127","300224","300748","300811","300835","301141","301323","301622","600366","603072","688077","688190"],["002312","002895","300505","600078","600141","600331"],["600096","600470"],["000713","000998","002041","300087","300189","600313","600354","600371"],["600108","600359","600540","600598","601118","601952"],["000831","600111","600259","600392"],["002430"],["002647","300773"],["002372","002641","002694","300599","603856"],["000420","000677","000949","600409"],["000683","000707","000822","601065"],["002021","003036","300307","301053","600302","600545","600843","603095","603337"],["600063"],["000009","000632","000753","000833","002769","600673","600682","600805"],["002264","300645","300895","300987","600640","600850","688051","688387","688787"],["300827","300982","600452","600875","601727"],["300785","605136"],["002027","300081","300413","301102","603000","603888"],["300770","301262","301551"],["002066","002088","002225","002392","688119"],["000698","000818","002165","301090","600230","600309","601678","603041","603192"],["000529","000895","002330","002515","002695","002726","002840","301116","603517","605567"],["000001","001227","002142","002807","002839","002936","002948","002958","002966","600000","600015","600016","600036","600908","600919","600926","600928","601009","601077","601128","601166","601169","601187","601229","601528","601577","601665","601818","601825","601838","601860","601916","601963","601997","601998","603323"],["002413","002625","002829","002935","002977","003009","300045","300101","300123","300722","600118","600391","600879","600893","688297","688523","688563"],["000099","001391","002928","600029","600115","600221","601021","601111","601156","603885"],["000697","000738","000768","002023","002111","002389","002933","002985","300114","300424","300581","300696","300719","300775","300900","300965","301586","302132","600038","600316","600372","600760","600765","600862","603261","605123","688070","688237","688239","688281","688287","688510","688543","688552","688586","688636","688685"],["000520","001205","002320","600026","600428","600751","600798","601022","601083","601866","601872","601919","601975","603162","603167","603209","603565"],["300008","300589","300600","600150","600482","600685","601890","601989","603268"],["000607","000676","002115","002131","002354","002400","002654","002712","002878","300058","300061","300063","300071","300242","300280","300612","300781","300792","300805","301171","600358","600986","603598","603729","603825","605168"],["000869","600084","600365","603779"],["000503","002063","002065","002153","002230","002232","002253","002261","002322","002362","002405","002410","002421","002609","002642","002912","002990","003005","003007","300036","300044","300075","300085","300096","300150","300166","300168","300212","300235","300248","300253","300264","300271","300287","300300","300333","300339","300344","300348","300352","300369","300377","300380","300440","300448","300451","300454","300465","300468","300520","300525","300541","300542","300550","300561","300588","300659","300663","300682","300687","300768","300830","300845","300872","300935","300996","301153","301162","301213","301218","301221","301269","301275","301302","301313","301315","301330","301337","600225","600355","600446","600476","600570","600571","600756","600845","603039","603171","603189","603232","603383","603508","603528","603918","603927","603990","688039","688078","688083","688095","688100","688118","688168","688191","688206","688227","688232","688244","688246","688251","688258","688291","688343","688369","688479","688507","688568","688657","688695"],["002047","002081","002163","002247","002325","002375","002482","002620","002713","002789","002830","002856","002963","002989","300374","300621","301365","600193","600234","601886","603030","603137","603828","605287"],["002429","600060","688007"],["000166","000686","000712","000728","000750","000776","000783","002500","002670","002673","002736","002797","002926","002939","002945","600030","600061","600095","600109","600155","600369","600621","600837","600864","600906","600909","600918","600958","600999","601059","601066","601099","601108","601136","601162","601198","601211","601236","601375","601377","601456","601555","601688","601696","601788","601878","601881","601901","601990","601995"],["000523","000911","002495","002650","300908","301206","600186","600305","600872","603020","603027","603170","603288","603317","603696","603755","605077"],["000779","002883","300284","300732","300826","301027","301136","301169","603018","603357","603458","603860"],["000019","000151","000626","000701","000900","001287","001316","002072","002091","002102","002183","002485","002505","002556","002575","300538","300975","301026","600058","600083","600128","600156","600185","600278","600287","600415","600539","600608","600648","600689","600710","600739","600753","600755","600766","600981","601061","603071"],["002858"],["001288","002483","002523","300420","301016","600320","603194"],["000759","002251","002336","601116","601933","603708","605188"],["000498","002061","002307","002628","002941","300517","600284","600820","600853","601800","603815","603843"],["000925","000927","000976","002480","300011","300851","300923","600528","603111","605001","688009","688187","688425","688459"],["000589","000599","001233","002984","600182","600469","601058","601163","601500","601966","603049"],["000848","300997","600189","600300","600962","603156","603711","605198","605337","605499"],["000829","002024","002697","300622","300755","300972","600655","603214"],["000063","000070","000586","000810","000836","002089","002194","002281","002446","002465","002491","002792","002881","002897","300134","300211","300252","300292","300308","300353","300502","300548","300555","300563","300570","300615","300620","300629","300638","300698","300710","300762","300913","300936","301205","600105","600345","600487","600498","600522","600776","601869","603042","603496","603803","688080","688175","688182","688205","688418"],["000561","001388","002017","002104","002151","002231","002296","002313","002396","002583","003040","300074","300079","300098","300183","300205","300213","300322","300504","300531","300590","300627","300628","300689","300711","301165","301191","301419","301718","600130","603083","603118","603341","603421","603712","688132","688159","688311","688609"],["002467","300442","300571","300578","600050","600131","600941","601698","601728"],["000839","000889","002123","002148","002316","002544","002929","300025","300050","300167","300310","300399","300414","300513","300560","300565","300597","300603","300736","300959","301139","600289","600804","603206","603220","603236","603322","603559","603602","688027","688081"],["000488","002012","002067","002078","002235","002511","002521","301009","301469","600103","600235","600308","600356","600433","600567","600793","600963","600966","603165","603284","603733","603863","605007","605377","605500"],["000428","301073","600258","600754","601007"],["000890","001221","001239","001332","002084","002132","002297","002342","002374","002444","002445","002487","002514","002615","002652","002722","002760","002787","002850","003043","300034","300328","300402","300828","300885","300946","300985","300988","301004","301040","301055","301137","301160","301163","301268","301307","301377","301522","301575","301587","301677","600114","600558","600860","600889","600992","603112","603218","603278","603370","603626","603969","605158","605268","688059","688257","688308","688355","688379"],["002135","002323","002541","002593","002743","600477","600496"],["000657","002378","002842","600549"],["000408","000792","000893","002545"],["000655","000923","001203","600295","600382","601121","601123"],["000008","002972","300351","300594","300906","301048","600495","603500","605298","688033","688569"],["002062","003013","601186","601390","688285"],["601766"],["000557","001213","600125","600603","601006","601333","601816"],["000060","000426","000603","000751","000758","002114","600338","600497","600531","600961","601020","603132"],["000630","000737","000878","002171","002203","002295","300409","300697","600255","600362","600490","600711","601168","601212","601609","603527","603993","688102"],["000612","000807","000933","002160","002379","002501","002532","002578","002988","002996","003038","300057","300337","600219","600361","600595","600888","601388","601600","601677","601702","603271","603876","603937","605208"],["002192","002460","002466","002497","002667","002738","002756"],["000960","600301"],["000782","601113","603055"],["001216","001322","001386","002162","002918","003012","603725","603838","605086"],["001270","001309","002049","002077","002156","002185","002993","300077","300223","300327","300456","300458","300493","300604","300613","300661","300671","300672","300782","301536","301660","301707","600171","600198","600460","600584","600877","603005","603061","603068","603324","603501","603893","603986","688012","688018","688041","688045","688047","688049","688052","688061","688072","688099","688107","688123","688130","688135","688141","688147","688172","688173","688213","688216","688220","688249","688252","688256","688259","688262","688270","688279","688325","688332","688347","688352","688362","688368","688375","688380","688381","688385","688391","688396","688409","688439","688449","688458","688484","688486","688508","688512","688515","688521","688536","688545","688549","688589","688591","688593","688595","688601","688608","688620","688653","688691","688693","688699","688702","688709","688728","688790","688795","688798","688801","688802","688807","688820","688825","688981"],["001296","001359","300179","300234","300395","301071","301595","600172","600516","603688","688733"],["000809","002202","002531","300129","300443","300569","300690","301232","601218","603507","688349","688660"],["000639","000716","001215","001219","002216","002299","002481","002507","002557","002582","002661","002702","002719","002820","002847","002891","002956","002991","003000","003030","300146","300741","300783","300829","300858","300892","300915","300973","301498","600073","600298","600965","603043","603057","603079","603231","603235","603237","603262","603345","603536","603697","603719","603777","603866","603886","605016","605089","605179","605300","605338","688089"],["000721","002186","002306","605108"],["000702","000876","001313","001366","002100","002124","002157","002311","002385","002548","002567","002696","300673","301156","600299","600873","603151","603363","603668","603739","688156"],["000429","000548","000755","000828","000886","001965","600012","600020","600033","600035","600106","600269","600350","600368","600377","600548","601107","601188","601518"],["600059","600616","601579"],["000506","000975","001337","002155","002237","002731","300139","600489","600547","600988","601028","601069","601899"]];
+// 代码 → 简称。行情接口只有代码，界面上认不出是谁。
+const MKT_STK_NAME = {"300001":"特锐德","300002":"神州泰岳","300003":"乐普医疗","300004":"南风股份","300005":"探路者","300006":"莱美药业","300007":"汉威科技","300008":"天海防务","300009":"安科生物","300010":"ST豆神","300011":"鼎汉技术","300012":"华测检测","300013":"新宁物流","300014":"亿纬锂能","300015":"爱尔眼科","300016":"北陆药业","300017":"网宿科技","300018":"中元股份","300019":"硅宝科技","300020":"ST银江","300021":"大禹节水","300022":"吉峰科技","300024":"机器人","300025":"华星创业","300026":"红日药业","300027":"ST华谊","300029":"天龙退","300030":"阳普医疗","300031":"宝通科技","300032":"金龙机电","300033":"同花顺","300034":"钢研高纳","300035":"中科电气","300036":"超图软件","300037":"新宙邦","300039":"上海凯宝","300040":"九洲集团","300041":"回天新材","300042":"朗科科技","300043":"星辉娱乐","300044":"*ST赛为","300045":"华力创通","300046":"台基股份","300047":"天源迪科","300048":"合康新能","300049":"福瑞医科","300050":"世纪鼎利","300051":"琏升科技","300052":"中青宝","300053":"航宇微","300054":"鼎龙股份","300055":"万邦达","300056":"中创环保","300057":"万顺新材","300058":"蓝色光标","300059":"东方财富","300061":"旗天科技","300062":"中能电气","300063":"天龙集团","300065":"海兰信","300066":"三川智慧","300067":"安诺其","300068":"ST南都","300069":"金利华电","300070":"碧水源","300071":"福石控股","300072":"海新能科","300073":"当升科技","300074":"华平股份","300075":"数字政通","300076":"*ST宁视","300077":"国民技术","300078":"思创智联","300079":"数码视讯","300080":"易成新能","300081":"ST恒信","300082":"奥克股份","300083":"创世纪","300084":"海默科技","300085":"银之杰","300086":"康芝药业","300087":"ST荃银","300088":"长信科技","300091":"*ST金灵","300092":"科新机电","300093":"金刚光伏","300094":"国联水产","300095":"华伍股份","300096":"易联众","300097":"智云股份","300098":"高新兴","300099":"尤洛卡","300100":"双林股份","300101":"振芯科技","300102":"乾照光电","300103":"达刚控股","300105":"龙源技术","300106":"西部牧业","300107":"建新股份","300108":"*ST吉药","300109":"新开源","300110":"华仁药业","300111":"向日葵","300112":"万讯自控","300113":"顺网科技","300114":"中航电测","300115":"长盈精密","300116":"*ST保力","300117":"*ST嘉寓","300118":"东方日升","300119":"瑞普生物","300120":"经纬辉开","300121":"阳谷华泰","300122":"智飞生物","300123":"ST亚光","300124":"汇川技术","300125":"聆达股份","300126":"锐奇股份","300127":"银河磁体","300128":"锦富技术","300129":"泰胜风能","300130":"新国都","300131":"英唐智控","300132":"诺斯贝尔","300133":"华策影视","300134":"大富科技","300135":"宝利国际","300136":"信维通信","300137":"先河环保","300138":"晨光生物","300139":"晓程科技","300140":"节能环境","300141":"和顺电气","300142":"沃森生物","300143":"盈康生命","300144":"宋城演艺","300145":"南方泵业","300146":"汤臣倍健","300147":"*ST香雪","300148":"天舟文化","300149":"睿智医药","300150":"世纪瑞尔","300151":"昌红科技","300152":"*ST动力","300153":"科泰电源","300154":"瑞凌股份","300155":"安居宝","300157":"新锦动力","300158":"振东制药","300159":"新研股份","300160":"秀强股份","300161":"华中数控","300162":"雷曼光电","300163":"先锋新材","300164":"通源石油","300165":"天瑞仪器","300166":"东方国信","300167":"ST迪威迅","300168":"万达信息","300169":"天晟新材","300170":"汉得信息","300171":"东富龙","300172":"中电环保","300173":"ST福能","300174":"元力股份","300175":"朗源股份","300176":"鸿特科技","300177":"中海达","300179":"四方达","300180":"华峰超纤","300181":"佐力药业","300182":"捷成股份","300183":"东软载波","300184":"力源信息","300185":"通裕重工","300187":"永清环保","300188":"国投智能","300189":"神农种业","300190":"维尔利","300191":"潜能恒信","300192":"科德教育","300193":"佳士科技","300194":"福安药业","300195":"长荣股份","300196":"长海股份","300197":"节能铁汉","300198":"*ST纳川","300199":"翰宇药业","300200":"高盟新材","300201":"海伦哲","300203":"聚光科技","300204":"舒泰神","300205":"*ST天喻","300206":"理邦仪器","300207":"欣旺达","300208":"中程退","300209":"行云科技","300210":"森远股份","300211":"亿通科技","300212":"*ST易录","300213":"佳讯飞鸿","300214":"日科化学","300215":"电科院","300217":"东方电热","300218":"安利股份","300219":"鸿利智汇","300220":"金运激光","300221":"银禧科技","300222":"科大智能","300223":"君正股份","300224":"正海磁材","300225":"金力泰","300226":"上海钢联","300227":"光韵达","300228":"富瑞特装","300229":"拓尔思","300230":"永利股份","300231":"银信科技","300232":"洲明科技","300233":"金城医药","300234":"开尔新材","300235":"方直科技","300236":"上海新阳","300237":"美晨科技","300238":"冠昊生物","300239":"东宝生物","300240":"飞力达","300241":"瑞丰光电","300242":"佳云科技","300243":"瑞丰高材","300244":"迪安诊断","300245":"ST天玑","300246":"宝莱特","300247":"融捷健康","300248":"新开普","300249":"依米康","300250":"初灵信息","300251":"光线传媒","300252":"金信诺","300253":"卫宁健康","300254":"仟源医药","300255":"常山药业","300256":"星星科技","300257":"开山股份","300258":"精锻科技","300259":"新天科技","300260":"新莱应材","300261":"雅本化学","300262":"*ST巴安","300263":"隆华科技","300264":"佳创视讯","300265":"通光线缆","300266":"兴源环境","300267":"尔康制药","300268":"佳沃食品","300269":"联建光电","300270":"中威电子","300271":"华宇软件","300272":"开能健康","300274":"阳光电源","300275":"梅安森","300276":"三丰智能","300277":"汽轮科技","300278":"华昌达","300279":"和晶科技","300280":"紫天退","300281":"金明精机","300282":"三盛退","300283":"温州宏丰","300284":"苏交科","300285":"国瓷材料","300286":"安科瑞","300287":"飞利信","300288":"朗玛信息","300289":"利德曼","300290":"ST荣科","300291":"百纳千成","300292":"吴通控股","300293":"蓝英装备","300294":"博雅生物","300295":"*ST三六五","300296":"利亚德","300298":"三诺生物","300299":"富春股份","300300":"海峡创新","300301":"ST长方","300302":"同有科技","300303":"聚飞光电","300304":"云意电气","300305":"裕兴股份","300306":"远方信息","300307":"慈星股份","300308":"中际旭创","300310":"宜通世纪","300311":"任子行","300313":"天山生物","300314":"戴维医疗","300315":"掌趣科技","300316":"晶盛机电","300317":"珈伟新能","300318":"博晖创新","300319":"麦捷科技","300320":"海达股份","300321":"同大股份","300322":"硕贝德","300323":"华灿光电","300324":"旋极信息","300326":"ST凯利","300327":"中颖电子","300328":"宜安科技","300329":"海伦钢琴","300331":"苏大维格","300332":"天壕能源","300333":"兆日科技","300334":"津膜科技","300335":"迪森股份","300337":"银邦股份","300338":"*ST开元","300339":"润和软件","300340":"科恒股份","300341":"麦克奥迪","300342":"天银机电","300343":"联创股份","300344":"立方退","300345":"华民股份","300346":"南大光电","300347":"泰格医药","300348":"长亮科技","300349":"金卡智能","300350":"华鹏飞","300351":"永贵电器","300352":"ST信源","300353":"东土科技","300354":"东华测试","300355":"蒙草生态","300357":"我武生物","300358":"楚天科技","300359":"全通教育","300360":"炬华科技","300363":"博腾股份","300364":"中文在线","300365":"恒华科技","300366":"ST创意","300368":"汇金股份","300369":"绿盟科技","300370":"安控科技","300371":"汇中股份","300373":"扬杰科技","300374":"中铁装配","300375":"鹏翎股份","300376":"易事特","300377":"赢时胜","300378":"鼎捷数智","300379":"东通退","300380":"安硕信息","300381":"溢多利","300382":"斯莱克","300383":"光环新网","300384":"三联虹普","300385":"ST雪浪","300386":"飞天诚信","300387":"富邦科技","300388":"节能国祯","300389":"艾比森","300390":"天华新能","300391":"长药退","300393":"中来股份","300394":"天孚通信","300395":"菲利华","300396":"ST迪瑞","300397":"天和防务","300398":"飞凯材料","300399":"天利科技","300400":"劲拓股份","300401":"花园生物","300402":"宝色股份","300403":"汉宇集团","300404":"博济医药","300405":"科隆股份","300406":"九强生物","300407":"凯发电气","300408":"三环集团","300409":"道氏技术","300410":"正业科技","300411":"金盾股份","300412":"迦南科技","300413":"芒果超媒","300414":"中光防雷","300415":"伊之密","300416":"苏试试验","300417":"南华仪器","300418":"昆仑万维","300419":"ST浩丰","300420":"五洋自控","300421":"力星股份","300422":"博世科","300423":"昇辉科技","300424":"航新科技","300425":"中建环能","300426":"华智数媒","300427":"红相股份","300428":"立中集团","300429":"强力新材","300430":"*ST益通","300432":"富临精工","300433":"蓝思科技","300434":"金石亚药","300435":"中泰股份","300436":"广生堂","300437":"清水源","300438":"鹏辉能源","300439":"美康生物","300440":"运达科技","300441":"鲍斯股份","300442":"润泽科技","300443":"金雷股份","300444":"双杰电气","300445":"康斯特","300446":"航天智造","300447":"全信股份","300448":"浩云科技","300449":"汉邦高科","300450":"先导智能","300451":"创业慧康","300452":"山河药辅","300453":"三鑫医疗","300454":"深信服","300455":"航天智装","300456":"赛微电子","300457":"赢合科技","300458":"全志科技","300459":"汤姆猫","300460":"ST惠伦","300461":"田中精机","300462":"ST华铭","300463":"迈克生物","300464":"星徽股份","300465":"高伟达","300466":"赛摩智能","300467":"迅游科技","300468":"四方精创","300469":"信息发展","300470":"中密控股","300471":"厚普股份","300472":"ST新元","300473":"德尔股份","300474":"景嘉微","300475":"香农芯创","300476":"胜宏科技","300477":"ST合纵","300478":"杭州高新","300479":"神思电子","300480":"光力科技","300481":"濮阳惠成","300482":"万孚生物","300483":"首华燃气","300484":"蓝海华腾","300485":"赛升药业","300486":"东杰智能","300487":"蓝晓科技","300488":"恒锋工具","300489":"光智科技","300490":"华自科技","300491":"通合科技","300492":"华图山鼎","300493":"润欣科技","300494":"盛天网络","300495":"*ST美尚","300496":"中科创达","300497":"富祥股份","300498":"温氏股份","300499":"高澜股份","300500":"启迪设计","300501":"海顺新材","300502":"新易盛","300503":"昊志机电","300504":"天邑股份","300505":"川金诺","300506":"名家汇","300507":"苏奥传感","300508":"维宏股份","300509":"新美星","300510":"金冠股份","300511":"雪榕生物","300512":"中亚股份","300513":"恒实科技","300514":"友讯达","300515":"三德科技","300516":"久之洋","300517":"海波重科","300518":"新迅达","300519":"新光药业","300520":"科大国创","300521":"爱司凯","300522":"世名科技","300523":"辰安科技","300525":"博思软件","300527":"中船应急","300528":"幸福蓝海","300529":"健帆生物","300530":"领湃科技","300531":"优博讯","300532":"今天国际","300533":"冰川网络","300534":"陇神戎发","300535":"达威股份","300536":"农尚环境","300537":"广信材料","300538":"同益股份","300539":"横河精密","300540":"蜀道装备","300541":"先进数通","300542":"新晨科技","300543":"朗科智能","300545":"联得装备","300546":"雄帝科技","300547":"川环科技","300548":"长芯博创","300549":"优德精密","300550":"和仁科技","300551":"古鳌科技","300552":"万集科技","300553":"集智股份","300554":"三超新材","300555":"ST路通","300556":"丝路视觉","300557":"理工光科","300558":"贝达药业","300559":"佳发教育","300560":"中富通","300561":"汇金科技","300562":"乐心股份","300563":"神宇股份","300564":"筑博设计","300565":"科信技术","300566":"激智科技","300567":"精测电子","300568":"星源材质","300569":"天能重工","300570":"太辰光","300571":"平治信息","300572":"安车检测","300573":"兴齐眼药","300575":"中旗股份","300576":"容大感光","300577":"开润股份","300578":"会畅科技","300579":"数字认证","300580":"贝斯特","300581":"晨曦航空","300582":"英飞特","300583":"赛托生物","300584":"海辰药业","300585":"奥联电子","300586":"美联新材","300587":"天铁科技","300588":"熙菱信息","300589":"江龙船艇","300590":"移为通信","300591":"万里马","300592":"华凯易佰","300593":"新雷能","300594":"ST朗进","300595":"欧普康视","300596":"利安隆","300597":"吉大通信","300598":"诚迈科技","300599":"雄塑科技","300600":"国瑞科技","300601":"康泰生物","300602":"飞荣达","300603":"立昂技术","300604":"长川科技","300605":"恒锋信息","300606":"金太阳","300607":"拓斯达","300608":"思特奇","300609":"汇纳科技","300610":"晨化股份","300611":"美力科技","300612":"宣亚国际","300613":"富瀚微","300614":"百川畅银","300615":"欣天科技","300616":"尚品宅配","300617":"安靠智电","300618":"寒锐钴业","300619":"金银河","300620":"光库科技","300621":"维业股份","300622":"博士眼镜","300623":"捷捷微电","300624":"万兴科技","300625":"三雄极光","300626":"华瑞股份","300627":"华测导航","300628":"亿联网络","300629":"新劲刚","300630":"普利退","300631":"久吾高科","300632":"光莆股份","300633":"开立医疗","300634":"彩讯股份","300635":"中达安","300636":"同和药业","300637":"扬帆新材","300638":"广和通","300639":"凯普生物","300640":"德艺文创","300641":"正丹股份","300642":"透景生命","300643":"万通智控","300644":"南京聚隆","300645":"正元智慧","300647":"超频三","300648":"星云股份","300649":"杭州园林","300650":"太龙股份","300651":"金陵体育","300652":"雷迪克","300653":"正海生物","300654":"世纪天鸿","300655":"晶瑞电材","300656":"民德电子","300657":"弘信电子","300658":"延江股份","300659":"中孚信息","300660":"江苏雷利","300661":"圣邦股份","300662":"科锐国际","300663":"科蓝软件","300664":"鹏鹞环保","300665":"飞鹿股份","300666":"江丰电子","300667":"必创科技","300668":"杰恩股份","300669":"沪宁股份","300670":"大烨智能","300671":"富满微","300672":"国科微","300673":"佩蒂股份","300674":"宇信科技","300675":"建科院","300676":"华大基因","300677":"英科医疗","300678":"中科信息","300679":"电连技术","300680":"隆盛科技","300681":"英搏尔","300682":"朗新科技","300683":"海特生物","300684":"中石科技","300685":"艾德生物","300686":"智动力","300687":"赛意信息","300688":"创业黑马","300689":"澄天伟业","300690":"双一科技","300691":"联合光电","300692":"中赋科技","300693":"盛弘股份","300694":"蠡湖股份","300695":"兆丰股份","300696":"爱乐达","300697":"电工合金","300698":"万马科技","300699":"光威复材","300700":"岱勒新材","300701":"森霸传感","300702":"天宇股份","300703":"创源股份","300705":"九典制药","300706":"阿石创","300707":"威唐工业","300708":"聚灿光电","300709":"精研科技","300710":"万隆光电","300711":"广哈通信","300712":"永福股份","300713":"英可瑞","300715":"凯伦股份","300716":"*ST泉为","300717":"华信新材","300718":"长盛轴承","300719":"安达维尔","300720":"海川智能","300721":"怡达股份","300722":"新余国科","300723":"一品红","300724":"捷佳伟创","300725":"药石科技","300726":"宏达电子","300727":"润禾材料","300729":"乐歌股份","300730":"科创信息","300731":"科创新源","300732":"设研院","300733":"西菱动力","300735":"光弘科技","300736":"百邦科技","300737":"科顺股份","300738":"奥飞数据","300739":"明阳电路","300740":"水羊股份","300741":"华宝股份","300742":"越博退","300743":"天地数码","300745":"欣锐科技","300746":"汉嘉数智","300747":"锐科激光","300748":"金力永磁","300749":"顶固集创","300750":"宁德时代","300751":"迈为股份","300752":"隆利科技","300753":"爱朋医疗","300755":"华致酒行","300756":"金马游乐","300757":"罗博特科","300758":"七彩化学","300759":"康龙化成","300760":"迈瑞医疗","300761":"立华股份","300762":"上海瀚讯","300763":"锦浪科技","300765":"石药创新","300766":"每日互动","300767":"震安科技","300768":"迪普科技","300769":"德方纳米","300770":"新媒股份","300771":"智莱科技","300772":"运达股份","300773":"拉卡拉","300774":"倍杰特","300775":"三角防务","300776":"帝尔激光","300777":"中简科技","300778":"新城市","300779":"惠城环保","300780":"德恩精工","300781":"因赛集团","300782":"卓胜微","300783":"三只松鼠","300784":"利安科技","300785":"值得买","300786":"国林科技","300787":"海能实业","300788":"中信出版","300789":"唐源电气","300790":"宇瞳光学","300791":"仙乐健康","300792":"壹网壹创","300793":"佳禾智能","300795":"米奥会展","300796":"贝斯美","300797":"钢研纳克","300798":"锦鸡股份","300799":"左江退","300800":"力合科技","300801":"泰和科技","300802":"矩子科技","300803":"指南针","300804":"广康生化","300805":"电声股份","300806":"斯迪克","300807":"天迈科技","300808":"久量股份","300809":"华辰装备","300810":"中科海讯","300811":"铂科新材","300812":"易天股份","300813":"泰林生物","300814":"中富电路","300815":"玉禾田","300816":"艾可蓝","300817":"双飞集团","300818":"耐普矿机","300819":"聚杰微纤","300820":"英杰电气","300821":"东岳硅材","300822":"贝仕达克","300823":"建科智能","300824":"北鼎股份","300825":"阿尔特","300826":"测绘股份","300827":"上能电气","300828":"锐新科技","300829":"金丹科技","300830":"金现代","300831":"ST派瑞","300832":"新产业","300833":"浩洋股份","300834":"星辉环材","300835":"龙磁科技","300836":"佰奥智能","300837":"浙矿股份","300838":"浙江力诺","300839":"博汇股份","300840":"酷特智能","300841":"康华生物","300842":"帝科股份","300843":"胜蓝股份","300844":"山水比德","300845":"捷安高科","300846":"首都在线","300847":"中船汉光","300848":"美瑞新材","300849":"锦盛新材","300850":"新强联","300851":"交大思诺","300852":"四会富仕","300853":"申昊科技","300854":"中兰环保","300855":"图南股份","300856":"科思股份","300857":"协创数据","300858":"科拓生物","300859":"西域旅游","300860":"锋尚文化","300861":"美畅股份","300862":"蓝盾光电","300863":"卡倍亿","300864":"南大环境","300865":"大宏立","300866":"安克创新","300867":"圣元环保","300868":"杰美特","300869":"康泰医学","300870":"欧陆通","300871":"回盛生物","300872":"天阳科技","300873":"海晨股份","300875":"捷强装备","300876":"蒙泰高新","300877":"金春股份","300878":"维康药业","300879":"大叶股份","300880":"迦南智能","300881":"盛德鑫泰","300882":"万胜智能","300883":"龙利得","300884":"狄耐克","300885":"海昌新材","300886":"华业香料","300887":"谱尼测试","300888":"稳健医疗","300889":"爱克股份","300890":"翔丰华","300891":"惠云钛业","300892":"品渥食品","300893":"松原安全","300894":"火星人","300895":"铜牛信息","300896":"爱美客","300897":"山科智能","300898":"熊猫乳品","300899":"上海凯鑫","300900":"广联航空","300901":"中胤科技","300902":"国安达","300903":"科翔股份","300904":"威力传动","300905":"宝丽迪","300906":"日月明","300907":"康平科技","300908":"仲景食品","300909":"汇创达","300910":"瑞丰新材","300911":"亿田智能","300912":"凯龙高科","300913":"兆龙互连","300915":"海融科技","300916":"朗特智能","300917":"特发服务","300918":"南山智尚","300919":"中伟新材","300920":"润阳科技","300921":"南凌科技","300922":"天秦装备","300923":"研奥股份","300925":"法本信息","300926":"博俊科技","300927":"江天化学","300928":"华安鑫创","300929":"华骐环保","300930":"屹通新材","300931":"通用电梯","300932":"三友联众","300933":"中辰股份","300935":"盈建科","300936":"中英科技","300937":"药易购","300938":"信测标准","300939":"秋田微","300940":"南极光","300941":"创识科技","300942":"易瑞生物","300943":"春晖智控","300945":"曼卡龙","300946":"恒而达","300947":"德必集团","300948":"冠中生态","300949":"奥雅股份","300950":"德固特","300951":"博硕科技","300952":"恒辉安防","300953":"震裕科技","300955":"嘉亨家化","300956":"英力股份","300957":"贝泰妮","300958":"建工修复","300959":"线上线下","300960":"通业科技","300961":"深水海纳","300962":"中金辐照","300963":"中洲特材","300964":"本川智能","300965":"恒宇信通","300966":"共同药业","300967":"晓鸣股份","300968":"格林精密","300969":"恒帅股份","300970":"华绿生物","300971":"博亚精工","300972":"万辰集团","300973":"立高食品","300975":"商络电子","300976":"达瑞电子","300977":"深圳瑞捷","300978":"东箭科技","300979":"华利集团","300980":"祥源新材","300981":"中红医疗","300982":"苏文电能","300983":"尤安设计","300984":"金沃股份","300985":"致远新能","300986":"志特新材","300987":"川网传媒","300988":"津荣天宇","300989":"蕾奥规划","300990":"同飞股份","300991":"创益通","300992":"泰福泵业","300993":"玉马科技","300994":"久祺股份","300995":"奇德新材","300996":"普联软件","300997":"欢乐家","300998":"宁波方正","300999":"金龙鱼","301000":"肇民科技","301001":"凯淳股份","301002":"崧盛股份","301003":"江苏博云","301004":"嘉益股份","301005":"超捷股份","301006":"迈拓股份","301007":"德迈仕","301008":"宏昌科技","301009":"可靠股份","301010":"晶雪节能","301011":"华立科技","301012":"扬电科技","301013":"利和兴","301015":"百洋制药","301016":"雷尔伟","301017":"漱玉平民","301018":"申菱环境","301019":"宁波色母","301020":"密封科技","301021":"英诺激光","301022":"海泰科","301023":"奕帆传动","301024":"霍普股份","301025":"读客文化","301026":"浩通科技","301027":"华蓝集团","301028":"鼎熔岩","301029":"怡合达","301030":"*ST仕净","301031":"中熔电气","301032":"新柴股份","301033":"迈普医学","301035":"润丰股份","301036":"双乐股份","301037":"保立佳","301038":"深水规院","301039":"中集车辆","301040":"中环海陆","301041":"金百泽","301042":"安联锐视","301043":"绿岛风","301045":"天禄科技","301046":"能辉科技","301047":"义翘神州","301048":"金鹰重工","301049":"超越科技","301050":"雷电微力","301051":"信濠光电","301052":"果麦文化","301053":"远信工业","301055":"张小泉","301056":"森赫股份","301057":"汇隆新材","301058":"中粮科工","301059":"金三江","301060":"兰卫医学","301061":"匠心家居","301062":"上海艾录","301063":"海锅股份","301065":"本立科技","301066":"万事利","301067":"显盈科技","301068":"大地海洋","301069":"凯盛新材","301070":"开勒股份","301071":"力量钻石","301072":"中捷精工","301073":"君亭酒店","301075":"多瑞医药","301076":"新瀚新材","301077":"星华新材","301078":"孩子王","301079":"邵阳液压","301080":"百普赛斯","301081":"严牌股份","301082":"久盛电气","301083":"百胜智能","301085":"亚康股份","301086":"鸿富瀚","301087":"可孚医疗","301088":"戎美股份","301089":"拓新药业","301090":"华润材料","301091":"深城交","301092":"争光股份","301093":"华兰股份","301095":"广立微","301096":"百诚医药","301097":"天益医疗","301098":"金埔园林","301099":"雅创电子","301100":"风光股份","301101":"明月镜片","301102":"兆讯传媒","301103":"何氏眼科","301105":"鸿铭股份","301106":"骏成科技","301107":"瑜欣电子","301108":"洁雅股份","301109":"军信股份","301110":"青木科技","301111":"粤万年青","301112":"信邦智能","301113":"雅艺科技","301115":"联检科技","301116":"益客食品","301117":"ST佳缘","301118":"恒光股份","301119":"正强股份","301120":"新特电气","301121":"紫建电子","301122":"采纳股份","301123":"奕东电子","301125":"腾亚精工","301126":"达嘉维康","301127":"武汉天源","301128":"强瑞技术","301129":"瑞纳智能","301130":"西点药业","301131":"聚赛龙","301132":"满坤科技","301133":"金钟股份","301135":"瑞德智能","301136":"招标股份","301137":"哈焊华通","301138":"华研精机","301139":"元道退","301141":"中科磁业","301148":"嘉戎技术","301149":"隆华新材","301150":"中一科技","301151":"冠龙节能","301152":"天力锂能","301153":"中科江南","301155":"海力风电","301156":"美农生物","301157":"华塑科技","301158":"德石股份","301159":"三维天地","301160":"翔楼新材","301161":"唯万密封","301162":"国能日新","301163":"宏德股份","301165":"锐捷网络","301166":"优宁维","301167":"建研设计","301168":"通灵股份","301169":"零点有数","301170":"锡南科技","301171":"易点天下","301172":"君逸数码","301173":"毓恬冠佳","301175":"中科环保","301176":"逸豪新材","301177":"迪阿股份","301178":"天亿马","301179":"泽宇智能","301180":"万祥科技","301181":"标榜股份","301182":"凯旺科技","301183":"东田微","301185":"鸥玛软件","301186":"超达装备","301187":"欧圣电气","301188":"力诺药包","301189":"奥尼电子","301190":"善水科技","301191":"菲菱科思","301192":"泰祥股份","301193":"家联科技","301195":"北路智控","301196":"唯科科技","301197":"工大科雅","301198":"喜悦智行","301199":"迈赫股份","301200":"大族数控","301201":"诚达药业","301202":"朗威股份","301203":"国泰环保","301205":"联特科技","301206":"三元生物","301207":"华兰疫苗","301208":"中亦科技","301209":"联合化学","301210":"金杨精密","301211":"亨迪药业","301212":"联盛化学","301213":"观想科技","301215":"中汽股份","301216":"万凯新材","301217":"铜冠铜箔","301218":"华是科技","301219":"腾远钴业","301220":"亚香股份","301221":"光庭信息","301222":"浙江恒威","301223":"中荣股份","301225":"恒勃股份","301226":"祥明智能","301227":"森鹰窗业","301228":"实朴检测","301229":"纽泰格","301230":"泓博医药","301231":"荣信文化","301232":"飞沃科技","301233":"盛帮股份","301234":"五洲医疗","301235":"华康洁净","301236":"软通动力","301237":"和顺科技","301238":"瑞泰新材","301239":"普瑞眼科","301246":"宏源药业","301248":"杰创智能","301251":"威尔高","301252":"同星科技","301255":"通力科技","301256":"华融化学","301257":"普蕊斯","301258":"富士莱","301259":"艾布鲁","301260":"格力博","301261":"恒工精密","301262":"海看股份","301263":"泰恩康","301265":"华新科技","301266":"宇邦新材","301267":"华厦眼科","301268":"铭利达","301269":"华大九天","301270":"汉仪股份","301272":"英华特","301273":"瑞晨环保","301275":"汉朔科技","301276":"嘉曼服饰","301277":"新天地","301278":"快可电子","301279":"金道科技","301280":"珠城科技","301281":"科源制药","301282":"金禄电子","301283":"聚胶股份","301285":"鸿日达","301286":"侨源股份","301287":"康力源","301288":"清研环境","301289":"国缆检测","301290":"东星医疗","301291":"明阳电气","301292":"海科新源","301293":"三博脑科","301295":"美硕科技","301296":"新巨丰","301297":"富乐德","301298":"东利机械","301299":"卓创资讯","301300":"远翔新材","301301":"川宁生物","301302":"华如科技","301303":"真兰仪表","301305":"朗坤科技","301306":"西测测试","301307":"美利信","301308":"江波龙","301309":"万得凯","301310":"鑫宏业","301311":"昆船智能","301312":"智立方","301313":"凡拓数创","301314":"科瑞思","301315":"威士顿","301316":"慧博云通","301317":"鑫磊股份","301318":"维海德","301319":"唯特偶","301320":"豪江智能","301321":"翰博高新","301322":"绿通科技","301323":"新莱福","301325":"曼恩斯特","301326":"捷邦科技","301327":"华宝新能","301328":"维峰电子","301329":"信音电子","301330":"熵基科技","301331":"恩威医药","301332":"德尔玛","301333":"诺思格","301335":"天元宠物","301336":"趣睡科技","301337":"亚华电子","301338":"凯格精机","301339":"苏交数智","301345":"涛涛车业","301348":"蓝箭电子","301349":"信德新材","301353":"普莱得","301355":"南王科技","301356":"天振股份","301357":"北方长龙","301358":"湖南裕能","301359":"东南电子","301360":"荣旗科技","301361":"众智科技","301362":"民爆光电","301363":"美好医疗","301365":"矩阵股份","301366":"一博科技","301367":"瑞迈特","301368":"丰立智能","301369":"联动科技","301370":"国科恒泰","301371":"敷尔佳","301372":"科净源","301373":"凌玮科技","301376":"致欧科技","301377":"鼎泰高科","301378":"通达海","301379":"天山电子","301380":"挖金客","301381":"赛维时代","301382":"蜂助手","301383":"天键股份","301386":"未来电器","301387":"光大同创","301388":"欣灵电气","301389":"隆扬电子","301390":"经纬股份","301391":"卡莱特","301392":"汇成真空","301393":"昊帆生物","301395":"仁信新材","301396":"宏景科技","301397":"溯联股份","301398":"星源卓镁","301399":"英特科技","301408":"华人健康","301413":"安培龙","301418":"协昌科技","301419":"阿莱德","301421":"波长光电","301428":"世纪恒通","301429":"森泰股份","301439":"泓淋电力","301446":"福事特","301448":"开创电气","301449":"天溯计量","301456":"盘古智能","301458":"钧崴电子","301459":"丰茂股份","301468":"博盈特焊","301469":"恒达新材","301479":"弘景光电","301486":"致尚科技","301487":"盟固利","301488":"豪恩汽电","301489":"思泉新材","301491":"汉桑科技","301498":"乖宝宠物","301499":"维科精密","301500":"飞南资源","301501":"恒鑫生活","301502":"华阳智能","301503":"智迪科技","301505":"苏州规划","301507":"民生健康","301508":"中机认检","301509":"金凯生科","301510":"固高科技","301511":"德福科技","301512":"智信精密","301513":"尚水智能","301515":"港通医疗","301516":"中远通","301517":"陕西华达","301518":"长华化学","301519":"舜禹股份","301520":"万邦医药","301522":"上大股份","301525":"儒竞科技","301526":"国际复材","301528":"多浦乐","301529":"福赛科技","301531":"春光集团","301533":"威马农机","301535":"浙江华远","301536":"星宸科技","301538":"骏鼎达","301539":"宏鑫科技","301548":"崇德科技","301550":"斯菱智驱","301551":"无线传媒","301552":"科力装备","301555":"惠柏新材","301556":"托普云农","301557":"常友科技","301558":"三态股份","301559":"中集环科","301560":"众捷股份","301563":"云汉芯城","301565":"中仑新材","301566":"达利凯普","301567":"贝隆精密","301568":"思泰克","301569":"联亚药业","301571":"国科天成","301575":"艾芬达","301577":"美信科技","301578":"辰奕智能","301580":"爱迪特","301581":"黄山谷捷","301583":"托伦斯","301584":"建发致新","301585":"蓝宇股份","301586":"佳力奇","301587":"中瑞股份","301588":"美新科技","301589":"诺瓦星云","301590":"优优绿能","301591":"肯特股份","301592":"六九一二","301595":"太力科技","301596":"瑞迪智驱","301598":"博科测试","301599":"理奇智能","301600":"慧翰股份","301601":"惠通科技","301602":"超研股份","301603":"乔锋智能","301606":"绿联科技","301607":"富特科技","301608":"博实结","301609":"山大电力","301611":"珂玛科技","301613":"新铝时代","301616":"浙江华业","301617":"博苑新材","301618":"长联科技","301622":"英思特","301626":"苏州天脉","301628":"强达电路","301629":"矽电股份","301630":"同宇新材","301631":"壹连科技","301632":"广东建科","301633":"港迪技术","301636":"泽润新能","301638":"南网数字","301655":"绿控传动","301656":"联合动力","301658":"首航新能","301660":"粤芯半导体","301662":"宏工科技","301665":"泰禾股份","301666":"大普微","301667":"纳百川","301668":"昊创瑞通","301669":"高特电子","301677":"欣兴工具","301678":"新恒汇","301680":"固德电材","301682":"宏明电子","301683":"慧谷新材","301686":"中塑股份","301687":"新广益","301688":"格林生物","301689":"电科思仪","301696":"三瑞智能","301697":"贝特利","301699":"洛轴股份","301707":"展芯股份","301716":"鸿富诚","301717":"超纯应材","301718":"通则康威","302132":"中航成飞","600000":"浦发银行","600004":"白云机场","600006":"东风股份","600007":"中国国贸","600008":"首创环保","600009":"上海机场","600010":"包钢股份","600011":"华能国际","600012":"皖通高速","600015":"华夏银行","600016":"民生银行","600017":"日照港","600018":"上港集团","600019":"宝钢股份","600020":"中原高速","600021":"上海电力","600022":"山东钢铁","600023":"浙能电力","600025":"华能水电","600026":"中远海能","600027":"华电国际","600028":"中国石化","600029":"南方航空","600030":"中信证券","600031":"三一重工","600032":"浙江新能","600033":"福建高速","600035":"楚天高速","600036":"招商银行","600037":"歌华有线","600038":"中直股份","600039":"四川路桥","600048":"保利发展","600050":"中国联通","600051":"宁波联合","600052":"东望时代","600053":"*ST九鼎","600054":"黄山旅游","600055":"万东医疗","600056":"中国医药","600057":"厦门象屿","600058":"五矿发展","600059":"古越龙山","600060":"海信视像","600061":"国投资本","600062":"华润双鹤","600063":"皖维高新","600064":"南京高科","600066":"宇通客车","600067":"冠城新材","600070":"*ST富润","600071":"凤凰光学","600072":"中船科技","600073":"光明肉业","600075":"新疆天业","600076":"康欣新材","600078":"澄星股份","600079":"ST人福","600080":"ST金花","600081":"东风科技","600082":"ST海泰","600083":"*ST博信","600084":"*ST尼雅","600085":"同仁堂","600088":"中视传媒","600089":"特变电工","600094":"大名城","600095":"湘财股份","600096":"云天化","600097":"开创国际","600098":"广州发展","600099":"林海股份","600100":"同方股份","600101":"明星电力","600103":"青山纸业","600104":"上汽集团","600105":"永鼎股份","600106":"重庆路桥","600107":"*ST尔雅","600108":"亚盛集团","600109":"国金证券","600110":"诺德股份","600111":"北方稀土","600112":"*ST天成","600113":"浙江东日","600114":"东睦股份","600115":"中国东航","600116":"三峡水利","600117":"西宁特钢","600118":"中国卫星","600119":"*ST长投","600120":"浙江东方","600121":"郑州煤电","600123":"兰花科创","600125":"铁龙物流","600126":"杭钢股份","600127":"金健米业","600128":"苏豪弘业","600129":"太极集团","600130":"波导股份","600131":"国网信通","600132":"重庆啤酒","600133":"东湖高新","600135":"乐凯胶片","600136":"ST明诚","600137":"浪莎股份","600138":"中青旅","600141":"兴发集团","600143":"金发科技","600148":"长春一东","600149":"廊坊发展","600150":"中国船舶","600151":"航天机电","600152":"维科技术","600153":"建发股份","600155":"华创云信","600156":"华升股份","600157":"永泰能源","600158":"中体产业","600159":"大龙地产","600160":"巨化股份","600161":"天坛生物","600162":"香江控股","600163":"中闽能源","600165":"宁科生物","600166":"福田汽车","600167":"联美控股","600168":"武汉控股","600169":"ST太重","600170":"上海建工","600171":"上海贝岭","600172":"黄河旋风","600173":"卧龙新能","600176":"中国巨石","600177":"雅戈尔","600178":"东安动力","600179":"安通控股","600180":"*ST瑞茂","600182":"S佳通","600183":"生益科技","600184":"光电股份","600185":"珠免集团","600186":"莲花控股","600187":"*ST国中","600188":"兖矿能源","600189":"泉阳泉","600190":"退市锦港","600191":"华资实业","600192":"长城电工","600193":"退市创兴","600195":"中牧股份","600196":"复星医药","600197":"伊力特","600198":"大唐电信","600199":"金种子酒","600200":"退市苏吴","600201":"生物股份","600202":"哈空调","600203":"福日电子","600206":"有研新材","600207":"安彩高科","600208":"衢州发展","600210":"紫江企业","600211":"西藏药业","600212":"绿能慧充","600213":"*ST亚星","600215":"派斯林","600216":"浙江医药","600217":"中再资环","600218":"全柴动力","600219":"南山铝业","600220":"ST阳光","600221":"海航控股","600222":"太龙药业","600223":"福瑞达","600225":"退市卓朗","600226":"亨通股份","600227":"赤天化","600228":"返利科技","600229":"城市传媒","600230":"沧州大化","600231":"凌钢股份","600232":"金鹰股份","600233":"圆通速递","600234":"科新发展","600235":"民丰特纸","600236":"桂冠电力","600237":"铜峰电子","600238":"ST椰岛","600239":"ST云城","600241":"时代万恒","600243":"*ST海华","600246":"万通发展","600248":"陕建股份","600249":"两面针","600250":"南京商旅","600251":"新疆冠农","600252":"中恒集团","600255":"鑫科材料","600256":"广汇能源","600257":"大湖股份","600258":"首旅酒店","600259":"中稀有色","600261":"阳光照明","600262":"北方股份","600265":"*ST景谷","600266":"城建发展","600267":"海正药业","600268":"国电南自","600269":"赣粤高速","600271":"航天信息","600272":"开开实业","600273":"嘉化能源","600276":"恒瑞医药","600277":"ST亿利","600278":"东方创业","600279":"重庆港","600280":"中央商场","600281":"华阳新材","600282":"南钢股份","600283":"钱江水利","600284":"浦东建设","600285":"羚锐制药","600287":"苏豪时尚","600288":"大恒科技","600289":"ST信通","600292":"电投水电","600293":"三峡新材","600295":"鄂尔多斯","600297":"广汇汽车","600298":"安琪酵母","600299":"安迪苏","600300":"维维股份","600301":"华锡有色","600302":"ST标准","600303":"曙光股份","600305":"恒顺醋业","600306":"退市商城","600307":"酒钢宏兴","600308":"华泰股份","600309":"万华化学","600310":"广西能源","600312":"平高电气","600313":"农发种业","600315":"上海家化","600316":"洪都航空","600318":"新力金融","600319":"亚星化学","600320":"振华重工","600321":"正源股份","600322":"津投城开","600323":"瀚蓝环境","600325":"华发股份","600326":"西藏天路","600327":"大东方","600328":"中盐化工","600329":"达仁堂","600330":"天通股份","600331":"宏达股份","600332":"白云山","600333":"长春燃气","600335":"国机汽车","600336":"澳柯玛","600337":"ST美克","600338":"西藏珠峰","600339":"中油工程","600340":"*ST华幸","600343":"航天动力","600345":"长江通信","600346":"恒力石化","600348":"华阳股份","600350":"山东高速","600351":"亚宝药业","600352":"浙江龙盛","600353":"旭光电子","600354":"敦煌种业","600355":"*ST精伦","600356":"恒丰纸业","600358":"国旅联合","600359":"新农开发","600360":"华微电子","600361":"创新新材","600362":"江西铜业","600363":"ST联光","600365":"ST通葡","600366":"宁波韵升","600367":"红星发展","600368":"五洲交通","600369":"西南证券","600370":"*ST三房","600371":"万向德农","600372":"中航机载","600373":"中文传媒","600375":"汉马科技","600376":"首开股份","600377":"宁沪高速","600378":"昊华科技","600379":"宝光股份","600380":"健康元","600381":"*ST春天","600382":"广东明珠","600383":"金地集团","600386":"北巴传媒","600387":"退市海越","600388":"紫金龙净","600389":"江山股份","600390":"五矿资本","600391":"航发科技","600392":"盛和资源","600395":"盘江股份","600396":"华电辽能","600397":"江钨装备","600398":"海澜之家","600399":"抚顺特钢","600400":"红豆股份","600403":"大有能源","600405":"动力源","600406":"国电南瑞","600408":"安泰集团","600409":"三友化工","600410":"华胜天成","600415":"小商品城","600416":"湘电股份","600418":"江淮汽车","600419":"天润乳业","600420":"国药现代","600421":"退市华嵘","600422":"昆药集团","600423":"*ST柳化","600425":"青松建化","600426":"华鲁恒升","600428":"中远海特","600429":"三元股份","600433":"冠豪高新","600435":"北方导航","600436":"片仔癀","600438":"通威股份","600439":"ST瑞贝卡","600444":"国机通用","600446":"金证股份","600448":"华纺股份","600449":"宁夏建材","600452":"涪陵电力","600455":"博通股份","600456":"宝钛股份","600458":"时代新材","600459":"贵研铂业","600460":"士兰微","600461":"洪城环境","600462":"退市九有","600463":"空港股份","600467":"好当家","600468":"百利电气","600469":"风神股份","600470":"六国化工","600475":"华光环能","600476":"*ST湘邮","600477":"杭萧钢构","600478":"科力远","600479":"千金药业","600480":"凌云股份","600481":"双良节能","600482":"中国动力","600483":"福能股份","600486":"扬农化工","600487":"亨通光电","600488":"津药药业","600489":"中金黄金","600490":"鹏欣资源","600491":"ST龙元","600493":"凤竹纺织","600495":"晋西车轴","600496":"精工钢构","600497":"驰宏锌锗","600498":"烽火通信","600499":"科达制造","600500":"中化国际","600501":"航天晨光","600502":"安徽建工","600503":"华丽家族","600505":"西昌电力","600506":"统一股份","600507":"方大特钢","600508":"上海能源","600509":"天富能源","600510":"黑牡丹","600511":"国药股份","600512":"腾达建设","600513":"联环药业","600515":"海南机场","600516":"方大炭素","600517":"国网英大","600518":"康美药业","600519":"贵州茅台","600520":"三佳科技","600521":"华海药业","600522":"中天科技","600523":"贵航股份","600525":"长园集团","600526":"菲达环保","600527":"江南高纤","600528":"中铁工业","600529":"山东药玻","600530":"ST交昂","600531":"豫光金铅","600533":"栖霞建设","600535":"天士力","600536":"中国软件","600537":"*ST亿晶","600538":"国发股份","600539":"狮头股份","600540":"新赛股份","600543":"*ST莫高","600545":"卓郎智能","600546":"山煤国际","600547":"山东黄金","600548":"深高速","600549":"厦门钨业","600550":"保变电气","600551":"时代出版","600552":"凯盛科技","600556":"天下秀","600557":"康缘药业","600558":"大西洋","600559":"老白干酒","600560":"金自天正","600561":"江西长运","600562":"国睿科技","600563":"法拉电子","600565":"ST迪马","600566":"济川药业","600567":"山鹰国际","600568":"ST中珠","600569":"安阳钢铁","600570":"恒生电子","600571":"信雅达","600572":"康恩贝","600573":"惠泉啤酒","600575":"淮河能源","600576":"祥源文旅","600577":"精达股份","600578":"京能电力","600579":"中化装备","600580":"卧龙电驱","600581":"*ST八钢","600582":"天地科技","600583":"海油工程","600584":"长电科技","600585":"海螺水泥","600586":"金晶科技","600587":"新华医疗","600588":"用友网络","600589":"大位科技","600590":"泰豪科技","600592":"龙溪股份","600593":"大连圣亚","600594":"益佰制药","600595":"中孚实业","600596":"新安股份","600597":"光明乳业","600598":"北大荒","600599":"退市熊猫","600600":"青岛啤酒","600601":"方正科技","600602":"云赛智联","600603":"广汇物流","600604":"市北高新","600605":"汇通能源","600606":"绿地控股","600608":"退市沪科","600609":"金杯汽车","600610":"中毅达","600611":"大众交通","600612":"老凤祥","600613":"神奇制药","600615":"鑫源智造","600616":"金枫酒业","600617":"国新能源","600618":"氯碱化工","600619":"海立股份","600620":"天宸股份","600621":"华鑫股份","600622":"光大嘉宝","600623":"华谊集团","600624":"ST复华","600626":"申达股份","600628":"新世界","600629":"华建集团","600630":"龙头股份","600633":"浙数文化","600635":"大众公用","600636":"退市国化","600637":"东方明珠","600638":"新黄浦","600639":"浦东金桥","600640":"国脉文化","600641":"先导基电","600642":"申能股份","600643":"爱建集团","600644":"乐山电力","600645":"中源协和","600647":"退市同达","600648":"外高桥","600649":"城投控股","600650":"锦江在线","600651":"飞乐音响","600653":"申华控股","600654":"中安科","600655":"豫园股份","600657":"信达地产","600658":"电子城","600660":"福耀玻璃","600661":"昂立教育","600662":"外服控股","600663":"陆家嘴","600664":"哈药股份","600665":"天地源","600666":"奥瑞德","600667":"太极实业","600668":"尖峰集团","600671":"天目药业","600673":"东阳光","600674":"川投能源","600675":"中华企业","600676":"久事动娱","600678":"ST金顶","600679":"上海凤凰","600681":"百川能源","600682":"南京新百","600683":"京投发展","600684":"珠江股份","600685":"中船防务","600686":"金龙汽车","600688":"上海石化","600689":"上海三毛","600690":"海尔智家","600691":"潞化科技","600692":"亚通股份","600693":"东百集团","600694":"大商股份","600696":"退市岩石","600697":"欧亚集团","600698":"湖南天雁","600699":"均胜电子","600702":"舍得酒业","600703":"三安光电","600704":"物产中大","600705":"中航产融","600706":"曲江文旅","600707":"彩虹股份","600708":"光明地产","600710":"苏美达","600711":"盛屯矿业","600712":"南宁百货","600713":"南京医药","600714":"金瑞矿业","600715":"文投控股","600716":"凤凰股份","600717":"天津港","600718":"东软集团","600719":"大连热电","600720":"中交设计","600721":"百花医药","600722":"金牛化工","600724":"宁波富达","600725":"云维股份","600726":"华电能源","600727":"鲁北化工","600728":"佳都科技","600729":"重百集团","600730":"*ST高科","600731":"湖南海利","600732":"爱旭股份","600733":"北汽蓝谷","600734":"*ST实达","600735":"ST新华锦","600736":"苏州高新","600737":"中粮糖业","600738":"丽尚国潮","600739":"辽宁成大","600740":"山西焦化","600741":"华域汽车","600742":"富维股份","600743":"华远控股","600744":"华银电力","600745":"*ST闻泰","600746":"江苏索普","600748":"上实发展","600749":"西藏旅游","600750":"华润江中","600751":"海航科技","600753":"ST海钦","600754":"锦江酒店","600755":"厦门国贸","600756":"浪潮软件","600757":"长江传媒","600758":"辽宁能源","600759":"ST洲际","600760":"中航沈飞","600761":"安徽合力","600763":"通策医疗","600764":"中国海防","600765":"中航重机","600766":"退市园城","600768":"富邦新材","600769":"祥龙电业","600770":"综艺股份","600771":"广誉远","600773":"西藏城投","600774":"汉商集团","600775":"南京熊猫","600776":"东方通信","600777":"新潮能源","600778":"友好集团","600779":"水井坊","600780":"通宝能源","600782":"新钢股份","600783":"鲁信创投","600784":"鲁银投资","600785":"新华百货","600787":"中储股份","600789":"鲁抗医药","600790":"轻纺城","600791":"京能置业","600792":"云煤能源","600793":"宜宾纸业","600794":"保税科技","600795":"国电电力","600796":"钱江生化","600797":"浙大网新","600798":"宁波海运","600800":"渤海化学","600801":"华新建材","600802":"福建水泥","600803":"新奥股份","600804":"退市鹏博","600805":"悦达投资","600807":"济高发展","600808":"马钢股份","600809":"山西汾酒","600810":"神马股份","600811":"*ST东方","600812":"华北制药","600814":"杭州解百","600815":"厦工股份","600816":"建元信托","600817":"宇通重工","600818":"ST中路","600819":"耀皮玻璃","600820":"隧道股份","600821":"金开新能","600822":"上海物贸","600823":"*ST世茂","600824":"益民集团","600825":"新华传媒","600826":"兰生股份","600827":"百联股份","600828":"茂业商业","600829":"人民同泰","600830":"香溢融通","600831":"广电网络","600833":"第一医药","600834":"申通地铁","600835":"上海机电","600836":"*ST易连","600837":"海通证券","600838":"上海九百","600839":"四川长虹","600841":"动力新科","600843":"上工申贝","600844":"金煤科技","600845":"宝信软件","600846":"同济科技","600847":"万里股份","600848":"上海临港","600850":"电科数字","600851":"海欣股份","600853":"龙建股份","600854":"春兰股份","600855":"航天长峰","600857":"宁波中百","600858":"银座股份","600859":"王府井","600860":"京城股份","600861":"北京人力","600862":"中航高科","600863":"华能蒙电","600864":"哈投股份","600865":"百大集团","600866":"星湖科技","600867":"通化东宝","600868":"梅雁吉祥","600869":"远东股份","600871":"石化油服","600872":"中炬高新","600873":"梅花生物","600874":"创业环保","600875":"东方电气","600876":"凯盛新能","600877":"电科芯片","600879":"航天电子","600880":"博瑞传播","600881":"亚泰集团","600882":"妙可蓝多","600883":"博闻科技","600884":"杉杉股份","600885":"宏发股份","600886":"国投电力","600887":"伊利股份","600888":"新疆众和","600889":"*ST京化","600892":"大晟文化","600893":"航发动力","600894":"广日股份","600895":"张江高科","600897":"厦门空港","600898":"*ST美讯","600900":"长江电力","600901":"江苏金租","600903":"贵州燃气","600905":"三峡能源","600906":"财达证券","600908":"无锡银行","600909":"华安证券","600916":"中国黄金","600917":"重庆燃气","600918":"中泰证券","600919":"江苏银行","600925":"苏能股份","600926":"杭州银行","600927":"永安期货","600928":"西安银行","600929":"雪天盐业","600930":"华电新能","600933":"爱柯迪","600935":"华塑股份","600936":"北投科技","600938":"中国海油","600939":"重庆建工","600941":"中国移动","600955":"维远股份","600956":"新天绿能","600958":"东方证券","600959":"江苏有线","600960":"渤海汽车","600961":"株冶集团","600962":"国投中鲁","600963":"岳阳林纸","600965":"*ST福成","600966":"博汇纸业","600967":"内蒙一机","600968":"海油发展","600969":"郴电国际","600970":"中材国际","600971":"恒源煤电","600973":"宝胜股份","600975":"新五丰","600976":"健民集团","600977":"中国电影","600979":"广安爱众","600980":"北矿科技","600981":"苏豪汇鸿","600982":"宁波能源","600983":"惠而浦","600984":"建设机械","600985":"淮北矿业","600986":"浙文互联","600987":"航民股份","600988":"赤峰黄金","600989":"宝丰能源","600990":"四创电子","600992":"贵绳股份","600993":"马应龙","600995":"南网储能","600996":"贵广网络","600997":"开滦股份","600998":"九州通","600999":"招商证券","601000":"唐山港","601001":"晋控煤业","601002":"晋亿实业","601003":"柳钢股份","601005":"重庆钢铁","601006":"大秦铁路","601007":"金陵饭店","601008":"连云港","601009":"南京银行","601010":"ST文峰","601011":"宝泰隆","601012":"隆基绿能","601015":"陕西黑猫","601016":"节能风电","601018":"宁波港","601019":"山东出版","601020":"华钰矿业","601021":"春秋航空","601022":"宁波远洋","601026":"道生天合","601028":"玉龙股份","601033":"永兴股份","601038":"一拖股份","601058":"赛轮轮胎","601059":"信达证券","601061":"中信金属","601065":"江盐集团","601066":"中信建投","601068":"中铝国际","601069":"西部黄金","601077":"渝农商行","601083":"锦江航运","601086":"国芳集团","601088":"中国神华","601089":"福元医药","601091":"沈鼓集团","601096":"宏盛华源","601098":"中南传媒","601099":"太平洋","601100":"恒立液压","601101":"昊华能源","601106":"中国一重","601107":"四川成渝","601108":"财通证券","601111":"中国国航","601112":"振石股份","601113":"华鼎股份","601116":"三江购物","601117":"中国化学","601118":"海南橡胶","601121":"宝地矿业","601123":"马矿股份","601126":"四方股份","601127":"赛力斯","601128":"常熟银行","601133":"柏诚股份","601136":"首创证券","601137":"博威合金","601138":"工业富联","601139":"深圳燃气","601155":"新城控股","601156":"东航物流","601158":"重庆水务","601162":"天风证券","601163":"三角轮胎","601166":"兴业银行","601168":"西部矿业","601169":"北京银行","601177":"杭齿前进","601179":"中国西电","601186":"中国铁建","601187":"厦门银行","601188":"龙江交通","601198":"东兴证券","601199":"江南水务","601200":"上海环境","601208":"东材科技","601211":"国泰海通","601212":"白银有色","601216":"君正集团","601218":"吉鑫科技","601222":"林洋能源","601225":"陕西煤业","601226":"华电科工","601228":"广州港","601229":"上海银行","601231":"环旭电子","601233":"桐昆股份","601236":"红塔证券","601238":"广汽集团","601279":"英利汽车","601288":"农业银行","601298":"青岛港","601311":"骆驼股份","601318":"中国平安","601319":"中国人保","601326":"秦港股份","601328":"交通银行","601330":"绿色动力","601333":"广深铁路","601336":"新华保险","601339":"百隆东方","601360":"三六零","601366":"利群股份","601368":"绿城水务","601369":"陕鼓动力","601375":"中原证券","601377":"兴业证券","601388":"怡球资源","601390":"中国中铁","601398":"工商银行","601399":"国机重装","601456":"国联民生","601500":"通用股份","601512":"中新集团","601515":"衢州东峰","601518":"吉林高速","601519":"大智慧","601528":"瑞丰银行","601555":"东吴证券","601566":"九牧王","601567":"三星电气","601568":"北元化工","601577":"长沙银行","601579":"会稽山","601588":"北辰实业","601595":"上海电影","601598":"中国外运","601599":"浙文影业","601600":"中国铝业","601601":"中国太保","601606":"长城军工","601607":"上海医药","601608":"中信重工","601609":"金田股份","601611":"中国核建","601615":"明阳智能","601616":"广电电气","601618":"中国中冶","601619":"嘉泽新能","601628":"中国人寿","601633":"长城汽车","601636":"旗滨集团","601658":"邮储银行","601665":"齐鲁银行","601666":"平煤股份","601668":"中国建筑","601669":"中国电建","601677":"明泰铝业","601678":"滨化股份","601686":"友发集团","601688":"华泰证券","601689":"拓普集团","601696":"中银证券","601698":"中国卫通","601699":"潞安环能","601700":"风范股份","601702":"华峰铝业","601717":"中创智领","601718":"ST际华","601727":"上海电气","601728":"中国电信","601766":"中国中车","601777":"千里科技","601778":"晶科科技","601788":"光大证券","601789":"宁波建工","601798":"蓝科高新","601799":"星宇股份","601800":"中国交建","601801":"皖新传媒","601808":"中海油服","601811":"新华文轩","601816":"京沪高铁","601818":"光大银行","601825":"沪农商行","601827":"三峰环境","601828":"美凯龙","601838":"成都银行","601857":"中国石油","601858":"中国科传","601860":"紫金银行","601865":"福莱特","601866":"中远海发","601868":"中国能建","601869":"长飞光纤","601872":"招商轮船","601877":"正泰电器","601878":"浙商证券","601880":"辽港股份","601881":"中国银河","601882":"海天精工","601886":"江河集团","601888":"中国中免","601890":"亚星锚链","601898":"中煤能源","601899":"紫金矿业","601900":"南方传媒","601901":"方正证券","601908":"京运通","601916":"浙商银行","601918":"新集能源","601919":"中远海控","601921":"浙版传媒","601928":"凤凰传媒","601929":"吉视传媒","601933":"永辉超市","601939":"建设银行","601949":"中国出版","601952":"苏垦农发","601956":"东贝集团","601958":"金钼股份","601963":"重庆银行","601965":"中国汽研","601966":"玲珑轮胎","601968":"宝钢包装","601969":"海南矿业","601975":"招商南油","601985":"中国核电","601988":"中国银行","601989":"中国重工","601990":"南京证券","601991":"大唐发电","601992":"金隅集团","601995":"中金公司","601996":"丰林集团","601997":"贵阳银行","601998":"中信银行","601999":"出版传媒","603000":"人民网","603001":"奥康国际","603002":"宏昌电子","603003":"退市龙宇","603004":"鼎龙科技","603005":"晶方科技","603006":"联明股份","603007":"顺景科技","603008":"ST喜临门","603009":"北特科技","603010":"万盛股份","603011":"合锻智能","603012":"创力集团","603013":"亚普股份","603014":"威高血净","603015":"弘讯科技","603016":"新宏泰","603017":"中衡设计","603018":"华设集团","603019":"中科曙光","603020":"爱普股份","603021":"*ST华鹏","603022":"新通联","603023":"威帝股份","603025":"大豪科技","603026":"石大胜华","603027":"千禾味业","603028":"赛福天","603029":"天鹅股份","603030":"全筑股份","603031":"安孚科技","603032":"德新科技","603033":"三维股份","603035":"常熟汽饰","603036":"如通股份","603037":"凯众股份","603038":"华立股份","603039":"泛微网络","603040":"新坐标","603041":"美思德","603042":"华脉科技","603043":"广州酒家","603045":"福达合金","603048":"浙江黎明","603049":"中策橡胶","603050":"科林电气","603051":"鹿山新材","603052":"可川科技","603053":"成都燃气","603055":"台华新材","603056":"德邦股份","603057":"紫燕食品","603058":"永吉股份","603059":"倍加洁","603060":"国检集团","603061":"金海通","603062":"麦加芯彩","603063":"禾望电气","603065":"宿迁联盛","603066":"音飞储存","603067":"振华股份","603068":"博通集成","603069":"海汽集团","603070":"万控智造","603071":"物产环能","603072":"天和磁材","603073":"彩蝶实业","603075":"热威股份","603076":"乐惠国际","603077":"和邦生物","603078":"江化微","603079":"圣达生物","603080":"新疆火炬","603081":"大丰实业","603082":"北自科技","603083":"剑桥科技","603085":"天成自控","603086":"先达股份","603087":"甘李药业","603088":"宁波精达","603089":"正裕工业","603090":"宏盛股份","603091":"众鑫股份","603092":"德力佳","603093":"南华期货","603095":"越剑智能","603096":"新经典","603097":"江苏华辰","603098":"森特股份","603099":"长白山","603100":"川仪股份","603101":"汇嘉时代","603102":"百合股份","603103":"横店影视","603105":"芯能科技","603106":"恒银科技","603107":"上海汽配","603108":"润达医疗","603109":"神驰机电","603110":"东方材料","603111":"康尼机电","603112":"华翔股份","603113":"金能科技","603115":"海星股份","603116":"红蜻蜓","603117":"万林物流","603118":"共进股份","603119":"浙江荣泰","603120":"肯特催化","603121":"华培动力","603122":"合富中国","603123":"翠微股份","603124":"江南新材","603125":"常青科技","603126":"中材节能","603127":"昭衍新药","603128":"华贸物流","603129":"春风动力","603130":"云中马","603131":"上海沪工","603132":"金徽股份","603133":"退市碳元","603135":"中重科技","603136":"天目湖","603137":"恒尚节能","603138":"海量数据","603139":"康惠股份","603150":"万朗磁塑","603151":"邦基科技","603153":"上海建科","603155":"新亚强","603156":"养元饮品","603158":"腾龙股份","603159":"上海亚虹","603160":"汇顶科技","603161":"科华控股","603162":"海通发展","603163":"圣晖集成","603165":"荣晟环保","603166":"福达股份","603167":"渤海轮渡","603168":"莎普爱思","603169":"兰石重装","603170":"宝立食品","603171":"税友股份","603172":"万丰股份","603173":"福斯达","603175":"超颖电子","603176":"汇通集团","603177":"德创环保","603178":"圣龙股份","603179":"新泉股份","603180":"金牌家居","603181":"皇马科技","603182":"嘉华股份","603183":"建研院","603185":"弘元绿能","603186":"华正新材","603187":"海容冷链","603188":"亚邦股份","603189":"*ST网达","603190":"亚通精工","603191":"望变电气","603192":"汇得科技","603193":"润本股份","603194":"中力股份","603195":"公牛集团","603196":"璞源材料","603197":"保隆科技","603198":"迎驾贡酒","603199":"九华旅游","603200":"上海洗霸","603201":"常润股份","603202":"天有为","603203":"快克智能","603205":"健尔康","603206":"嘉环科技","603207":"小方制药","603208":"江山欧派","603209":"兴通股份","603210":"泰鸿万立","603211":"晋拓股份","603212":"赛伍技术","603213":"镇洋发展","603214":"爱婴室","603215":"比依股份","603216":"梦天家居","603217":"元利科技","603218":"日月股份","603219":"富佳股份","603220":"中贝通信","603221":"爱丽家居","603222":"济民健康","603223":"恒通股份","603225":"新凤鸣","603226":"菲林格尔","603227":"雪峰科技","603228":"景旺电子","603229":"奥翔药业","603230":"内蒙新华","603231":"索宝蛋白","603232":"格尔软件","603233":"大参林","603235":"天新药业","603236":"移远通信","603237":"五芳斋","603238":"诺邦股份","603239":"浙江仙通","603248":"锡华科技","603255":"鼎际得","603256":"宏和科技","603257":"中国瑞林","603258":"电魂网络","603259":"药明康德","603260":"合盛硅业","603261":"立航科技","603262":"技源集团","603266":"天龙股份","603267":"鸿远电子","603268":"松发股份","603269":"海鸥股份","603270":"金帝股份","603271":"永杰新材","603272":"*ST联翔","603273":"天元智能","603275":"众辰科技","603276":"恒兴新材","603277":"银都股份","603278":"大业股份","603279":"景津装备","603280":"南方路机","603281":"江瀚新材","603282":"亚光股份","603283":"赛腾股份","603284":"林平发展","603285":"键邦股份","603286":"日盈电子","603288":"海天味业","603289":"泰瑞机器","603290":"斯达半导","603291":"联合水务","603293":"埃泰克","603296":"华勤技术","603297":"永新光学","603298":"杭叉集团","603299":"苏盐井神","603300":"海南华铁","603301":"振德医疗","603303":"得邦照明","603305":"旭升集团","603306":"华懋科技","603307":"扬州金泉","603308":"应流股份","603309":"维力医疗","603310":"巍华新材","603311":"金海高科","603312":"西典新能","603313":"梦百合","603315":"福鞍股份","603316":"诚邦股份","603317":"天味食品","603318":"水发燃气","603319":"美湖股份","603320":"迪贝电气","603321":"梅轮电梯","603322":"超讯科技","603323":"苏农银行","603324":"盛剑科技","603325":"博隆技术","603326":"我乐家居","603327":"福蓉科技","603328":"依顿电子","603329":"上海雅仕","603330":"天洋新材","603331":"百达精工","603332":"苏州龙杰","603333":"福华尚纬","603334":"丰倍生物","603335":"迪生力","603336":"宏辉果蔬","603337":"杰克科技","603338":"浙江鼎力","603339":"四方科技","603341":"龙旗科技","603344":"星德胜","603345":"安井食品","603348":"文灿股份","603350":"安乃达","603351":"威尔药业","603352":"至信股份","603353":"和顺石油","603355":"莱克电气","603356":"华菱精工","603357":"设计总院","603358":"华达科技","603359":"*ST东珠","603360":"百傲化学","603363":"傲农生物","603365":"水星家纺","603366":"日出东方","603367":"辰欣药业","603368":"柳药集团","603369":"今世缘","603370":"华新精科","603373":"安邦护卫","603375":"盛景微","603376":"大明电子","603377":"ST东时","603378":"*ST亚士","603379":"三美股份","603380":"易德龙","603381":"永臻股份","603382":"海阳科技","603383":"顶点软件","603385":"惠达卫浴","603386":"骏亚科技","603387":"基蛋生物","603388":"*ST元成","603389":"亚振家居","603390":"通达电气","603391":"力聚热能","603392":"万泰生物","603393":"新天然气","603395":"红四方","603396":"金辰股份","603398":"*ST沐邦","603399":"永杉锂业","603400":"华之杰","603402":"陕西旅游","603406":"天富龙","603407":"长裕集团","603408":"建霖家居","603409":"汇通控股","603416":"信捷电气","603418":"友升股份","603421":"鼎信通讯","603429":"*ST集友","603435":"嘉德利","603439":"三力制药","603444":"吉比特","603448":"天博智能","603456":"九洲药业","603458":"勘设股份","603459":"红板科技","603466":"风语筑","603468":"津富士达","603477":"巨星农牧","603486":"科沃斯","603488":"展鹏科技","603489":"八方股份","603496":"恒为科技","603499":"翔港科技","603500":"祥和实业","603501":"豪威集团","603505":"金石资源","603506":"南都物业","603507":"振江股份","603508":"思维列控","603511":"爱慕股份","603515":"欧普照明","603516":"淳中科技","603517":"绝味食品","603518":"锦泓集团","603519":"立霸股份","603520":"司太立","603527":"众源新材","603528":"多伦科技","603529":"爱玛科技","603530":"神马电力","603533":"掌阅科技","603535":"嘉诚国际","603536":"惠发食品","603538":"美诺华","603551":"奥普科技","603555":"ST贵人","603556":"海兴电力","603557":"*ST起步","603558":"健盛集团","603559":"中通国脉","603565":"中谷物流","603566":"普莱柯","603567":"珍宝岛","603568":"伟明环保","603569":"长久物流","603577":"汇金通","603578":"三星新材","603579":"荣泰健康","603580":"艾艾精工","603583":"捷昌驱动","603585":"苏利股份","603586":"金麒麟","603587":"地素时尚","603588":"高能时代","603589":"口子窖","603590":"康辰药业","603595":"ST东尼","603596":"伯特利","603598":"引力传媒","603599":"广信股份","603600":"永艺股份","603601":"再升科技","603602":"纵横通信","603603":"退市博天","603605":"珀莱雅","603606":"东方电缆","603607":"京华激光","603608":"天创股份","603609":"禾丰股份","603610":"麒盛科技","603611":"诺力股份","603612":"索通发展","603613":"国联股份","603615":"茶花股份","603616":"韩建河山","603617":"君禾股份","603618":"杭电股份","603619":"中曼石油","603626":"科森科技","603628":"清源股份","603629":"利通电子","603630":"拉芳家化","603633":"徕木股份","603636":"南威软件","603637":"镇海股份","603638":"艾迪精密","603639":"海利尔","603648":"畅联股份","603650":"彤程新材","603655":"朗博科技","603656":"泰禾智能","603657":"春光科技","603658":"安图生物","603659":"璞泰来","603660":"苏州科达","603661":"恒林股份","603662":"柯力传感","603663":"三祥新材","603665":"康隆达","603666":"亿嘉和","603667":"五洲新春","603668":"天马科技","603669":"灵康药业","603676":"卫信康","603677":"奇精机械","603678":"火炬电子","603679":"华体科技","603680":"今创集团","603681":"永冠新材","603682":"锦和商管","603683":"晶华新材","603685":"晨丰科技","603686":"福龙马","603687":"大胜达","603688":"石英股份","603689":"皖天然气","603690":"至纯科技","603693":"江苏新能","603696":"安记食品","603697":"有友食品","603698":"航天工程","603699":"纽威股份","603700":"宁水集团","603701":"德宏股份","603703":"盛洋科技","603706":"东方环宇","603707":"健友股份","603708":"家家悦","603709":"中源家居","603711":"香飘飘","603712":"七一二","603713":"密尔克卫","603716":"塞力医疗","603717":"天域生物","603718":"*ST海利","603719":"良品铺子","603721":"中广天择","603722":"阿科力","603725":"天安新材","603726":"朗迪集团","603727":"博迈科","603728":"鸣志电器","603729":"ST龙韵","603730":"岱美股份","603733":"仙鹤股份","603737":"三棵树","603738":"泰晶科技","603739":"蔚蓝生物","603755":"日辰股份","603757":"大元泵业","603758":"秦安股份","603759":"海天股份","603766":"隆鑫通用","603767":"中马传动","603768":"常青股份","603773":"沃格光电","603776":"永安行","603777":"来伊份","603778":"国晟科技","603779":"威龙股份","603786":"科博达","603787":"新日股份","603788":"宁波高发","603789":"ST星农","603790":"雅运股份","603797":"联泰环保","603798":"康普顿","603799":"华友钴业","603800":"洪田股份","603801":"志邦家居","603803":"瑞斯康达","603806":"福斯特","603808":"歌力思","603809":"豪能股份","603810":"丰山集团","603811":"诚意药业","603813":"原尚股份","603815":"交建股份","603816":"顾家家居","603817":"海峡环保","603818":"曲美家居","603819":"神力股份","603822":"ST嘉澳","603823":"百合花","603825":"ST华扬","603826":"坤彩科技","603828":"*ST利达","603829":"洛凯股份","603833":"欧派家居","603836":"海程邦达","603838":"四通股份","603839":"安正时尚","603843":"*ST正平","603848":"好太太","603855":"华荣股份","603856":"东宏股份","603858":"步长制药","603859":"能科科技","603860":"中公高科","603861":"白云电器","603863":"松炀资源","603866":"桃李面包","603867":"新化股份","603868":"飞科电器","603869":"ST智知","603871":"嘉友国际","603876":"鼎胜新材","603877":"太平鸟","603878":"武进不锈","603879":"永悦科技","603880":"南卫股份","603881":"数据港","603882":"金域医学","603883":"老百姓","603885":"吉祥航空","603886":"元祖股份","603887":"城地香江","603888":"新华网","603889":"新澳股份","603890":"春秋电子","603893":"瑞芯微","603895":"天永智能","603896":"寿仙谷","603897":"长城科技","603898":"好莱客","603899":"晨光股份","603900":"莱绅通灵","603901":"永创智能","603903":"中持股份","603906":"龙蟠科技","603908":"牧高笛","603909":"建发合诚","603912":"佳力图","603915":"国茂股份","603916":"苏博特","603917":"合力科技","603918":"金桥信息","603919":"金徽酒","603920":"世运电路","603922":"ST金鸿顺","603926":"铁流股份","603927":"中科软","603928":"兴业股份","603929":"亚翔集成","603931":"格林达","603933":"睿能科技","603936":"博敏电子","603937":"丽岛新材","603938":"三孚股份","603939":"益丰药房","603948":"建业股份","603949":"雪龙集团","603950":"长源东谷","603955":"大千生态","603956":"威派格","603958":"哈森股份","603959":"ST百利","603960":"克来机电","603963":"*ST大药","603966":"法兰泰克","603967":"中创物流","603968":"醋化股份","603969":"银龙股份","603970":"中农立华","603976":"正川股份","603977":"国泰集团","603978":"深圳新星","603979":"金诚信","603980":"吉华集团","603982":"泉峰汽车","603983":"丸美生物","603985":"恒润股份","603986":"兆易创新","603987":"康德莱","603988":"中电电机","603989":"艾华集团","603990":"麦迪科技","603991":"领先股份","603992":"松霖科技","603993":"洛阳钼业","603995":"甬金股份","603997":"继峰股份","603998":"方盛制药","603999":"读者传媒","605001":"威奥股份","605003":"众望布艺","605005":"合兴股份","605006":"山东玻纤","605007":"五洲特纸","605008":"长鸿高科","605009":"豪悦护理","605011":"杭州热电","605016":"百龙创园","605018":"长华集团","605020":"永和股份","605028":"世茂能源","605033":"美邦股份","605050":"福然德","605055":"迎丰股份","605056":"咸亨国际","605058":"澳弘电子","605060":"联德股份","605066":"天正电气","605068":"明新旭腾","605069":"正和生态","605077":"华康股份","605080":"浙江自然","605081":"退市太和","605086":"龙高股份","605088":"冠盛股份","605089":"味知香","605090":"九丰能源","605098":"行动教育","605099":"共创草坪","605100":"华丰股份","605108":"同庆楼","605111":"新洁能","605116":"奥锐特","605117":"德业股份","605118":"力鼎光电","605122":"四方新材","605123":"派克新材","605128":"上海沿浦","605133":"嵘泰股份","605136":"丽人丽妆","605138":"盛泰集团","605151":"西上海","605155":"西大门","605158":"华达新材","605162":"新中港","605166":"聚合顺","605167":"利柏特","605168":"三人行","605169":"洪通燃气","605177":"东亚药业","605178":"时空科技","605179":"一鸣食品","605180":"华生科技","605183":"确成股份","605186":"健麾信息","605188":"国光连锁","605189":"富春染织","605196":"华通线缆","605198":"安德利","605199":"ST葫芦娃","605208":"永茂泰","605218":"伟时电子","605222":"起帆电缆","605228":"神通科技","605255":"天普股份","605258":"协和电子","605259":"绿田机械","605266":"健之佳","605268":"王力安防","605277":"新亚电子","605286":"同力天启","605287":"德才股份","605288":"凯迪股份","605289":"罗曼股份","605296":"神农集团","605298":"必得科技","605299":"舒华体育","605300":"佳禾食品","605303":"园林股份","605305":"中际联合","605318":"法狮龙","605319":"无锡振华","605333":"沪光股份","605336":"*ST帅电","605337":"李子园","605338":"巴比食品","605339":"南侨食品","605358":"立昂微","605365":"立达信","605366":"宏柏新材","605368":"蓝天燃气","605369":"拱东医疗","605376":"博迁新材","605377":"华旺科技","605378":"野马电池","605388":"均瑶健康","605389":"长龄液压","605398":"新炬网络","605399":"晨光新材","605488":"福莱新材","605499":"东鹏饮料","605500":"森林包装","605507":"国邦医药","605555":"德昌股份","605566":"福莱蒽特","605567":"春雪食品","605577":"龙版传媒","605580":"恒盛能源","605588":"冠石科技","605589":"圣泉集团","605598":"上海港湾","605599":"菜百股份","688001":"华兴源创","688002":"睿创微纳","688003":"天准科技","688004":"博汇科技","688005":"容百科技","688006":"杭可科技","688007":"光峰科技","688008":"澜起科技","688009":"中国通号","688010":"福光股份","688011":"新光光电","688012":"中微公司","688013":"天臣医疗","688015":"交控科技","688016":"心脉医疗","688017":"绿的谐波","688018":"乐鑫科技","688019":"安集科技","688020":"方邦股份","688021":"奥福科技","688022":"ST瀚川","688023":"安恒信息","688025":"杰普特","688026":"洁特生物","688027":"国盾量子","688028":"沃尔德","688029":"南微医学","688030":"山石网科","688031":"星环科技","688032":"禾迈股份","688033":"*ST天宜","688035":"德邦科技","688036":"传音控股","688037":"芯源微","688038":"中科通达","688039":"当虹科技","688041":"海光信息","688045":"必易微","688046":"药康生物","688047":"龙芯中科","688048":"长光华芯","688049":"炬芯科技","688050":"爱博医疗","688051":"佳华科技","688052":"纳芯微","688053":"思科瑞","688055":"龙腾光电","688056":"莱伯泰科","688057":"金达莱","688058":"宝兰德","688059":"华锐精密","688060":"云涌科技","688061":"灿瑞科技","688062":"迈威生物","688063":"派能科技","688065":"凯赛生物","688066":"*ST航图","688067":"爱威科技","688068":"热景生物","688069":"德林海","688070":"纵横股份","688071":"华依科技","688072":"拓荆科技","688073":"毕得医药","688075":"安旭生物","688076":"ST诺泰","688077":"大地熊","688078":"龙软科技","688079":"美迪凯","688080":"映翰通","688081":"兴图新科","688082":"盛美上海","688083":"中望软件","688084":"晶品特装","688085":"三友医疗","688087":"英科再生","688088":"虹软科技","688089":"ST嘉必优","688090":"瑞松科技","688091":"上海谊众","688092":"爱科科技","688093":"世华科技","688095":"福昕软件","688096":"京源环保","688097":"博众精工","688098":"申联生物","688099":"晶晨股份","688100":"威胜信息","688101":"三达膜","688102":"斯瑞新材","688103":"国力电子","688105":"诺唯赞","688106":"金宏气体","688107":"安路科技","688108":"赛诺医疗","688109":"品茗科技","688110":"东芯股份","688111":"金山办公","688112":"鼎阳科技","688113":"联测科技","688114":"华大智造","688115":"思林杰","688116":"天奈科技","688117":"圣诺生物","688118":"普元信息","688119":"中钢洛耐","688120":"华海清科","688121":"*ST卓然","688122":"西部超导","688123":"聚辰股份","688125":"安达智能","688126":"沪硅产业","688127":"蓝特光学","688128":"中国电研","688129":"东来技术","688130":"晶华微","688131":"皓元医药","688132":"邦彦技术","688133":"泰坦科技","688135":"利扬芯片","688136":"科兴制药","688137":"近岸蛋白","688138":"清溢光电","688139":"海尔生物","688141":"杰华特","688143":"长盈通","688146":"中船特气","688147":"微导纳米","688148":"芳源股份","688150":"莱特光电","688151":"华强科技","688152":"麒麟信安","688153":"唯捷创芯","688155":"先惠技术","688156":"路德科技","688157":"松井股份","688158":"优刻得","688159":"有方科技","688160":"步科股份","688161":"威高骨科","688162":"巨一科技","688163":"赛伦生物","688165":"埃夫特","688166":"博瑞医药","688167":"炬光科技","688168":"安博通","688169":"石头科技","688170":"德龙激光","688171":"纬德信息","688172":"燕东微","688173":"希荻微","688175":"高凌信息","688176":"亚虹医药","688177":"百奥泰","688178":"万德斯","688179":"阿拉丁","688180":"君实生物","688181":"八亿时空","688182":"灿勤科技","688183":"生益电子","688184":"ST帕瓦","688185":"康希诺","688186":"广大特材","688187":"时代电气","688188":"柏楚电子","688189":"ST南新","688190":"云路股份","688191":"智洋创新","688192":"迪哲医药","688193":"仁度生物","688195":"腾景科技","688196":"卓越新能","688197":"首药控股","688198":"佰仁医疗","688199":"久日新材","688200":"华峰测控","688201":"ST信安","688202":"美迪西","688203":"海正生材","688205":"德科立","688206":"概伦电子","688207":"格灵深瞳","688208":"道通科技","688209":"英集芯","688210":"统联精密","688211":"中科微至","688212":"澳华内镜","688213":"思特威","688215":"瑞晟智能","688216":"气派科技","688217":"睿昂基因","688218":"江苏北人","688219":"会通股份","688220":"翱捷科技","688221":"前沿生物","688222":"成都先导","688223":"晶科能源","688225":"亚信集团","688226":"威腾电气","688227":"品高股份","688228":"开普云","688229":"博睿数据","688230":"芯导科技","688231":"隆达股份","688232":"新点软件","688233":"神工股份","688234":"天岳先进","688235":"百济神州","688236":"春立医疗","688237":"超卓航科","688238":"和元生物","688239":"航宇科技","688244":"永信至诚","688246":"嘉和美康","688247":"宣泰医药","688248":"南网科技","688249":"晶合集成","688251":"井松智能","688252":"天德钰","688253":"英诺特","688255":"凯尔达","688256":"寒武纪","688257":"新锐股份","688258":"卓易信息","688259":"创耀科技","688260":"昀冢科技","688261":"东微半导","688262":"国芯科技","688265":"南模生物","688266":"泽璟制药","688267":"中触媒","688268":"华特气体","688269":"凯立新材","688270":"ST臻镭","688271":"联影医疗","688272":"富吉瑞","688273":"麦澜德","688275":"万润新能","688276":"百克生物","688277":"天智航","688278":"特宝生物","688279":"峰岹科技","688280":"精进电动","688281":"华秦科技","688282":"理工导航","688283":"坤恒顺维","688285":"高铁电气","688286":"敏芯股份","688287":"退市观典","688288":"鸿泉技术","688289":"圣湘生物","688290":"景业智能","688291":"金橙子","688292":"浩瀚深度","688293":"奥浦迈","688295":"中复神鹰","688296":"和达科技","688297":"中无人机","688298":"东方生物","688299":"长阳科技","688300":"联瑞新材","688301":"奕瑞科技","688302":"海创药业","688303":"大全能源","688305":"科德数控","688306":"均普智能","688307":"中润光学","688308":"欧科亿","688309":"恒誉科技","688310":"迈得医疗","688311":"盟升电子","688312":"燕麦科技","688313":"仕佳光子","688314":"康拓医疗","688315":"诺禾致源","688316":"青云科技","688317":"之江生物","688318":"财富趋势","688319":"欧林生物","688320":"禾川科技","688321":"微芯生物","688322":"奥比中光","688323":"瑞华泰","688325":"赛微微电","688326":"经纬恒润","688327":"云从科技","688328":"深科达","688329":"艾隆科技","688330":"宏力达","688331":"荣昌生物","688332":"中科蓝讯","688333":"铂力特","688334":"西高院","688335":"复洁科技","688336":"三生国健","688337":"普源精电","688338":"赛科希德","688339":"亿华通","688343":"云天励飞","688345":"博力威","688347":"华虹宏力","688348":"昱能科技","688349":"三一重能","688350":"富淼科技","688351":"微电生理","688352":"颀中科技","688353":"华盛锂电","688355":"明志科技","688356":"键凯科技","688357":"建龙微纳","688358":"祥生医疗","688359":"三孚新科","688360":"德马科技","688361":"中科飞测","688362":"甬矽电子","688363":"华熙生物","688365":"光云科技","688366":"昊海生科","688367":"工大高科","688368":"晶丰明源","688369":"致远互联","688370":"丛麟科技","688371":"菲沃泰","688372":"伟测科技","688373":"盟科药业","688375":"国博电子","688376":"美埃科技","688377":"迪威尔","688378":"奥来德","688379":"华光新材","688380":"中微半导","688381":"帝奥微","688382":"益方生物","688383":"新益昌","688385":"复旦微电","688386":"泛亚微透","688387":"信科移动","688388":"嘉元科技","688389":"普门科技","688390":"固德威","688391":"钜泉科技","688392":"骄成超声","688393":"安必平","688395":"正弦电气","688396":"华润微","688398":"赛特新材","688399":"硕世生物","688400":"凌云光","688401":"路维光电","688403":"汇成股份","688408":"中信博","688409":"富创精密","688410":"山外山","688411":"海博思创","688416":"恒烁股份","688418":"震有科技","688419":"耐科装备","688420":"美腾科技","688425":"铁建重工","688426":"康为世纪","688428":"诺诚健华","688429":"时创能源","688432":"有研硅","688433":"华曙高科","688435":"英方软件","688439":"振华风光","688443":"智翔金泰","688448":"磁谷科技","688449":"联芸科技","688450":"光格科技","688455":"科捷智能","688456":"有研粉材","688458":"美芯晟","688459":"哈铁科技","688466":"金科环境","688468":"科美诊断","688469":"芯联集成","688472":"阿特斯","688475":"萤石网络","688478":"晶升股份","688479":"友车科技","688480":"赛恩斯","688484":"南芯科技","688485":"九州一轨","688486":"龙迅股份","688488":"艾迪药业","688489":"三未信安","688496":"*ST清越","688498":"源杰科技","688499":"利元亨","688500":"慧辰股份","688501":"青达环保","688502":"茂莱光学","688503":"聚和材料","688505":"复旦张江","688506":"百利天恒","688507":"索辰科技","688508":"芯朋微","688509":"正元地信","688510":"航亚科技","688511":"天微电子","688512":"慧智微","688513":"苑东生物","688515":"裕太微","688516":"奥特维","688517":"金冠电气","688518":"联赢激光","688519":"南亚新材","688520":"神州细胞","688521":"芯原股份","688522":"纳睿雷达","688523":"航天环宇","688525":"佰维存储","688526":"科前生物","688528":"秦川物联","688529":"豪森智能","688530":"欧莱新材","688531":"日联科技","688533":"上声电子","688535":"华海诚科","688536":"思瑞浦","688538":"和辉光电","688539":"高华科技","688543":"国科军工","688545":"兴福电子","688548":"广钢气体","688549":"中巨芯","688550":"瑞联新材","688551":"科威尔","688552":"航天南湖","688553":"汇宇制药","688556":"高测股份","688557":"兰剑智能","688558":"国盛智科","688559":"海目星","688560":"明冠新材","688561":"奇安信","688562":"航天软件","688563":"航材股份","688565":"力源科技","688566":"吉贝尔","688567":"孚能科技","688568":"中科星图","688569":"铁科轨道","688570":"天玛智控","688571":"杭华股份","688573":"信宇人","688575":"亚辉龙","688576":"西山科技","688577":"浙海德曼","688578":"艾力斯","688579":"地纬智能","688580":"伟思医疗","688581":"安杰思","688582":"芯动联科","688583":"思看科技","688584":"上海合晶","688585":"上纬新材","688586":"江航装备","688588":"凌志软件","688589":"力合微","688590":"新致软件","688591":"泰凌微","688592":"司南导航","688593":"新相微","688595":"芯海科技","688596":"正帆科技","688597":"煜邦电力","688598":"金博股份","688599":"天合光能","688600":"皖仪科技","688601":"力芯微","688602":"康鹏科技","688603":"天承科技","688605":"先锋精科","688606":"奥泰生物","688607":"康众科技","688608":"恒玄科技","688609":"九联科技","688610":"埃科光电","688611":"杭州柯林","688612":"威迈斯","688613":"奥精医疗","688615":"合合信息","688616":"西力科技","688617":"惠泰医疗","688618":"三旺通信","688619":"罗普特","688620":"安凯微","688621":"阳光诺和","688622":"*ST禾信","688623":"双元科技","688625":"呈和科技","688626":"翔宇医疗","688627":"精智达","688628":"优利德","688629":"华丰科技","688630":"芯碁微装","688631":"莱斯信息","688633":"星球石墨","688635":"长进光子","688636":"智明达","688638":"誉辰智能","688639":"华恒生物","688646":"逸飞激光","688648":"中邮科技","688651":"盛邦安全","688652":"京仪装备","688653":"康希通信","688655":"迅捷兴","688656":"浩欧博","688657":"浩辰软件","688658":"悦康药业","688659":"元琛科技","688660":"电气风电","688661":"和林微纳","688662":"富信科技","688663":"新风光","688665":"四方光电","688667":"菱电电控","688668":"鼎通科技","688669":"聚石化学","688670":"金迪克","688671":"碧兴物联","688676":"金盘科技","688677":"海泰新光","688678":"福立旺","688679":"通源环境","688680":"海优新材","688681":"科汇股份","688682":"霍莱沃","688683":"莱尔科技","688685":"迈信林","688686":"奥普特","688687":"凯因科技","688689":"银河微电","688690":"纳微科技","688691":"灿芯股份","688692":"达梦数据","688693":"锴威特","688695":"中创股份","688696":"极米科技","688697":"纽威数控","688698":"伟创电气","688699":"明微电子","688700":"东威科技","688701":"卓锦股份","688702":"盛科通信","688707":"振华新材","688708":"佳驰科技","688709":"成都华微","688710":"益诺思","688711":"宏微科技","688712":"北芯生命","688716":"中研股份","688717":"艾罗能源","688718":"唯赛勃","688719":"爱科赛博","688720":"艾森股份","688721":"龙图光罩","688722":"同益中","688726":"拉普拉斯","688727":"恒坤新材","688728":"格科微","688729":"屹唐股份","688733":"壹石通","688737":"中自科技","688739":"成大生物","688750":"金天钛业","688755":"汉邦科技","688757":"胜科纳米","688758":"赛分科技","688759":"必贝特","688765":"禾元生物","688766":"普冉股份","688767":"博拓生物","688768":"容知日新","688772":"珠海冠宇","688775":"影石创新","688776":"国光电气","688777":"中控技术","688778":"厦钨新能","688779":"五矿新能","688781":"视涯科技","688783":"西安奕材","688785":"恒运昌","688786":"悦安新材","688787":"海天瑞声","688788":"科思科技","688789":"宏华数科","688790":"昂瑞微","688793":"倍轻松","688795":"摩尔线程","688796":"百奥赛图","688797":"臻宝科技","688798":"艾为电子","688799":"华纳药厂","688800":"瑞可达","688801":"燧原科技","688802":"沐曦股份","688805":"健信超导","688806":"泰诺麦博","688807":"优迅股份","688808":"联讯仪器","688809":"强一股份","688811":"有研复材","688813":"泰金新能","688816":"易思维","688818":"电科蓝天","688819":"天能股份","688820":"盛合晶微","688825":"长鑫科技","688826":"频准激光","688827":"钶锐锶","688828":"国仪公司","688835":"高凯技术","688836":"宇树科技","688837":"信诺维","688845":"傲拓科技","688981":"中芯国际","000001":"平安银行","000002":"万科A","000006":"深振业A","000007":"全新好","000008":"神州高铁","000009":"中国宝安","000010":"*ST美丽","000011":"深物业A","000012":"南玻A","000014":"沙河股份","000017":"深中华A","000019":"深粮控股","000020":"深华发A","000021":"深科技","000025":"特力A","000026":"飞亚达","000027":"深圳能源","000028":"国药一致","000029":"深深房A","000030":"富奥股份","000031":"大悦城","000032":"深桑达A","000034":"神州数码","000035":"中国天楹","000036":"华联控股","000037":"深南电A","000039":"中集集团","000042":"中洲控股","000045":"深纺织A","000048":"京基智农","000049":"德赛电池","000050":"深天马A","000055":"方大集团","000056":"*ST皇庭","000058":"深赛格","000059":"华锦股份","000060":"中金岭南","000061":"农产品","000062":"深圳华强","000063":"中兴通讯","000065":"北方国际","000066":"中国长城","000068":"华控赛格","000069":"华侨城A","000070":"特发信息","000078":"ST海王","000088":"盐田港","000089":"深圳机场","000090":"天健集团","000096":"广聚能源","000099":"中信海直","000100":"TCL科技","000151":"中成股份","000153":"丰原药业","000155":"川能动力","000156":"华数传媒","000157":"中联重科","000158":"常山北明","000159":"国际实业","000166":"申万宏源","000301":"东方盛虹","000333":"美的集团","000338":"潍柴动力","000400":"许继电气","000401":"金隅冀东","000402":"金融街","000403":"派林生物","000404":"长虹华意","000407":"胜利股份","000408":"藏格矿业","000409":"云鼎科技","000410":"沈阳机床","000411":"英特集团","000415":"渤海租赁","000417":"合百集团","000419":"通程控股","000420":"吉林化纤","000421":"南京公用","000422":"湖北宜化","000423":"东阿阿胶","000425":"徐工机械","000426":"兴业银锡","000428":"华天酒店","000429":"粤高速A","000430":"张家界","000488":"ST晨鸣","000498":"山东路桥","000501":"武商集团","000503":"国新健康","000504":"南华生物","000505":"京粮控股","000506":"招金黄金","000507":"珠海港","000509":"华塑控股","000510":"新金路","000513":"丽珠集团","000514":"渝开发","000516":"国际医学","000517":"荣安地产","000518":"四环生物","000519":"中兵红箭","000520":"凤凰航运","000521":"长虹美菱","000523":"红棉股份","000524":"岭南控股","000525":"红太阳","000526":"学大教育","000528":"柳工","000529":"广弘控股","000530":"冰山冷热","000531":"穗恒运A","000532":"华金资本","000533":"顺钠股份","000534":"万泽股份","000536":"华映科技","000537":"绿发电力","000538":"云南白药","000539":"粤电力A","000541":"佛山照明","000543":"皖能电力","000544":"中原环保","000545":"金浦钛业","000546":"金圆股份","000547":"航天发展","000548":"湖南投资","000550":"江铃汽车","000551":"创元科技","000552":"甘肃能化","000553":"安道麦A","000554":"泰山石油","000555":"神州信息","000557":"西部创业","000558":"天府文旅","000559":"万向钱潮","000560":"我爱我家","000561":"烽火电子","000563":"陕国投A","000564":"供销大集","000565":"渝三峡A","000566":"海南海药","000567":"海德股份","000568":"泸州老窖","000570":"苏常柴A","000571":"新大洲A","000572":"海马汽车","000573":"粤宏远A","000576":"甘化科工","000581":"威孚高科","000582":"北部湾港","000586":"汇源通信","000589":"贵州轮胎","000590":"古汉医药","000591":"太阳能","000592":"平潭发展","000593":"德龙汇能","000595":"新能股份","000596":"古井贡酒","000597":"东北制药","000598":"兴蓉环境","000599":"青岛双星","000600":"建投能源","000601":"韶能股份","000603":"盛达资源","000605":"渤海股份","000607":"华媒控股","000608":"阳光股份","000609":"*ST中迪","000610":"*ST西旅","000612":"焦作万方","000615":"*ST美谷","000617":"中油资本","000619":"海螺新材","000620":"盈新发展","000623":"吉林敖东","000625":"长安汽车","000626":"远大控股","000628":"高新发展","000629":"钒钛股份","000630":"铜陵有色","000631":"顺发恒能","000632":"ST三木","000633":"合金投资","000635":"英力特","000636":"风华高科","000637":"茂化实华","000639":"ST西王","000650":"仁和药业","000651":"格力电器","000652":"泰达股份","000655":"金岭矿业","000656":"金科股份","000657":"中钨高新","000659":"珠海中富","000661":"长春高新","000663":"永安林业","000665":"湖北广电","000668":"荣丰控股","000669":"ST金鸿","000670":"盈方微","000672":"上峰材料","000676":"智度股份","000677":"ST海龙","000678":"襄阳轴承","000679":"大连友谊","000680":"山推股份","000681":"视觉中国","000682":"东方电子","000683":"博源化工","000685":"中山公用","000686":"东北证券","000688":"国城矿业","000690":"宝新能源","000691":"亚太实业","000692":"惠天热电","000695":"滨海能源","000697":"炼石航空","000698":"ST沈化","000700":"模塑科技","000701":"厦门信达","000702":"正虹科技","000703":"恒逸石化","000705":"浙江震元","000707":"双环科技","000708":"中信特钢","000709":"河钢股份","000710":"贝瑞基因","000711":"京蓝科技","000712":"锦龙股份","000713":"国投丰乐","000715":"中兴商业","000716":"黑芝麻","000717":"中南股份","000718":"苏宁环球","000719":"中原传媒","000720":"新能泰山","000721":"西安饮食","000722":"湖南发展","000723":"美锦能源","000725":"京东方A","000726":"鲁泰A","000727":"冠捷科技","000728":"国元证券","000729":"燕京啤酒","000731":"四川美丰","000733":"振华科技","000735":"罗牛山","000736":"中交发展","000737":"北方铜业","000738":"航发控制","000739":"普洛药业","000750":"国海证券","000751":"锌业股份","000752":"*ST西发","000753":"漳州发展","000755":"山西高速","000756":"新华制药","000757":"浩物股份","000758":"中色股份","000759":"中百集团","000761":"本钢板材","000762":"西藏矿业","000766":"通化金马","000767":"晋控电力","000768":"中航西飞","000776":"广发证券","000777":"中核科技","000778":"新兴铸管","000779":"甘咨询","000782":"恒申新材","000783":"长江证券","000785":"居然智家","000786":"北新建材","000788":"北大医药","000789":"万年青","000790":"华神科技","000791":"甘肃能源","000792":"盐湖股份","000793":"ST华闻","000795":"英洛华","000796":"凯撒旅业","000797":"中国武夷","000798":"中水渔业","000799":"酒鬼酒","000800":"一汽解放","000801":"四川九洲","000802":"北京文化","000803":"山高环能","000807":"云铝股份","000809":"和展能源","000810":"创维数字","000811":"冰轮环境","000812":"陕西金叶","000813":"德展健康","000815":"美利云","000816":"智慧农业","000818":"航锦科技","000819":"岳阳兴长","000820":"神雾节能","000821":"ST京机","000822":"山东海化","000823":"超声电子","000825":"太钢不锈","000826":"*ST启环","000828":"东莞控股","000829":"天音控股","000830":"鲁西化工","000831":"中国稀土","000833":"粤桂股份","000837":"秦川机床","000838":"*ST发展","000839":"国安股份","000848":"承德露露","000850":"华茂股份","000852":"石化机械","000856":"冀东装备","000858":"五粮液","000859":"国风新材","000860":"顺鑫农业","000862":"银星能源","000863":"三湘印象","000868":"安凯客车","000869":"张裕A","000875":"电投绿能","000876":"新希望","000877":"天山股份","000878":"云南铜业","000880":"潍柴重机","000881":"中广核技","000882":"华联股份","000883":"湖北能源","000885":"城发环境","000886":"海南高速","000887":"中鼎股份","000888":"峨眉山A","000889":"中嘉博创","000890":"法尔胜","000892":"欢瑞世纪","000893":"亚钾国际","000895":"双汇发展","000897":"津滨发展","000898":"鞍钢股份","000899":"赣能股份","000900":"现代投资","000901":"航天科技","000902":"新洋丰","000903":"ST云动","000905":"厦门港务","000906":"浙商中拓","000908":"石药景峰","000909":"*ST数源","000910":"大亚圣象","000911":"*ST广糖","000912":"泸天化","000913":"钱江摩托","000915":"华特达因","000917":"电广传媒","000919":"金陵药业","000920":"沃顿科技","000921":"海信家电","000922":"佳电股份","000923":"河钢资源","000925":"众合科技","000926":"福星股份","000927":"中国铁物","000928":"中钢国际","000929":"兰州黄河","000930":"中粮科技","000931":"中关村","000932":"华菱钢铁","000933":"神火股份","000935":"四川双马","000936":"华西股份","000937":"冀中能源","000938":"紫光股份","000948":"南天信息","000949":"新乡化纤","000950":"重药控股","000951":"中国重汽","000952":"广济药业","000953":"中哲精化","000955":"欣龙控股","000957":"中通客车","000958":"电投产融","000959":"首钢股份","000960":"锡业股份","000962":"东方钽业","000963":"华东医药","000965":"天保基建","000966":"长源电力","000967":"盈峰环境","000968":"蓝焰控股","000969":"安泰科技","000970":"中科三环","000972":"*ST中基","000973":"佛塑科技","000975":"山金国际","000977":"浪潮信息","000978":"桂林旅游","000980":"众泰汽车","000981":"山子高科","000983":"山西焦煤","000985":"大庆华科","000987":"越秀资本","000988":"华工科技","000989":"九芝堂","000990":"诚志股份","000993":"闽东电力","000995":"皇台酒业","000997":"新大陆","000998":"隆平高科","000999":"华润三九","001201":"东瑞股份","001202":"炬申股份","001203":"大中矿业","001205":"盛航股份","001206":"依依股份","001207":"联科科技","001208":"华菱线缆","001209":"洪兴股份","001210":"金房能源","001211":"双枪科技","001212":"中旗新材","001213":"中铁特货","001215":"千味央厨","001216":"华瓷股份","001217":"华尔泰","001218":"丽臣实业","001219":"青岛食品","001220":"世盟股份","001221":"悍高集团","001222":"源飞宠物","001223":"欧克科技","001225":"和泰机电","001226":"拓山重工","001227":"兰州银行","001228":"永泰运","001229":"魅视科技","001230":"劲旅环境","001231":"农心科技","001232":"嘉立创","001233":"海安集团","001234":"泰慕士","001236":"弘业期货","001237":"惠康科技","001238":"浙江正特","001239":"永达股份","001246":"力勤资源","001248":"华润新能源","001255":"博菲电气","001256":"炜冈科技","001257":"盛龙股份","001258":"立新能源","001259":"利仁科技","001260":"坤泰股份","001266":"宏英智能","001267":"汇绿生态","001268":"联合精密","001269":"欧晶科技","001270":"铖昌科技","001277":"速达股份","001278":"一彬科技","001279":"强邦新材","001280":"中国铀业","001282":"三联锻造","001283":"豪鹏科技","001285":"瑞立科密","001286":"陕西能源","001287":"中电港","001288":"运机集团","001289":"龙源电力","001296":"长江材料","001298":"好上好","001299":"美能能源","001300":"三柏硕","001301":"尚太科技","001306":"夏厦精密","001308":"康冠科技","001309":"德明利","001311":"多利科技","001312":"福恩股份","001313":"粤海饲料","001314":"亿道信息","001316":"润贝航科","001317":"三羊马","001318":"阳光乳业","001319":"铭科精技","001322":"箭牌家居","001323":"慕思股份","001324":"长青科技","001325":"元创股份","001326":"联域股份","001328":"登康口腔","001330":"博纳影业","001331":"胜通能源","001332":"锡装股份","001333":"光华股份","001335":"信凯科技","001336":"楚环科技","001337":"四川黄金","001338":"永顺泰","001339":"智微智能","001356":"富岭股份","001358":"兴欣新材","001359":"平安电工","001360":"南矿集团","001365":"天海电子","001366":"播恩集团","001367":"海森药业","001368":"通达创智","001369":"双欣材料","001373":"翔腾新材","001376":"百通能源","001378":"德冠新材","001379":"腾达科技","001380":"华纬科技","001381":"皇冠新材","001382":"新亚电缆","001386":"马可波罗","001387":"雪祺电气","001388":"信通电子","001389":"广合科技","001390":"古麒绒材","001391":"国货航","001393":"维通利","001395":"亚联机械","001396":"誉帆科技","001399":"惠科股份","001400":"江顺科技","001696":"宗申动力","001872":"招商港口","001896":"豫能控股","001914":"招商积余","001965":"招商公路","001979":"招商蛇口","002001":"新和成","002003":"伟星股份","002004":"华邦健康","002005":"德豪润达","002006":"精工科技","002007":"华兰生物","002008":"大族激光","002009":"天奇股份","002010":"传化智联","002011":"盾安环境","002012":"凯恩股份","002014":"永新股份","002015":"协鑫能科","002016":"世荣兆业","002017":"东信和平","002019":"亿帆医药","002020":"京新药业","002021":"中捷资源","002022":"科华生物","002023":"海特高新","002024":"ST易购","002025":"航天电器","002026":"山东威达","002027":"分众传媒","002028":"思源电气","002029":"七匹狼","002030":"达安基因","002031":"巨轮智能","002032":"苏泊尔","002033":"丽江股份","002034":"旺能环境","002035":"华帝股份","002036":"联创电子","002037":"保利联合","002038":"双鹭药业","002039":"黔源电力","002040":"南京港","002041":"登海种业","002042":"华孚时尚","002043":"兔宝宝","002044":"美年健康","002045":"国光电器","002046":"国机精工","002047":"宝鹰股份","002048":"宁波华翔","002049":"紫光国微","002050":"三花智控","002051":"中工国际","002052":"同洲电子","002053":"云南能投","002054":"德美化工","002055":"ST得润","002056":"横店东磁","002057":"中钢天源","002058":"紫竹高科","002059":"云南旅游","002060":"广东建工","002061":"浙江交科","002062":"宏润建设","002063":"远光软件","002064":"华峰化学","002065":"东华软件","002066":"瑞泰科技","002067":"景兴纸业","002068":"黑猫股份","002069":"獐子岛","002072":"凯瑞德","002073":"软控股份","002074":"国轩高科","002075":"沙钢股份","002076":"星光股份","002077":"大港股份","002078":"太阳纸业","002079":"苏州固锝","002080":"中材科技","002081":"金螳螂","002082":"ST万邦","002083":"孚日股份","002084":"海鸥住工","002085":"万丰奥威","002086":"东方海洋","002088":"鲁阳节能","002090":"金智科技","002091":"江苏国泰","002092":"中泰化学","002093":"国脉科技","002094":"青岛金王","002095":"生意宝","002096":"易普力","002097":"山河智能","002098":"浔兴股份","002099":"海翔药业","002100":"天康生物","002101":"广东鸿图","002102":"ST能特","002103":"广博股份","002104":"恒宝股份","002105":"信隆健康","002106":"莱宝高科","002107":"沃华医药","002108":"沧州明珠","002109":"ST兴化","002110":"三钢闽光","002111":"威海广泰","002112":"三变科技","002114":"罗平锌电","002115":"三维通信","002116":"中国海诚","002117":"东港股份","002119":"康强电子","002120":"韵达股份","002121":"科陆电子","002122":"ST汇洲","002123":"梦网科技","002124":"天邦食品","002125":"湘潭电化","002126":"银轮股份","002127":"南极电商","002128":"电投能源","002129":"TCL中环","002130":"沃尔核材","002131":"利欧股份","002132":"恒星科技","002133":"广宇集团","002134":"天津普林","002135":"东南网架","002136":"安纳达","002137":"实益达","002138":"顺络电子","002139":"拓邦股份","002140":"东华科技","002141":"贤丰控股","002142":"宁波银行","002144":"宏达高科","002145":"钛能化学","002146":"荣盛发展","002148":"北纬科技","002149":"西部材料","002150":"正泰电源","002151":"北斗星通","002152":"广电运通","002153":"石基信息","002154":"报喜鸟","002155":"湖南黄金","002156":"通富微电","002157":"正邦科技","002158":"汉钟精机","002159":"三特索道","002160":"常铝股份","002161":"远望谷","002162":"悦心健康","002163":"海南发展","002164":"宁波东力","002165":"红宝丽","002166":"莱茵生物","002167":"东方锆业","002168":"ST惠程","002169":"智光电气","002170":"芭田股份","002171":"楚江新材","002172":"澳洋健康","002173":"创新医疗","002174":"游族网络","002175":"*ST东智","002176":"江特电机","002177":"御银股份","002178":"延华智能","002179":"中航光电","002180":"奔图科技","002181":"粤传媒","002182":"宝武镁业","002183":"怡亚通","002184":"海得控制","002185":"华天科技","002186":"全聚德","002187":"广百股份","002188":"中天服务","002189":"中光学","002190":"成飞集成","002191":"劲嘉股份","002192":"融捷股份","002193":"ST如意","002194":"武汉凡谷","002195":"岩山科技","002196":"方正电机","002197":"证通电子","002198":"ST嘉应","002199":"东晶电子","002200":"交投生态","002201":"九鼎新材","002202":"金风科技","002203":"海亮股份","002204":"大连重工","002205":"国统股份","002206":"海利得","002207":"*ST准油","002208":"合肥城建","002209":"达意隆","002210":"飞马国际","002211":"ST宏达","002212":"天融信","002213":"大为股份","002214":"大立科技","002215":"诺普信","002216":"三全食品","002217":"ST合力泰","002218":"拓日新能","002219":"新里程","002221":"东华能源","002222":"福晶科技","002223":"鱼跃医疗","002224":"三力士","002225":"濮耐股份","002226":"江南化工","002227":"*ST特迅","002228":"合兴包装","002229":"鸿博股份","002230":"科大讯飞","002232":"启明信息","002233":"塔牌集团","002234":"民和股份","002235":"安妮股份","002236":"大华股份","002237":"恒邦股份","002238":"天威视讯","002239":"奥特佳","002240":"盛新锂能","002241":"歌尔股份","002242":"九阳股份","002243":"力合科创","002244":"滨江集团","002245":"蔚蓝锂芯","002246":"北化股份","002247":"聚力文化","002248":"华东数控","002249":"大洋电机","002250":"联化科技","002251":"步步高","002252":"上海莱士","002253":"川大智胜","002254":"泰和新材","002255":"海陆重工","002256":"兆新股份","002258":"利尔化学","002259":"升达林业","002261":"拓维信息","002262":"恩华药业","002263":"大东南","002264":"新华都","002265":"建设工业","002266":"浙富控股","002267":"陕天然气","002268":"电科网安","002269":"美邦服饰","002270":"华明装备","002271":"东方雨虹","002272":"川润股份","002273":"水晶光电","002274":"华昌化工","002275":"桂林三金","002276":"万马股份","002277":"友阿股份","002278":"神开股份","002279":"久其软件","002281":"光迅科技","002282":"博深股份","002283":"天润工业","002284":"亚太股份","002285":"世联行","002286":"保龄宝","002287":"奇正藏药","002289":"宇顺电子","002290":"禾盛新材","002291":"遥望科技","002292":"奥飞娱乐","002293":"罗莱生活","002294":"信立泰","002295":"精艺股份","002296":"辉煌科技","002297":"博云新材","002298":"中电鑫龙","002299":"圣农发展","002300":"太阳电缆","002301":"齐心集团","002302":"西部建设","002303":"美盈森","002304":"洋河股份","002305":"*ST南置","002306":"ST云网","002307":"北新路桥","002309":"中利集团","002310":"东方新能","002311":"海大集团","002312":"川发龙蟒","002313":"日海智能","002314":"南山控股","002315":"焦点科技","002316":"亚联发展","002317":"众生药业","002318":"久立特材","002319":"乐通股份","002320":"海峡股份","002321":"华英农业","002322":"理工能科","002323":"*ST雅博","002324":"普利特","002326":"永太科技","002327":"富安娜","002328":"新朋股份","002329":"皇氏集团","002330":"得利斯","002331":"皖通科技","002332":"仙琚制药","002333":"罗普斯金","002334":"英威腾","002335":"科华数据","002337":"赛象科技","002338":"奥普光电","002339":"积成电子","002340":"格林美","002342":"巨力索具","002343":"慈文传媒","002344":"海宁皮城","002345":"潮宏基","002346":"柘中股份","002347":"泰尔股份","002348":"高乐股份","002349":"精华制药","002350":"北京科锐","002351":"漫步者","002352":"顺丰控股","002353":"杰瑞股份","002354":"天娱数科","002355":"兴民智通","002356":"鹏飞绿能","002357":"富临运业","002358":"森源电气","002360":"ST同德","002361":"神剑股份","002362":"汉王科技","002363":"隆基机械","002364":"中恒电气","002365":"永安药业","002366":"融发核电","002367":"康力电梯","002368":"太极股份","002369":"卓翼科技","002370":"亚太药业","002371":"北方华创","002372":"伟星新材","002373":"千方科技","002374":"中锐股份","002375":"亚厦股份","002376":"新北洋","002377":"国创高新","002378":"章源钨业","002379":"宏桥控股","002380":"科远智慧","002381":"双箭股份","002382":"蓝帆医疗","002383":"合众思壮","002384":"东山精密","002385":"大北农","002386":"天原股份","002387":"维信诺","002388":"新亚制程","002389":"航天彩虹","002390":"信邦制药","002391":"长青股份","002392":"北京利尔","002393":"力生制药","002394":"联发股份","002395":"双象股份","002396":"星网锐捷","002397":"梦洁股份","002398":"垒知集团","002399":"海普瑞","002400":"省广集团","002401":"中远海科","002402":"和而泰","002403":"爱仕达","002404":"嘉欣丝绸","002405":"四维图新","002406":"远东传动","002407":"多氟多","002408":"齐翔腾达","002409":"雅克科技","002410":"广联达","002412":"汉森制药","002413":"雷科防务","002414":"高德红外","002415":"海康威视","002416":"爱施德","002418":"康盛股份","002419":"天虹股份","002420":"毅昌科技","002421":"达实智能","002422":"科伦药业","002423":"中粮资本","002424":"ST百灵","002425":"凯撒文化","002426":"胜利精密","002427":"尤夫股份","002428":"云南锗业","002429":"兆驰股份","002430":"杭氧股份","002431":"ST棕榈","002432":"九安医疗","002434":"万里扬","002436":"兴森科技","002437":"誉衡药业","002438":"江苏神通","002439":"启明星辰","002440":"闰土股份","002441":"众业达","002442":"龙星科技","002443":"金洲管道","002444":"巨星科技","002445":"中南文化","002446":"盛路通信","002448":"中原内配","002449":"国星光电","002451":"摩恩电气","002452":"长高电气","002453":"华软科技","002454":"松芝股份","002455":"百川股份","002456":"欧菲光","002457":"青龙管业","002458":"益生股份","002459":"晶澳科技","002460":"赣锋锂业","002461":"珠江啤酒","002462":"嘉事堂","002463":"沪电股份","002465":"海格通信","002466":"天齐锂业","002467":"二六三","002468":"申通快递","002469":"三维化学","002470":"金正大","002471":"中超控股","002472":"双环传动","002474":"榕基软件","002475":"立讯精密","002476":"新叶股份","002478":"常宝股份","002479":"富春环保","002480":"新筑股份","002481":"双塔食品","002482":"广田集团","002483":"润邦股份","002484":"江海股份","002485":"ST雪发","002486":"嘉麟杰","002487":"大金重工","002488":"金固股份","002489":"浙江永强","002490":"山东墨龙","002491":"通鼎互联","002492":"恒基达鑫","002493":"荣盛石化","002494":"华斯股份","002495":"佳隆股份","002496":"辉丰股份","002497":"雅化集团","002498":"汉缆股份","002500":"山西证券","002501":"*ST利源","002506":"协鑫集成","002507":"涪陵榨菜","002508":"老板电器","002510":"天汽模","002511":"中顺洁柔","002512":"ST达华","002513":"蓝丰生化","002514":"*ST宝馨","002515":"金字火腿","002516":"旷达科技","002517":"恺英网络","002518":"科士达","002519":"银河电子","002520":"日发精机","002521":"齐峰新材","002522":"浙江众成","002523":"天桥起重","002524":"光正眼科","002526":"山东矿机","002527":"新时达","002528":"*ST英飞","002529":"海源复材","002530":"金财互联","002531":"天顺风能","002532":"天山铝业","002533":"金杯电工","002534":"西子洁能","002535":"林州重机","002536":"飞龙股份","002537":"海联金汇","002538":"ST司特","002539":"云图控股","002540":"亚太科技","002541":"鸿路钢构","002542":"*ST中岩","002543":"万和电气","002544":"普天科技","002545":"东方铁塔","002546":"新联电子","002547":"*ST春兴","002548":"金新农","002549":"凯美特气","002550":"千红制药","002551":"尚荣医疗","002552":"宝鼎科技","002553":"南方精工","002554":"惠博普","002555":"三七互娱","002556":"辉隆股份","002557":"洽洽食品","002558":"巨人网络","002559":"亚威股份","002560":"通达股份","002561":"徐家汇","002562":"兄弟科技","002563":"森马服饰","002564":"天沃科技","002565":"顺灏股份","002566":"益盛药业","002567":"唐人神","002568":"百润股份","002569":"*ST步森","002570":"贝因美","002571":"德力股份","002572":"索菲亚","002573":"清新环境","002574":"明牌珠宝","002575":"群兴玩具","002576":"通达动力","002577":"雷柏科技","002578":"闽发铝业","002579":"中京电子","002580":"圣阳股份","002581":"*ST未名","002582":"好想你","002583":"海能达","002584":"西陇科学","002585":"双星新材","002586":"围海股份","002587":"奥拓电子","002588":"史丹利","002589":"瑞康医药","002590":"万安科技","002591":"恒大高新","002592":"ST八菱","002593":"日上集团","002594":"比亚迪","002595":"豪迈科技","002596":"海南瑞泽","002597":"金禾实业","002598":"ST章鼓","002599":"盛通股份","002600":"领益智造","002601":"龙佰集团","002602":"世纪华通","002603":"以岭药业","002605":"姚记科技","002606":"大连电瓷","002607":"中公教育","002608":"江苏国信","002609":"捷顺科技","002611":"东方精工","002612":"朗姿股份","002613":"北玻股份","002614":"奥佳华","002615":"哈尔斯","002616":"长青集团","002617":"露笑科技","002620":"*ST瑞和","002622":"皓宸医疗","002623":"亚玛顿","002624":"完美世界","002625":"光启技术","002626":"金达威","002627":"三峡旅游","002628":"成都路桥","002629":"仁智股份","002630":"*ST华西","002631":"德尔未来","002632":"道明光学","002633":"申科股份","002634":"*ST棒杰","002635":"安洁科技","002636":"金安国纪","002637":"赞宇科技","002638":"勤上股份","002639":"雪人集团","002640":"跨境通","002641":"公元股份","002642":"荣联科技","002643":"万润股份","002644":"佛慈制药","002645":"华宏科技","002646":"天佑德酒","002647":"仁东控股","002648":"卫星化学","002649":"博彦科技","002650":"ST加加","002651":"利君股份","002652":"扬子新材","002653":"海思科","002654":"万润科技","002655":"共达电声","002656":"摩登大道","002657":"中科金财","002658":"雪迪龙","002659":"凯文教育","002660":"茂硕电源","002661":"克明食品","002662":"峰璟股份","002663":"普邦股份","002664":"信质集团","002666":"德联集团","002667":"*ST威领","002668":"TCL智家","002669":"康达新材","002670":"国盛证券","002671":"龙泉股份","002672":"东江环保","002673":"西部证券","002674":"兴业科技","002675":"东诚药业","002676":"顺威股份","002677":"浙江美大","002678":"珠江钢琴","002679":"福建金森","002681":"奋达科技","002682":"龙洲股份","002683":"广东宏大","002685":"华东重机","002686":"亿利达","002687":"乔治白","002688":"金河生物","002689":"ST远智","002690":"美亚光电","002691":"*ST冀凯","002692":"远程股份","002693":"双成药业","002694":"*ST顾地","002695":"煌上煌","002696":"百洋股份","002697":"红旗连锁","002698":"博实股份","002700":"万憬能源","002701":"奥瑞金","002702":"海欣食品","002703":"浙江世宝","002705":"新宝股份","002706":"良信股份","002707":"众信旅游","002708":"光洋股份","002709":"天赐材料","002712":"思美传媒","002713":"东易日盛","002714":"牧原股份","002715":"登云股份","002716":"湖南白银","002717":"*ST岭南","002718":"友邦吊顶","002719":"ST麦趣","002721":"金一文化","002722":"物产金轮","002723":"小崧股份","002724":"海洋王","002725":"跃岭股份","002726":"ST龙大","002727":"一心堂","002728":"特一药业","002729":"好利科技","002730":"电光科技","002732":"燕塘乳业","002733":"雄韬股份","002734":"利民股份","002735":"王子新材","002736":"国信证券","002737":"葵花药业","002738":"中矿资源","002739":"儒意电影","002741":"光华科技","002742":"冀衡医药","002743":"ST富煌","002745":"木林森","002746":"仙坛股份","002747":"埃斯顿","002748":"世龙实业","002749":"国光股份","002752":"昇兴股份","002753":"永东股份","002755":"奥赛康","002756":"永兴材料","002757":"南兴股份","002758":"浙农股份","002759":"ST天际","002760":"凤形股份","002761":"浙江建投","002762":"金发拉比","002763":"汇洁股份","002765":"蓝黛科技","002766":"索菱股份","002767":"先锋电子","002768":"国恩股份","002769":"普路通","002771":"真视通","002772":"众兴菌业","002773":"康弘药业","002774":"快意电梯","002775":"文科股份","002777":"久远银海","002778":"中晟高科","002779":"中坚科技","002780":"三夫户外","002782":"可立克","002783":"凯龙股份","002785":"万里石","002786":"银宝山新","002787":"华源控股","002788":"鹭燕医药","002789":"*ST建艺","002790":"瑞尔特","002791":"坚朗五金","002792":"通宇通讯","002793":"罗欣药业","002795":"永和智控","002796":"世嘉科技","002797":"第一创业","002798":"帝欧水华","002799":"环球印务","002800":"天顺股份","002801":"微光股份","002802":"洪汇新材","002803":"吉宏股份","002805":"丰元股份","002806":"华锋股份","002807":"江阴银行","002809":"红墙股份","002810":"山东赫达","002811":"郑中设计","002812":"恩捷股份","002813":"路畅科技","002815":"崇达技术","002816":"*ST和科","002817":"黄山胶囊","002818":"富森美","002819":"东方中科","002820":"桂发祥","002821":"凯莱英","002822":"ST中装","002823":"凯中精密","002824":"和胜股份","002825":"纳尔股份","002826":"易明医药","002827":"高争民爆","002828":"贝肯能源","002829":"星网宇达","002830":"名雕股份","002831":"裕同科技","002832":"比音勒芬","002833":"弘亚数控","002835":"同为股份","002836":"新宏泽","002837":"英维克","002838":"道恩股份","002839":"张家港行","002840":"华统股份","002841":"视源股份","002842":"翔鹭钨业","002843":"泰嘉股份","002845":"同兴达","002846":"英联股份","002847":"盐津铺子","002848":"高斯贝尔","002849":"威星智能","002850":"科达利","002851":"麦格米特","002852":"道道全","002853":"皮阿诺","002855":"捷荣技术","002856":"*ST美芝","002857":"三晖电气","002858":"力盛体育","002859":"洁美科技","002860":"星帅尔","002861":"瀛通通讯","002862":"实丰文化","002863":"今飞凯达","002864":"盘龙药业","002865":"钧达股份","002866":"传艺科技","002867":"周大生","002868":"绿康生化","002869":"金溢科技","002870":"香山股份","002871":"伟隆股份","002872":"ST天圣","002873":"新天药业","002875":"安奈儿","002876":"三利谱","002877":"智能自控","002878":"元隆雅图","002879":"长缆科技","002880":"卫光生物","002881":"美格智能","002882":"金龙羽","002883":"*ST中设","002884":"凌霄泵业","002885":"京泉华","002886":"沃特股份","002887":"绿茵生态","002888":"惠威科技","002889":"东方嘉盛","002890":"弘宇股份","002891":"中宠股份","002892":"科力尔","002893":"京能热力","002895":"川恒股份","002896":"中大力德","002897":"意华股份","002899":"英派斯","002900":"哈三联","002901":"大博医疗","002902":"铭普光磁","002903":"宇环数控","002905":"金逸影视","002906":"华阳集团","002907":"华森制药","002908":"德生科技","002909":"集泰股份","002910":"庄园牧场","002911":"佛燃能源","002912":"中新赛克","002913":"奥士康","002915":"中欣氟材","002916":"深南电路","002917":"金奥博","002918":"蒙娜丽莎","002919":"名臣健康","002920":"德赛西威","002921":"联诚精密","002922":"伊戈尔","002923":"润都股份","002925":"盈趣科技","002926":"华西证券","002927":"泰永长征","002928":"华夏航空","002929":"润建股份","002930":"宏川智慧","002931":"锋龙股份","002932":"*ST明德","002933":"新兴装备","002935":"天奥电子","002936":"郑州银行","002937":"兴瑞科技","002938":"鹏鼎控股","002939":"长城证券","002940":"昂利康","002941":"新疆交建","002942":"新农股份","002943":"宇晶股份","002945":"华林证券","002946":"新乳业","002947":"恒铭达","002948":"青岛银行","002949":"华阳国际","002950":"奥美医疗","002951":"金时科技","002952":"亚世光电","002953":"日丰股份","002955":"鸿合科技","002956":"西麦食品","002957":"科瑞技术","002958":"青农商行","002959":"小熊电器","002960":"青鸟智控","002961":"瑞达期货","002962":"五方光电","002963":"豪尔赛","002965":"祥鑫科技","002966":"苏州银行","002967":"广电计量","002968":"新大正","002969":"嘉美包装","002970":"锐明技术","002971":"和远气体","002972":"科安达","002973":"侨银股份","002975":"博杰股份","002976":"瑞玛精密","002977":"*ST天箭","002978":"安宁股份","002979":"雷赛智能","002980":"华盛昌","002981":"朝阳科技","002982":"湘佳股份","002983":"芯瑞达","002984":"森麒麟","002985":"北摩高科","002986":"宇新股份","002987":"京北方","002988":"豪美新材","002989":"中天精装","002990":"盛视科技","002991":"甘源食品","002992":"宝明科技","002993":"奥海科技","002995":"天地在线","002996":"顺博合金","002997":"瑞鹄模具","002998":"优彩资源","002999":"天禾股份","003000":"劲仔食品","003001":"中岩大地","003002":"壶化股份","003003":"天元股份","003004":"声迅股份","003005":"竞业达","003006":"百亚股份","003007":"直真科技","003008":"开普检测","003009":"中天火箭","003010":"若羽臣","003011":"海象新材","003012":"东鹏控股","003013":"地铁设计","003015":"日久光电","003016":"欣贺股份","003017":"大洋生物","003018":"金富科技","003019":"宸展光电","003020":"立方制药","003021":"兆威机电","003022":"联泓新科","003023":"彩虹集团","003025":"思进智能","003026":"中晶科技","003027":"同兴科技","003028":"振邦智能","003029":"吉大正元","003030":"祖名股份","003031":"中瓷电子","003032":"传智教育","003033":"征和工业","003035":"南网能源","003036":"泰坦股份","003037":"三和管桩","003038":"鑫铂股份","003039":"顺控发展","003040":"楚天龙","003041":"真爱美家","003042":"中农联合","003043":"华亚智能","003816":"中国广核","000004":"国华退","000005":"ST星源","000016":"*ST康佳A","000023":"*ST深天","000040":"*ST旭蓝","000413":"ST旭电","000416":"*ST民控","000584":"工智退","000622":"恒立退","000627":"*ST天茂","000638":"*ST万方","000836":"ST富通","000851":"*ST高鸿","000861":"海印股份","000961":"ST中南","000971":"*ST高升","000976":"*ST华铁","000982":"中银绒业","000996":"中期退","002002":"ST鸿达","002087":"新纺退","002089":"新海退","002231":"*ST奥维","002280":"ST联络","002288":"*ST超华","002308":"*ST威创","002325":"*ST洪涛","002336":"人乐退","002341":"ST新纶","002433":"太安退","002435":"ST长康","002502":"ST鼎龙","002505":"鹏都农牧","002610":"ST爱康","002621":"*ST美吉","002665":"ST航高","002699":"*ST美盛","002731":"萃华退","002740":"*ST爱迪","002750":"龙津退","002808":"恒久退","002898":"赛隆退"};
+
+// 由 pipeline/gen_mkt_hist.mjs 回算生成，勿手改。
+// 短线情绪的 250 天历史基准（全 A 个股口径，与盘中 aggSenti 同一套规则）：
+//   zt/dt/touch = 当日涨停 / 跌停 / 曾触板家数（收盘口径，只作背景，不可与盘中比）
+//   red/mid/big = 昨日涨停池今日 红盘率(‰) / 中位涨幅(百分数×100) / 大面率(‰)
+//   promo/pn/touchN = 昨池今日晋级数 / 有效样本数 / 曾触板数
+//   ydtRed/ydtStill/ydtN = 昨日跌停池今日 红盘率(‰) / 仍跌停率(‰) / 有效样本数
+//   zpool = 最近 30 日涨停池 [[code, 连板], …]；dpool = 最近 10 日跌停池 [code, …]
+//   zpx/dpx = 最后一日两池收盘价，运行时作新鲜度探针（命中 < 80% 判历史过期）
+// 250 个交易日（2025-11-21 → 2026-12-02）
+const SENTI_HIST = {"d":["2025-11-21","2025-11-24","2025-11-25","2025-11-26","2025-11-27","2025-11-28","2025-12-01","2025-12-02","2025-12-03","2025-12-04","2025-12-05","2025-12-08","2025-12-09","2025-12-10","2025-12-11","2025-12-12","2025-12-15","2025-12-16","2025-12-17","2025-12-18","2025-12-19","2025-12-22","2025-12-23","2025-12-24","2025-12-25","2025-12-26","2025-12-29","2025-12-30","2025-12-31","2026-01-05","2026-01-06","2026-01-07","2026-01-08","2026-01-09","2026-01-12","2026-01-13","2026-01-14","2026-01-15","2026-01-16","2026-01-19","2026-01-20","2026-01-21","2026-01-22","2026-01-23","2026-01-26","2026-01-27","2026-01-28","2026-01-29","2026-01-30","2026-02-02","2026-02-03","2026-02-04","2026-02-05","2026-02-06","2026-02-09","2026-02-10","2026-02-11","2026-02-12","2026-02-13","2026-02-24","2026-02-25","2026-02-26","2026-02-27","2026-03-02","2026-03-03","2026-03-04","2026-03-05","2026-03-06","2026-03-09","2026-03-10","2026-03-11","2026-03-12","2026-03-13","2026-03-16","2026-03-17","2026-03-18","2026-03-19","2026-03-20","2026-03-23","2026-03-24","2026-03-25","2026-03-26","2026-03-27","2026-03-30","2026-03-31","2026-04-01","2026-04-02","2026-04-03","2026-04-07","2026-04-08","2026-04-09","2026-04-10","2026-04-13","2026-04-14","2026-04-15","2026-04-16","2026-04-17","2026-04-20","2026-04-21","2026-04-22","2026-04-23","2026-04-24","2026-04-27","2026-04-28","2026-04-29","2026-04-30","2026-05-06","2026-05-07","2026-05-08","2026-05-11","2026-05-12","2026-05-13","2026-05-14","2026-05-15","2026-05-18","2026-05-19","2026-05-20","2026-05-21","2026-05-22","2026-05-25","2026-05-26","2026-05-27","2026-05-28","2026-05-29","2026-06-01","2026-06-02","2026-06-03","2026-06-04","2026-06-05","2026-06-08","2026-06-09","2026-06-10","2026-06-11","2026-06-12","2026-06-15","2026-06-16","2026-06-17","2026-06-18","2026-06-22","2026-06-23","2026-06-24","2026-06-25","2026-06-26","2026-06-29","2026-06-30","2026-07-01","2026-07-02","2026-07-03","2026-07-06","2026-07-07","2026-07-08","2026-07-09","2026-07-10","2026-07-13","2026-07-14","2026-07-15","2026-07-16","2026-07-17","2026-07-20","2026-07-21","2026-07-22","2026-07-23","2026-07-24","2026-07-27","2026-07-28","2026-07-29","2026-07-30","2026-07-31","2026-08-03","2026-08-04","2026-08-05","2026-08-06","2026-08-07","2026-08-10","2026-08-11","2026-08-12","2026-08-13","2026-08-14","2026-08-17","2026-08-18","2026-08-19","2026-08-20","2026-08-21","2026-08-24","2026-08-25","2026-08-26","2026-08-27","2026-08-28","2026-08-31","2026-09-01","2026-09-02","2026-09-03","2026-09-04","2026-09-07","2026-09-08","2026-09-09","2026-09-10","2026-09-11","2026-09-14","2026-09-15","2026-09-16","2026-09-17","2026-09-18","2026-09-21","2026-09-22","2026-09-23","2026-09-24","2026-09-28","2026-09-29","2026-09-30","2026-10-08","2026-10-09","2026-10-12","2026-10-13","2026-10-14","2026-10-15","2026-10-16","2026-10-19","2026-10-20","2026-10-21","2026-10-22","2026-10-23","2026-10-26","2026-10-27","2026-10-28","2026-10-29","2026-10-30","2026-11-02","2026-11-03","2026-11-04","2026-11-05","2026-11-06","2026-11-09","2026-11-10","2026-11-11","2026-11-12","2026-11-13","2026-11-16","2026-11-17","2026-11-18","2026-11-19","2026-11-20","2026-11-23","2026-11-24","2026-11-25","2026-11-26","2026-11-27","2026-11-30","2026-12-01","2026-12-02"],"zt":[28,66,78,68,54,70,63,47,47,38,73,74,53,55,33,77,58,40,50,57,72,81,54,76,80,82,74,53,56,108,120,80,94,98,179,66,98,55,56,88,54,81,74,104,75,53,83,86,48,36,68,68,45,58,85,60,51,61,32,94,75,63,76,92,80,44,68,74,42,55,53,52,59,47,39,57,28,30,28,84,83,40,79,63,53,57,27,36,92,122,53,60,62,55,57,79,69,76,53,55,50,59,66,58,101,79,101,100,97,95,57,112,55,55,82,91,62,35,116,105,49,47,103,52,118,65,66,79,74,55,128,70,70,91,147,120,87,93,137,97,97,87,60,106,142,153,92,105,73,34,57,74,91,31,87,72,45,33,55,121,47,128,43,120,66,85,54,102,82,140,104,83,76,103,60,96,62,63,110,80,38,83,58,47,70,57,77,82,87,83,52,46,41,94,74,49,39,40,57,32,91,50,79,104,64,51,52,35,56,56,44,72,48,70,39,36,61,50,55,50,33,82,59,44,71,39,49,132,52,121,85,33,58,95,84,37,38,33,37,42,28,30,151,64,58,70,435,230,71,87],"dt":[79,24,7,5,8,3,4,4,10,14,2,2,7,4,21,15,9,18,21,5,3,7,10,7,0,1,16,12,8,10,1,3,4,1,3,51,15,64,50,25,16,4,2,1,37,2,7,14,52,105,9,8,16,5,3,4,7,14,12,16,3,4,0,8,57,18,3,0,4,4,2,2,13,8,11,4,7,17,85,1,1,11,2,11,4,7,9,29,4,4,4,8,6,4,9,2,3,6,10,5,15,24,36,31,15,15,9,7,2,5,9,4,20,16,19,10,23,29,5,16,19,24,9,57,22,13,10,8,12,36,6,25,36,16,4,7,1,16,3,43,10,18,32,41,10,9,42,23,52,47,46,14,6,186,28,40,42,212,266,27,11,3,25,6,50,11,82,0,9,1,1,2,4,6,2,0,4,13,1,6,131,11,14,15,3,1,3,2,12,0,9,17,9,2,1,9,14,21,18,34,4,2,1,3,5,14,14,62,12,12,16,12,24,10,13,28,12,27,7,5,62,9,27,27,8,51,93,11,22,11,1,15,2,0,3,5,39,68,84,47,83,68,7,4,49,8,1,0,18,1],"touch":[49,92,105,96,89,99,94,69,77,65,102,108,82,87,64,90,92,65,72,82,99,122,81,99,109,106,102,84,78,144,149,130,129,147,248,137,167,77,102,117,73,111,100,131,113,78,121,127,72,57,90,93,59,85,108,75,71,80,43,141,113,91,95,120,109,66,100,101,83,82,75,79,83,70,56,79,41,54,47,110,102,61,96,84,71,100,46,51,124,149,71,89,83,74,88,102,90,93,66,80,74,83,94,73,126,99,137,132,118,132,86,140,91,96,117,107,80,106,140,146,77,76,127,95,164,94,125,107,124,69,153,89,103,154,193,157,120,135,165,149,126,121,99,153,169,233,133,159,123,61,74,103,189,48,109,104,73,46,100,131,90,152,60,134,90,103,78,229,104,166,151,106,103,123,81,108,101,85,127,109,54,136,78,68,99,86,98,105,123,97,74,81,90,120,113,77,65,65,97,57,105,73,106,135,93,82,66,50,68,70,83,91,80,92,71,50,112,75,87,75,58,102,87,74,142,66,81,167,90,157,135,49,109,115,109,78,62,56,60,71,53,44,178,146,97,105,503,273,126,126],"red":[0,786,656,641,368,537,629,587,532,457,553,819,603,453,455,606,579,431,450,633,702,648,556,604,684,638,488,472,481,679,824,500,713,656,837,511,738,357,455,696,693,547,556,581,447,640,623,602,360,500,750,735,441,422,614,694,417,647,361,719,809,587,635,579,587,275,636,603,541,762,636,623,481,322,553,462,561,464,433,714,893,463,513,658,565,434,526,481,528,630,615,547,650,677,527,614,646,725,487,604,545,380,610,538,544,604,722,822,700,646,568,737,423,400,600,605,429,323,657,759,600,551,404,437,615,441,677,621,481,554,545,531,486,500,659,774,636,483,742,526,464,615,471,603,660,662,399,467,419,315,559,561,479,275,677,552,625,356,515,527,579,766,367,698,508,500,417,611,560,805,871,769,542,553,426,683,458,403,651,482,288,395,361,414,447,600,649,610,469,483,361,500,326,756,638,500,469,487,725,482,719,396,680,684,592,422,510,385,571,491,400,614,583,511,371,359,333,541,500,709,340,667,646,508,659,324,487,673,519,385,818,365,636,897,684,369,378,459,515,514,500,357,900,748,406,638,800,977,493,634],"mid":[0,947,178,188,-282,33,277,117,111,0,237,552,162,-125,-112,287,109,-141,-85,287,223,146,45,194,226,174,-38,-86,-24,212,585,13,393,239,723,39,489,-249,-39,345,244,141,88,58,-116,200,159,245,-269,17,392,307,-98,-221,175,229,-35,287,-268,207,288,132,228,165,418,-475,182,65,78,273,119,170,-23,-232,67,-47,45,-112,-295,292,429,-18,76,164,147,-106,19,-125,204,159,95,176,189,114,13,125,110,273,-37,95,114,-67,128,56,56,154,218,343,218,188,60,503,-134,-293,77,224,-44,-182,413,382,179,100,-50,-80,142,-83,322,135,-53,81,107,64,-11,19,206,454,144,-73,372,28,-28,232,-66,198,219,266,-94,-44,-120,-346,254,118,-30,-469,374,157,209,-273,161,71,64,393,-175,348,26,29,-115,193,90,426,556,377,14,111,-84,283,-112,-164,237,-6,-470,-296,-196,-137,-27,150,139,184,-30,-22,-212,10,-165,507,224,64,-99,-15,324,-18,115,-116,136,152,131,-119,26,-255,280,-67,-161,195,145,30,-148,-530,-330,45,244,367,-313,455,230,82,203,-222,-28,155,18,-181,418,-171,501,460,279,-205,-427,-173,21,73,33,-339,999,327,-180,507,560,888,-4,236],"big":[0,179,47,26,162,93,14,48,149,152,158,0,68,57,145,91,66,86,175,20,18,42,37,38,0,13,159,153,58,89,9,76,25,43,10,148,31,306,218,36,23,57,25,14,136,27,57,36,163,104,0,15,74,89,18,47,167,98,164,63,0,27,32,13,65,363,68,15,0,24,0,19,38,119,85,26,105,179,300,0,0,61,77,51,48,113,18,111,56,11,16,57,33,0,109,18,25,0,53,0,36,120,119,15,53,30,0,0,20,10,11,35,99,200,109,25,77,194,86,0,57,82,21,175,58,34,15,61,177,81,73,70,157,86,33,7,0,103,11,80,62,63,138,190,19,14,59,239,114,247,147,70,68,319,129,103,56,244,273,73,25,21,86,0,108,76,107,0,70,0,0,10,96,105,10,0,42,161,0,55,300,263,193,103,21,14,18,26,99,23,145,154,130,0,0,95,143,154,50,89,31,22,40,13,29,141,176,231,86,73,91,45,69,64,57,359,250,115,40,73,240,121,85,85,45,155,282,0,8,192,8,47,0,0,0,143,297,135,182,135,119,429,0,7,250,86,14,0,53,0],"promo":[0,13,12,21,10,10,17,14,11,9,11,26,17,16,9,12,13,12,8,16,14,16,18,14,21,21,18,18,11,14,41,23,26,20,42,30,20,13,5,10,13,11,17,11,16,14,10,20,7,10,10,12,10,8,15,21,11,17,5,7,18,9,11,20,37,6,7,8,11,6,10,8,8,6,11,7,8,7,5,6,23,11,11,14,8,5,6,4,7,11,12,12,9,10,11,8,13,15,8,8,9,8,9,11,11,18,18,20,18,19,17,17,16,7,9,19,10,7,11,23,13,8,9,9,11,16,11,10,6,14,10,15,11,11,11,31,20,14,24,22,13,16,8,9,19,24,17,16,7,6,9,6,9,10,7,15,9,7,8,5,12,15,18,9,19,11,11,10,17,20,32,21,14,13,16,17,22,11,15,18,8,5,13,10,8,13,16,17,18,18,15,9,7,13,19,15,9,7,11,7,12,9,12,22,24,12,13,7,10,12,10,12,18,12,13,6,6,11,14,16,9,12,15,13,8,10,9,11,18,13,22,12,10,19,19,11,7,11,6,8,5,4,17,31,15,17,30,149,23,14],"pn":[0,28,64,78,68,54,70,63,47,46,38,72,73,53,55,33,76,58,40,49,57,71,81,53,76,80,82,72,52,56,108,118,80,93,98,176,65,98,55,56,88,53,81,74,103,75,53,83,86,48,36,68,68,45,57,85,60,51,61,32,94,75,63,76,92,80,44,68,74,42,55,53,52,59,47,39,57,28,30,28,84,82,39,79,62,53,57,27,36,92,122,53,60,62,55,57,79,69,76,53,55,50,59,65,57,101,79,101,100,96,95,57,111,55,55,81,91,62,35,116,105,49,47,103,52,118,65,66,79,74,55,128,70,70,91,146,118,87,93,137,97,96,87,58,106,142,153,92,105,73,34,57,73,91,31,87,72,45,33,55,121,47,128,43,120,66,84,54,100,82,140,104,83,76,101,60,96,62,63,110,80,38,83,58,47,70,57,77,81,87,83,52,46,41,94,74,49,39,40,56,32,91,50,79,103,64,51,52,35,55,55,44,72,47,70,39,36,61,50,55,50,33,82,59,44,71,39,49,131,52,121,85,33,58,95,84,37,37,33,37,42,28,30,151,64,58,70,435,227,71],"touchN":[0,20,17,32,16,10,21,18,21,16,14,31,23,21,16,13,20,14,13,20,19,25,25,17,29,26,25,25,14,19,47,31,35,34,53,59,30,17,16,16,22,16,19,13,24,19,14,29,14,14,13,20,14,9,17,25,15,17,8,10,23,14,15,26,44,8,14,12,17,13,15,12,11,11,12,8,11,8,7,11,29,19,15,17,12,11,10,10,9,14,20,14,16,14,16,13,16,20,10,14,14,14,13,14,12,21,18,26,24,26,25,21,28,9,13,24,13,14,11,31,20,15,10,19,15,23,21,14,16,16,11,23,16,15,17,39,29,17,27,36,17,24,16,19,22,31,20,18,14,10,12,14,20,12,8,18,14,11,16,5,21,18,29,14,29,15,18,17,21,28,46,28,16,20,20,18,29,16,19,29,12,7,17,15,12,22,16,25,26,20,24,18,14,16,31,20,18,16,17,16,15,16,14,23,28,18,16,12,11,14,15,17,28,16,19,8,9,16,17,19,15,16,27,17,13,16,11,15,33,19,38,15,20,24,27,29,11,15,11,17,11,6,18,56,19,23,33,169,39,23],"ydtRed":[0,152,583,286,0,125,667,750,250,200,714,500,0,286,0,95,267,222,278,476,400,333,143,300,286,0,0,188,83,250,200,0,0,250,0,333,176,0,125,240,120,250,500,0,0,514,0,286,429,96,514,889,125,250,800,667,250,0,286,500,313,0,250,0,0,421,167,1000,0,500,750,0,0,308,125,364,250,143,118,812,0,0,545,0,273,250,429,111,517,500,750,500,125,333,0,333,0,0,333,100,400,267,261,257,333,167,333,111,143,500,400,0,750,200,313,316,100,130,483,200,63,211,167,222,351,591,231,0,250,0,667,0,120,361,438,500,286,0,250,667,349,200,167,125,585,400,111,119,43,135,404,239,143,167,478,250,200,119,57,680,370,545,333,640,167,200,182,805,0,889,0,0,1000,250,833,1000,0,750,462,0,0,374,182,357,467,333,0,333,1000,333,0,333,353,444,500,1000,222,0,95,167,294,500,0,0,333,200,429,286,435,167,0,188,250,391,100,77,429,83,370,429,0,323,222,185,481,0,39,602,182,773,364,0,733,0,0,667,0,77,44,167,85,72,603,571,0,245,500,1000,0,333],"ydtStill":[0,215,42,143,400,0,0,0,250,0,0,0,500,0,250,190,67,222,222,0,200,0,429,100,0,0,0,250,167,125,0,0,333,0,0,667,157,667,375,340,240,125,250,0,0,0,500,0,71,615,86,0,125,0,0,0,0,429,71,83,188,333,0,0,375,35,0,0,0,250,0,0,0,77,0,91,0,0,176,12,1000,1000,0,500,91,0,286,556,34,250,0,500,0,0,500,111,0,667,500,200,200,0,87,114,111,0,67,333,143,0,200,111,250,250,125,316,300,130,34,600,125,263,167,444,35,45,0,100,0,250,0,333,80,139,125,250,0,0,63,0,70,300,56,156,73,200,444,119,348,154,170,87,143,333,81,286,425,667,538,64,222,0,0,0,333,100,545,0,0,0,0,1000,0,250,0,0,0,250,0,0,500,46,91,214,67,0,0,0,0,0,0,222,118,0,0,0,222,231,238,444,59,0,0,1000,0,0,214,143,97,250,333,125,333,130,300,308,36,500,74,0,400,48,333,148,111,375,255,32,182,0,0,1000,0,0,0,0,200,410,412,333,468,361,44,0,750,20,0,0,0,0],"ydtN":[0,79,24,7,5,8,3,4,4,10,14,2,2,7,4,21,15,9,18,21,5,3,7,10,7,0,1,16,12,8,10,1,3,4,1,3,51,15,64,50,25,16,4,2,1,37,2,7,14,52,105,9,8,16,5,3,4,7,14,12,16,3,4,0,8,57,18,3,0,4,4,2,2,13,8,11,4,7,17,85,1,1,11,2,11,4,7,9,29,4,4,4,8,6,4,9,2,3,6,10,5,15,23,35,27,12,15,9,7,2,5,9,4,20,16,19,10,23,29,5,16,19,24,9,57,22,13,10,8,12,36,6,25,36,16,4,7,1,16,3,43,10,18,32,41,10,9,42,23,52,47,46,14,6,186,28,40,42,212,266,27,11,3,25,6,50,11,82,0,9,1,1,2,4,6,2,0,4,13,1,6,131,11,14,15,3,1,3,2,12,0,9,17,9,2,1,9,13,21,18,34,4,2,1,3,5,14,14,62,12,12,16,12,23,10,13,28,12,27,7,5,62,9,27,27,8,51,93,11,22,11,1,15,2,0,3,5,39,68,84,47,83,68,7,4,49,8,1,0,18],"zpool":{"2026-10-22":[["600192",1],["600202",2],["600261",1],["600293",3],["600698",1],["600838",2],["601091",1],["601999",2],["603028",1],["603089",1],["603138",2],["603278",5],["603280",1],["603330",2],["603350",1],["603370",1],["603528",1],["603728",1],["603933",1],["000530",1],["000678",1],["001360",1],["002076",3],["002097",1],["002249",1],["002307",1],["002535",1],["002724",5],["002983",1],["003021",1],["300839",1],["301023",1],["301502",1]],"2026-10-23":[["600094",1],["600187",1],["600215",1],["600303",1],["600506",1],["600745",1],["600785",1],["600838",3],["600865",1],["601519",1],["603028",2],["603081",1],["603089",2],["603160",1],["603171",1],["603278",6],["603280",2],["603286",1],["603337",1],["603341",1],["603448",1],["603466",1],["603528",2],["603677",1],["603713",1],["603721",1],["603838",1],["603859",1],["603901",1],["603933",2],["605488",1],["688071",1],["688368",1],["688686",1],["688787",1],["688836",1],["000156",1],["000559",1],["000678",2],["000700",1],["000810",1],["000972",1],["001216",1],["001283",1],["001298",1],["001301",1],["001328",1],["001359",1],["002009",1],["002026",1],["002077",1],["002241",1],["002322",1],["002343",1],["002354",1],["002380",1],["002421",1],["002439",1],["002474",1],["002535",2],["002612",1],["002687",1],["002724",6],["002747",1],["002812",1],["002931",1],["002945",1],["002982",1],["002979",1],["002988",1],["003021",2],["300296",1],["300307",1],["300369",1],["300561",1],["300584",1],["301101",1],["301313",1],["301428",1],["301502",2],["301660",1],["301699",1]],"2026-10-26":[["600094",2],["600180",1],["600476",1],["600558",1],["600826",1],["600822",1],["600838",4],["600980",1],["601900",1],["603021",1],["603028",3],["603089",3],["603138",1],["603200",1],["603258",1],["603337",2],["603331",1],["603528",3],["603657",1],["603683",1],["603716",1],["603719",1],["603901",2],["603955",1],["605333",1],["605488",2],["688386",1],["688585",1],["688648",1],["000411",1],["000559",2],["000635",1],["000639",1],["000678",3],["000700",2],["000810",2],["000995",1],["001219",1],["001225",1],["001318",1],["001317",1],["001331",1],["002086",1],["002093",1],["002095",1],["002178",1],["002535",3],["002578",1],["002696",1],["002708",1],["002795",1],["002820",1],["002869",1],["002931",2],["300916",1],["300949",1],["300976",1],["301314",1],["301502",3]],"2026-10-27":[["600303",1],["600626",1],["600715",1],["600785",1],["600828",1],["600826",2],["600838",5],["600865",1],["601086",1],["601566",1],["601956",1],["603028",4],["603037",1],["603370",1],["603376",1],["603528",4],["603565",1],["603758",1],["603813",1],["603843",1],["605333",2],["000058",1],["000678",4],["000888",1],["001219",2],["001318",2],["001331",2],["001400",1],["002011",1],["002093",2],["002187",1],["002205",1],["002249",1],["002284",1],["002623",1],["002708",2],["002724",1],["002823",1],["002820",2],["300504",1],["300539",1],["301314",2],["301479",1],["301682",1]],"2026-10-28":[["600078",1],["600173",1],["600601",1],["600715",2],["600828",2],["601956",2],["603006",1],["603037",2],["603061",1],["603081",1],["603109",1],["603131",1],["603135",1],["603219",1],["603226",1],["603303",1],["603337",1],["603418",1],["603533",1],["603612",1],["603626",1],["603633",1],["603667",1],["603680",1],["603868",1],["603897",1],["603926",1],["603920",1],["603992",1],["605060",1],["605288",1],["605366",1],["605488",1],["605566",1],["688045",1],["688137",1],["000554",1],["000559",1],["000670",1],["000678",5],["001219",3],["001270",1],["001296",1],["001400",2],["002164",1],["002172",1],["002265",1],["002534",1],["002526",1],["002636",1],["002696",1],["002708",3],["002741",1],["002816",1],["002862",1],["002879",1],["002889",1],["002915",1],["002943",1],["002962",1],["002975",1],["003028",1],["300006",1],["300291",1],["300613",1],["300806",1],["301080",1],["301261",1],["301359",1],["301488",1],["301525",1]],"2026-10-29":[["600118",1],["600261",1],["600428",1],["600501",1],["600576",1],["600592",1],["600643",1],["600715",3],["600997",1],["601188",1],["601956",3],["603006",2],["603103",1],["603131",2],["603382",1],["603536",1],["603703",1],["605179",1],["605338",1],["605598",1],["000530",1],["000701",1],["001219",4],["001225",1],["002086",1],["002149",1],["002172",2],["002277",1],["002275",1],["002526",2],["002531",1],["002565",1],["002679",1],["002708",4],["002865",1],["002862",2],["002943",2],["003032",1],["301079",1]],"2026-10-30":[["600113",1],["600189",1],["600215",1],["600261",2],["600258",1],["600285",1],["600510",1],["600721",1],["600745",1],["601083",1],["603029",1],["603131",3],["603198",1],["603200",1],["603233",1],["603273",1],["603587",1],["603703",2],["605058",1],["605169",1],["605338",2],["688045",1],["688066",1],["000417",1],["000410",1],["000525",1],["000568",1],["000596",1],["000676",1],["000716",1],["000897",1],["000995",1],["001219",5],["001287",1],["002088",1],["002086",2],["002172",3],["002275",2],["002365",1],["002432",1],["002582",1],["002636",1],["002652",1],["002946",1],["003032",2],["300030",1],["301132",1],["301187",1],["301520",1]],"2026-11-02":[["600020",1],["600088",1],["600109",1],["600199",1],["600189",2],["600229",1],["600259",1],["600261",3],["600293",1],["600299",1],["600302",1],["600345",1],["600363",1],["600506",1],["600537",1],["600556",1],["600570",1],["600576",1],["600633",1],["600640",1],["600715",1],["600734",1],["600754",1],["600779",1],["600801",1],["600865",1],["600892",1],["600960",1],["601019",1],["601086",1],["601099",1],["601339",1],["601599",1],["601595",1],["601999",1],["603016",1],["603096",1],["603108",1],["603110",1],["603138",1],["603171",1],["603258",1],["603383",1],["603466",1],["603533",1],["603587",2],["603598",1],["603636",1],["603633",1],["603628",1],["603713",1],["603721",1],["603755",1],["603863",1],["603880",1],["603887",1],["603955",1],["603989",1],["605189",1],["605287",1],["605288",1],["605303",1],["605333",1],["605577",1],["688175",1],["688376",1],["688518",1],["688596",1],["000037",1],["000156",1],["000417",2],["000410",2],["000525",2],["000530",1],["000599",1],["000607",1],["000681",1],["000678",1],["000819",1],["000892",1],["000917",1],["000995",2],["001219",6],["001216",1],["001230",1],["001225",1],["001266",1],["001330",1],["002029",1],["002045",1],["002058",1],["002094",1],["002086",3],["002095",1],["002174",1],["002172",4],["002187",1],["002181",1],["002238",1],["002275",3],["002291",1],["002292",1],["002362",1],["002368",1],["002425",1],["002558",1],["002578",1],["002623",1],["002634",1],["002712",1],["002811",1],["002827",1],["002929",1],["002940",1],["002949",1],["002983",1],["002995",1],["003019",1],["300010",1],["300085",1],["300182",1],["300377",1],["300413",1],["300426",1],["300508",1],["300556",1],["300781",1],["300788",1],["301052",1],["301218",1],["301262",1],["301326",1]],"2026-11-03":[["600241",1],["600261",4],["600293",2],["600327",1],["600358",1],["600537",2],["600558",1],["600630",1],["600715",2],["600734",2],["600778",1],["600802",1],["600892",2],["601123",1],["601188",1],["601366",1],["601566",1],["601599",2],["603258",2],["603289",1],["603381",1],["603402",1],["603906",1],["605388",1],["605378",1],["605577",2],["000151",1],["000599",2],["000591",1],["000608",1],["000679",1],["000838",1],["000995",3],["001318",1],["002029",2],["002058",2],["002088",1],["002086",4],["002105",1],["002292",2],["002300",1],["002522",1],["002578",2],["002580",1],["002652",1],["002692",1],["002696",1],["002805",1],["002827",2],["002992",1],["300010",2],["301513",1]],"2026-11-04":[["600180",1],["600206",1],["600371",1],["600391",1],["600537",3],["600547",1],["600584",1],["600641",1],["600699",1],["600892",3],["600988",1],["601069",1],["601123",2],["601212",1],["601208",1],["601599",3],["603048",1],["603061",1],["603067",1],["603115",1],["603127",1],["603186",1],["603203",1],["603248",1],["603256",1],["603259",1],["603283",1],["603381",2],["603595",1],["603598",1],["603657",1],["603662",1],["603767",1],["603777",1],["603773",1],["603893",1],["603950",1],["603955",1],["605111",1],["605287",1],["605288",1],["605488",1],["605376",1],["605577",3],["688037",1],["688072",1],["688200",1],["688361",1],["688409",1],["688507",1],["688517",1],["688536",1],["688596",1],["688652",1],["688809",1],["688835",1],["000017",1],["000096",1],["000426",1],["000506",1],["000530",1],["000603",1],["000657",1],["000679",2],["000919",1],["000962",1],["000975",1],["001233",1],["001282",1],["001337",1],["001339",1],["001359",1],["001360",1],["001389",1],["002008",1],["002058",3],["002081",1],["002088",2],["002155",1],["002156",1],["002222",1],["002275",1],["002309",1],["002317",1],["002353",1],["002364",1],["002371",1],["002388",1],["002409",1],["002428",1],["002436",1],["002463",1],["002529",1],["002536",1],["002565",1],["002578",3],["002636",1],["002652",2],["002674",1],["002716",1],["002741",1],["002811",1],["002821",1],["002827",3],["002876",1],["002916",1],["002971",1],["002975",1],["002980",1],["002992",2],["003021",1],["003033",1],["300139",1],["300489",1],["300666",1],["300788",1],["300943",1],["301070",1],["301583",1],["301658",1],["301697",1]],"2026-11-05":[["600206",2],["600261",1],["600396",1],["600481",1],["600537",4],["600539",1],["600569",1],["600641",2],["600683",1],["600865",1],["600986",1],["601599",4],["601929",1],["603068",1],["603098",1],["603151",1],["603185",1],["603212",1],["603297",1],["603313",1],["603381",3],["603500",1],["603598",2],["603657",2],["603682",1],["603699",1],["603737",1],["603876",1],["603893",2],["603956",1],["603959",1],["603990",1],["605069",1],["605188",1],["605287",2],["605339",1],["605488",2],["688109",1],["688316",1],["688429",1],["688648",1],["000017",2],["000029",1],["000428",1],["000533",1],["000603",2],["000635",1],["000700",1],["000710",1],["000889",1],["000995",1],["001269",1],["001330",1],["001360",2],["001393",1],["002045",1],["002081",2],["002088",3],["002086",1],["002131",1],["002135",1],["002309",2],["002307",1],["002313",1],["002318",1],["002343",1],["002388",2],["002421",1],["002506",1],["002529",2],["002565",2],["002578",4],["002596",1],["002773",1],["002865",1],["002929",1],["003033",2],["300049",1],["300071",1],["300093",1],["300493",1],["300709",1],["301000",1],["301209",1],["301697",2]],"2026-11-06":[["600156",1],["600207",1],["600229",1],["600261",2],["600278",1],["600327",1],["600371",1],["600537",5],["600540",1],["601188",1],["601599",5],["601595",1],["603366",1],["603381",4],["603657",3],["605339",2],["000525",1],["000595",1],["001258",1],["001308",1],["001316",1],["002088",4],["002086",2],["002310",1],["002388",3],["002578",5],["002712",1],["002889",1],["002929",2],["002973",1],["300237",1],["300686",1],["301697",3]],"2026-11-09":[["600121",1],["600278",2],["600327",2],["600408",1],["600609",1],["600715",1],["600776",1],["600792",1],["600838",1],["600853",1],["600892",1],["601188",2],["603121",1],["603286",1],["603366",2],["603389",1],["603660",1],["603683",1],["603703",1],["603706",1],["603843",1],["603920",1],["688585",1],["000026",1],["000525",2],["000530",1],["000669",1],["000823",1],["001226",1],["001316",2],["001331",1],["001379",1],["001388",1],["001390",1],["002037",1],["002086",3],["002124",1],["002149",1],["002172",1],["002310",2],["002323",1],["002347",1],["002488",1],["002565",1],["002578",6],["002596",1],["002638",1],["002639",1],["002708",1],["002811",1],["002864",1],["002889",2],["002913",1],["002931",1],["003004",1],["301010",1],["301226",1],["301718",1]],"2026-11-10":[["600261",1],["600281",1],["600327",3],["600408",2],["600510",1],["600530",1],["600609",2],["600715",2],["600778",1],["600793",1],["600829",1],["600892",2],["601188",3],["601595",1],["603037",1],["603058",1],["603121",2],["603215",1],["603278",1],["603286",2],["603283",1],["603366",3],["603381",1],["603466",1],["603536",1],["603533",1],["603602",1],["603598",1],["603666",1],["603679",1],["603703",2],["603706",2],["603809",1],["603893",1],["603955",1],["605255",1],["605258",1],["605488",1],["605398",1],["605577",1],["605598",1],["688611",1],["688781",1],["000530",2],["000593",1],["000678",1],["000782",1],["000810",1],["001232",1],["001226",2],["001308",1],["001318",1],["001314",1],["001339",1],["001379",2],["002009",1],["002021",1],["002036",1],["002045",1],["002048",1],["002160",1],["002209",1],["002238",1],["002303",1],["002310",3],["002313",1],["002324",1],["002343",1],["002347",2],["002376",1],["002425",1],["002432",1],["002501",1],["002535",1],["002578",7],["002614",1],["002623",2],["002631",1],["002664",1],["002708",2],["002865",1],["002861",1],["002870",1],["002876",1],["002905",1],["002931",2],["002981",1],["002995",1],["300052",1],["300264",1],["300426",1],["300556",1],["300613",1],["301255",1],["301314",1]],"2026-11-11":[["600076",1],["600103",1],["600162",1],["600228",1],["600293",1],["600327",4],["600629",1],["600715",3],["600776",1],["600876",1],["601595",2],["601869",1],["603028",1],["603040",1],["603042",1],["603083",1],["603135",1],["603228",1],["603258",1],["603289",1],["603330",1],["603366",4],["603396",1],["603466",2],["603536",2],["603586",1],["603706",3],["603730",1],["603725",1],["605255",2],["605488",2],["688135",1],["688498",1],["000026",1],["000407",1],["000545",1],["000631",1],["000635",1],["000678",2],["001282",1],["001339",2],["001331",1],["002076",1],["002110",1],["002148",1],["002154",1],["002160",2],["002164",1],["002209",2],["002281",1],["002278",1],["002313",2],["002362",1],["002384",1],["002425",2],["002463",1],["002520",1],["002529",1],["002593",1],["002623",3],["002633",1],["002703",1],["002713",1],["002708",3],["002765",1],["002779",1],["002795",1],["002837",1],["002861",2],["002886",1],["002916",1],["002913",1],["002919",1],["002931",3],["002957",1],["002975",1],["002980",1],["003032",1],["300473",1],["300990",1],["301052",1],["301486",1],["301596",1],["301636",1]],"2026-11-12":[["600327",5],["600467",1],["600558",1],["600569",1],["600802",1],["600853",1],["600857",1],["601091",1],["601188",1],["601566",1],["601606",1],["601929",1],["603135",2],["603175",1],["603366",5],["603396",2],["603536",3],["603706",4],["603725",2],["603958",1],["605169",1],["605255",3],["605222",1],["000573",1],["000995",1],["001358",1],["002021",1],["002086",1],["002148",2],["002172",1],["002187",1],["002205",1],["002593",2],["002623",4],["002628",1],["002693",1],["002696",1]],"2026-11-13":[["600410",1],["600467",2],["600537",1],["600651",1],["600715",1],["600977",1],["603103",1],["603166",1],["603286",1],["603396",3],["603636",1],["603686",1],["603767",1],["603928",1],["605255",4],["605318",1],["000595",1],["000665",1],["000766",1],["000819",1],["001358",2],["001393",1],["002042",1],["002124",1],["002148",3],["002187",2],["002205",2],["002425",1],["002520",1],["002548",1],["002685",1],["002739",1],["002748",1],["002819",1],["002853",1],["002905",1],["300237",1],["300528",1]],"2026-11-16":[["600386",1],["600530",1],["600715",2],["600822",1],["600936",1],["601188",1],["601929",1],["603118",1],["603983",1],["605378",1],["000156",1],["000521",1],["000533",1],["000595",2],["000628",1],["000819",2],["001318",1],["002035",1],["002058",1],["002148",4],["002187",3],["002205",3],["002356",1],["002419",1],["002425",2],["002548",2],["002685",2],["002748",2],["002861",1],["002905",2],["002959",1],["300530",1],["300824",1]],"2026-11-17":[["600202",1],["600206",1],["600261",1],["600410",1],["600467",1],["600619",1],["600770",1],["600881",1],["600936",2],["603030",1],["603078",1],["603206",1],["603297",1],["603324",1],["603931",1],["000521",2],["000533",2],["000707",1],["002226",1],["002242",1],["002451",1],["002535",1],["002584",1],["002652",1],["002685",3],["002771",1],["002843",1],["002855",1],["002861",2],["002889",1],["002912",1],["002959",2],["002983",1],["300786",1],["301209",1],["301288",1],["301391",1]],"2026-11-18":[["600162",1],["600156",1],["600186",1],["600238",1],["600336",1],["600405",1],["600410",2],["600839",1],["603030",2],["603220",1],["603324",2],["603629",1],["603657",1],["603887",1],["603985",1],["688316",1],["688757",1],["000010",1],["000158",1],["000410",1],["000707",2],["000711",1],["000815",1],["000889",1],["000980",1],["002042",1],["002148",1],["002197",1],["002194",1],["002272",1],["002403",1],["002463",1],["002685",4],["002771",2],["002843",2],["002916",1],["002929",1],["002955",1],["300324",1],["300991",1],["301391",2],["301396",1]],"2026-11-19":[["600156",2],["600520",1],["600530",1],["600619",1],["601616",1],["603030",3],["603078",1],["603324",3],["603813",1],["603931",1],["603928",1],["605178",1],["000610",1],["000656",1],["000678",1],["000711",2],["000838",1],["001358",1],["002077",1],["002146",1],["002165",1],["002242",1],["002418",1],["002420",1],["002579",1],["002771",3],["301030",1],["301348",1]],"2026-11-20":[["600327",1],["600340",1],["600360",1],["600371",1],["600467",1],["603004",1],["603324",4],["603386",1],["603466",1],["603948",1],["603960",1],["605018",1],["605058",1],["605577",1],["000530",1],["000593",1],["000607",1],["000823",1],["000838",2],["002086",1],["002199",1],["002548",1],["002579",2],["002642",1],["002749",1],["002741",1],["002771",4],["300812",1],["301132",1],["301313",1]],"2026-11-23":[["600103",1],["600156",1],["600243",1],["600327",2],["600340",2],["600467",2],["600814",1],["600838",1],["600980",1],["601188",1],["601177",1],["601599",1],["601595",1],["601689",1],["603004",2],["603009",1],["603021",1],["603037",1],["603040",1],["603048",1],["603051",1],["603103",1],["603119",1],["603127",1],["603131",1],["603151",1],["603166",1],["603175",1],["603179",1],["603236",1],["603278",1],["603286",1],["603283",1],["603305",1],["603324",5],["603337",1],["603516",1],["603528",1],["603533",1],["603598",1],["603626",1],["603662",1],["603666",1],["603667",1],["603706",1],["603728",1],["603893",1],["603901",1],["603926",1],["603920",1],["603960",2],["605018",2],["605287",1],["605288",1],["605488",1],["605398",1],["605577",2],["688004",1],["688033",1],["688069",1],["688203",1],["688286",1],["688585",1],["688611",1],["688667",1],["688787",1],["688836",1],["000026",1],["000530",2],["000559",1],["000593",2],["000636",1],["000678",1],["000700",1],["000711",1],["000766",1],["000819",1],["001229",1],["001278",1],["001266",1],["001283",1],["001326",1],["001331",1],["001330",1],["001360",1],["001358",1],["001400",1],["002009",1],["002036",1],["002046",1],["002045",1],["002086",2],["002122",1],["002148",1],["002164",1],["002173",1],["002172",1],["002199",2],["002242",1],["002248",1],["002249",1],["002289",1],["002343",1],["002414",1],["002527",1],["002548",2],["002565",1],["002579",3],["002584",1],["002623",1],["002642",2],["002655",1],["002687",1],["002685",1],["002696",1],["002703",1],["002708",1],["002724",1],["002747",1],["002771",5],["002815",1],["002896",1],["002913",1],["002931",1],["002983",1],["003021",1],["003028",1],["003032",1],["003041",1],["003033",1],["300006",1],["300007",1],["300243",1],["300508",1],["300703",1],["300721",1],["300829",1],["301000",1],["301010",1],["301030",1],["301052",1],["301218",1],["301252",1],["301265",1],["301261",1],["301313",2],["301318",1],["301413",1],["301502",1],["301529",1],["301575",1]],"2026-11-24":[["600180",1],["600189",1],["600261",1],["600381",1],["600400",1],["600530",1],["600722",1],["600715",1],["600814",2],["600818",1],["601599",2],["603001",1],["603021",2],["603030",1],["603040",2],["603103",2],["603206",1],["603266",1],["603359",1],["603360",1],["603516",2],["603608",1],["603626",2],["603662",2],["603666",2],["603725",1],["603813",1],["603926",2],["603956",1],["603960",3],["605018",3],["605222",1],["605488",2],["688078",1],["001229",2],["001278",2],["001358",2],["002036",2],["002086",3],["002122",2],["002164",2],["002242",2],["002348",1],["002387",1],["002548",3],["002579",4],["002611",1],["002651",1],["002685",2],["002708",2],["002724",2],["002827",1],["002856",1],["002872",1],["002931",2],["300205",1],["300338",1],["300539",1],["300652",1],["300703",2],["301189",1],["301252",2],["301413",2],["301575",2]],"2026-11-25":[["600088",1],["600103",1],["600180",2],["600223",1],["600227",1],["600229",1],["600280",1],["600340",1],["600467",1],["600722",2],["600814",3],["600829",1],["601086",1],["603030",2],["603069",1],["603122",1],["603324",1],["603360",2],["603708",1],["603887",1],["603926",3],["603960",4],["605136",1],["605577",1],["688066",1],["000078",1],["000593",1],["000702",1],["000756",1],["000826",1],["000838",1],["000908",1],["002038",1],["002069",1],["002122",3],["002145",1],["002144",1],["002164",3],["002197",1],["002242",3],["002275",1],["002480",1],["002548",4],["002579",5],["002642",1],["002651",2],["002728",1],["002820",1],["002861",1],["002864",1],["002872",2],["002900",1],["300086",1],["300290",1],["300703",3],["301066",1],["301089",1],["301211",1]],"2026-11-26":[["600103",2],["600127",1],["600180",3],["600185",1],["600227",2],["600229",2],["600280",2],["600340",2],["600467",2],["600499",1],["600520",1],["600567",1],["600628",1],["600629",1],["600691",1],["600722",3],["600814",4],["600963",1],["603030",3],["603051",1],["603109",1],["603118",1],["603166",1],["603203",1],["603278",1],["603324",2],["603373",1],["603386",1],["603396",1],["603586",1],["603687",1],["603703",1],["603708",2],["603960",5],["605058",1],["000158",1],["000530",1],["000603",1],["000678",1],["000798",1],["000889",1],["000912",1],["000993",1],["002081",1],["002077",1],["002086",1],["002144",2],["002148",1],["002141",1],["002197",2],["002199",1],["002226",1],["002246",1],["002261",1],["002298",1],["002453",1],["002470",1],["002565",1],["002639",1],["002651",3],["002713",1],["002789",1],["002815",1],["002843",1],["002872",3],["002949",1],["003040",1],["300324",1],["301059",1],["301190",1]],"2026-11-27":[["600071",1],["600095",1],["600107",1],["600105",1],["600114",1],["600162",1],["600183",1],["600186",1],["600180",4],["600176",1],["600206",1],["600243",1],["600246",1],["600280",3],["600330",1],["600345",1],["600353",1],["600378",1],["600410",1],["600446",1],["600460",1],["600487",1],["600498",1],["600520",2],["600536",1],["600552",1],["600561",1],["600567",2],["600571",1],["600584",1],["600589",1],["600602",1],["600619",1],["600641",1],["600651",1],["600666",1],["600667",1],["600683",1],["600730",1],["600797",1],["600825",1],["600839",1],["600850",1],["600895",1],["601133",1],["601208",1],["601519",1],["601789",1],["601869",1],["603005",1],["603002",1],["603015",1],["603009",1],["603011",1],["603019",1],["603037",1],["603030",4],["603038",1],["603033",1],["603031",1],["603040",1],["603045",1],["603052",1],["603051",2],["603063",1],["603061",1],["603068",1],["603067",1],["603083",1],["603078",1],["603080",1],["603090",1],["603119",1],["603124",1],["603127",1],["603138",1],["603163",1],["603175",1],["603171",1],["603172",1],["603186",1],["603203",2],["603220",1],["603213",1],["603228",1],["603256",1],["603236",1],["603269",1],["603285",1],["603283",1],["603305",1],["603303",1],["603306",1],["603296",1],["603297",1],["603316",1],["603322",1],["603319",1],["603337",1],["603358",1],["603380",1],["603375",1],["603373",2],["603386",2],["603407",1],["603400",1],["603421",1],["603496",1],["603459",1],["603608",1],["603636",1],["603626",1],["603629",1],["603655",1],["603650",1],["603661",1],["603663",1],["603667",1],["603679",1],["603687",2],["603683",1],["603688",1],["603678",1],["603680",1],["603690",1],["603722",1],["603739",1],["603738",1],["603757",1],["603773",1],["603800",1],["603859",1],["603893",1],["603895",1],["603901",1],["603912",1],["603931",1],["603927",1],["603929",1],["603918",1],["603922",1],["603917",1],["603950",1],["603938",1],["603936",1],["603955",1],["603956",1],["603960",6],["603986",1],["603978",1],["603989",1],["603990",1],["603997",1],["605111",1],["605118",1],["605178",1],["605168",1],["605208",1],["605255",1],["605289",1],["605318",1],["605358",1],["605389",1],["605398",1],["605376",1],["605588",1],["688019",1],["688012",1],["688037",1],["688035",1],["688048",1],["688069",1],["688072",1],["688082",1],["688120",1],["688147",1],["688141",1],["688143",1],["688172",1],["688195",1],["688205",1],["688200",1],["688313",1],["688343",1],["688347",1],["688361",1],["688362",1],["688372",1],["688371",1],["688419",1],["688409",1],["688432",1],["688498",1],["688485",1],["688502",1],["688521",1],["688515",1],["688535",1],["688530",1],["688552",1],["688545",1],["688585",1],["688596",1],["688593",1],["688605",1],["688610",1],["688629",1],["688627",1],["688630",1],["688636",1],["688652",1],["688668",1],["688691",1],["688693",1],["688702",1],["688757",1],["688729",1],["688785",1],["688788",1],["688797",1],["688807",1],["688809",1],["688820",1],["688827",1],["000021",1],["000026",1],["000029",1],["000032",1],["000034",1],["000056",1],["000062",1],["000066",1],["000070",1],["000158",2],["000409",1],["000426",1],["000510",1],["000555",1],["000571",1],["000573",1],["000603",2],["000628",1],["000636",1],["000657",1],["000700",1],["000766",1],["000811",1],["000818",1],["000859",1],["000889",2],["000935",1],["000948",1],["000938",1],["000962",1],["000977",1],["000988",1],["001212",1],["001228",1],["001225",1],["001267",1],["001306",1],["001309",1],["001326",1],["001339",1],["001373",1],["001388",1],["001389",1],["001393",1],["002008",1],["002025",1],["002046",1],["002048",1],["002065",1],["002080",1],["002081",2],["002077",2],["002123",1],["002122",1],["002119",1],["002144",3],["002152",1],["002156",1],["002164",1],["002185",1],["002197",3],["002190",1],["002199",2],["002213",1],["002222",1],["002219",1],["002253",1],["002261",2],["002272",1],["002281",1],["002290",1],["002298",2],["002305",1],["002331",1],["002335",1],["002348",1],["002338",1],["002344",1],["002353",1],["002364",1],["002368",1],["002371",1],["002384",1],["002396",1],["002403",1],["002406",1],["002409",1],["002428",1],["002436",1],["002453",2],["002463",1],["002480",1],["002484",1],["002491",1],["002492",1],["002527",1],["002534",1],["002536",1],["002552",1],["002565",2],["002575",1],["002614",1],["002631",1],["002636",1],["002642",1],["002649",1],["002647",1],["002657",1],["002655",1],["002651",4],["002667",1],["002670",1],["002674",1],["002687",1],["002713",2],["002708",1],["002723",1],["002730",1],["002757",1],["002768",1],["002785",1],["002787",1],["002779",1],["002819",1],["002815",2],["002816",1],["002825",1],["002843",2],["002837",1],["002850",1],["002851",1],["002855",1],["002859",1],["002872",4],["002870",1],["002871",1],["002885",1],["002889",1],["002897",1],["002903",1],["002921",1],["002916",1],["002913",1],["002930",1],["002929",1],["002943",1],["002938",1],["002947",1],["002963",1],["002965",1],["002957",1],["002972",1],["002971",1],["002975",1],["002976",1],["002980",1],["002979",1],["002990",1],["002988",1],["003005",1],["003007",1],["003019",1],["003018",1],["003026",1],["003021",1],["003031",1],["003036",1],["003033",1],["003040",2],["003043",1],["300047",1],["300085",1],["300192",1],["300324",2],["300339",1],["300363",1],["300377",1],["300461",1],["300473",1],["300480",1],["300502",1],["300508",1],["300567",1],["300598",1],["300604",1],["300663",1],["300666",1],["300672",1],["300684",1],["300820",1],["300843",1],["300862",1],["300870",1],["300925",1],["300943",1],["300939",1],["301086",1],["301107",1],["301172",1],["301178",1],["301209",1],["301236",1],["301259",1],["301316",1],["301392",1],["301391",1],["301396",1],["301421",1],["301611",1],["301660",1],["301717",1]],"2026-11-30":[["600105",2],["600114",2],["600165",1],["600183",2],["600186",2],["600180",5],["600222",1],["600246",2],["600330",2],["600353",2],["600371",1],["600367",1],["600381",1],["600410",2],["600467",1],["600487",2],["600498",2],["600520",3],["600525",1],["600545",1],["600560",1],["600584",2],["600589",2],["600619",2],["600641",2],["600699",1],["600715",1],["600730",2],["600797",2],["600825",2],["600839",2],["601208",2],["601595",1],["601869",2],["601908",1],["603007",1],["603009",2],["603021",1],["603030",5],["603040",2],["603052",2],["603051",3],["603061",2],["603080",2],["603090",2],["603105",1],["603119",2],["603124",2],["603163",2],["603186",2],["603179",1],["603220",2],["603226",1],["603232",1],["603256",2],["603236",2],["603272",1],["603286",1],["603283",2],["603303",2],["603306",2],["603297",2],["603337",2],["603373",3],["603386",3],["603398",1],["603435",1],["603421",2],["603496",2],["603516",1],["603500",1],["603608",2],["603636",2],["603626",2],["603629",2],["603663",2],["603667",2],["603686",1],["603683",2],["603728",1],["603739",2],["603757",2],["603773",2],["603809",1],["603880",1],["603893",2],["603929",2],["603950",2],["603955",2],["603956",2],["603986",2],["603990",2],["605018",1],["605133",1],["605118",2],["605178",2],["605168",2],["605287",1],["605288",1],["605358",2],["605376",2],["688071",1],["688179",1],["688195",2],["688203",1],["688485",2],["688489",1],["688535",2],["688629",2],["688627",2],["688636",2],["688820",2],["688827",2],["000026",2],["000034",2],["000062",2],["000158",3],["000151",1],["000409",2],["000410",1],["000510",2],["000559",1],["000676",1],["000700",2],["000716",1],["000731",1],["000766",2],["000837",1],["000889",3],["000892",1],["000922",1],["000962",2],["000988",2],["001239",1],["001306",2],["001309",2],["001325",1],["001339",2],["001393",2],["002008",2],["002025",2],["002026",1],["002037",1],["002046",2],["002048",2],["002081",3],["002119",2],["002144",4],["002150",1],["002156",2],["002164",2],["002197",4],["002222",2],["002242",1],["002248",1],["002261",3],["002272",2],["002268",1],["002281",2],["002290",2],["002298",3],["002338",2],["002344",2],["002368",2],["002371",2],["002384",2],["002403",2],["002409",2],["002436",2],["002445",1],["002472",1],["002484",2],["002535",1],["002536",2],["002565",3],["002631",2],["002642",2],["002667",2],["002708",2],["002723",2],["002734",1],["002747",1],["002774",1],["002785",2],["002779",2],["002792",1],["002837",2],["002849",1],["002857",1],["002872",5],["002897",2],["002892",1],["002902",1],["002905",1],["002916",2],["002931",1],["002930",2],["002929",2],["002947",2],["002957",2],["002971",2],["002975",2],["002979",2],["002990",2],["003021",2],["003029",1],["003031",2],["003033",2],["300047",2],["300115",1],["300339",2],["300461",2],["300556",1],["300567",2],["300607",1],["300652",1],["300663",2],["300688",1],["300695",1],["300720",1],["300843",2],["300873",1],["300901",1],["300925",2],["300946",1],["300984",1],["301313",1],["301316",2],["301391",2],["301550",1]],"2026-12-01":[["600111",1],["600130",1],["600165",2],["600259",1],["600340",1],["600366",1],["600381",2],["600392",1],["600505",1],["600641",3],["600738",1],["600743",1],["600759",1],["600980",1],["603009",3],["603061",3],["603067",1],["603072",1],["603186",3],["603272",2],["603306",3],["603378",1],["603373",4],["603398",2],["603500",2],["603608",3],["603711",1],["603739",3],["603843",1],["605003",1],["605033",1],["605178",3],["605378",1],["688592",1],["000002",1],["000026",3],["000158",4],["000504",1],["000518",1],["000525",1],["000544",1],["000716",2],["000711",1],["000766",3],["000823",1],["000831",1],["000995",1],["000993",1],["001233",1],["001318",1],["002076",1],["002105",1],["002166",1],["002165",1],["002197",5],["002261",4],["002265",1],["002281",3],["002457",1],["002542",1],["002585",1],["002742",1],["002868",1],["002900",1],["002943",1],["002968",1],["002992",1],["003029",2],["300563",1],["300984",2],["301141",1]],"2026-12-02":[["600130",2],["600198",1],["600410",1],["600505",2],["600510",1],["600601",1],["600605",1],["600611",1],["600728",1],["600839",1],["600892",1],["600980",2],["601869",1],["603011",1],["603051",1],["603080",1],["603097",1],["603109",1],["603206",1],["603232",1],["603270",1],["603366",1],["603378",2],["603386",1],["603496",1],["603583",1],["603595",1],["603608",4],["603687",1],["603711",2],["603706",1],["603708",1],["603881",1],["603880",1],["603887",1],["603958",1],["605128",1],["605580",1],["688020",1],["688030",1],["688386",1],["688636",1],["688801",1],["000034",1],["000062",1],["000158",5],["000409",1],["000525",2],["000544",2],["000536",1],["000682",1],["000716",3],["000721",1],["000860",1],["000925",1],["000988",1],["001268",1],["002026",1],["002055",1],["002065",1],["002086",1],["002183",1],["002197",6],["002261",5],["002281",4],["002331",1],["002388",1],["002439",1],["002443",1],["002436",1],["002527",1],["002542",2],["002565",1],["002642",1],["002667",1],["002724",1],["002767",1],["002792",1],["002889",1],["002930",1],["002947",1],["003007",1],["300270",1],["300287",1],["300366",1],["300541",1],["300921",1]]},"dpool":{"2026-11-19":["600180","600202","600261","600537","600593","600651","600715","600802","600822","600829","600853","600881","600892","600936","601188","601599","601929","603001","603037","603098","603099","603103","603121","603118","603138","603151","603206","603258","603358","603366","603396","603398","603496","603636","603626","603666","603687","603767","603818","603838","605255","605398","688801","000062","000407","000428","000530","000533","000707","000826","000995","001233","001282","001318","001379","002005","002045","002058","002150","002187","002205","002229","002248","002343","002356","002396","002403","002419","002425","002520","002535","002581","002623","002639","002683","002688","002708","002843","002861","002905","002912","002959","301010"],"2026-11-20":["600160","600180","600238","600261","600316","600336","600405","600530","600593","600605","600629","600895","600936","601599","603037","603030","603038","603061","603118","603151","603179","603215","603283","603358","603559","603626","603660","603666","603687","603818","603813","603863","603955","603976","605255","000062","000533","000707","000766","000839","001212","001282","001379","002046","002045","002150","002156","002187","002212","002229","002246","002272","002396","002403","002418","002425","002432","002517","002535","002575","002652","002843","002861","002903","002943","002959","003023","301209"],"2026-11-23":["600180","600759","603073","603358","603976","688066","002620"],"2026-11-24":["000010","000635","000892","003038"],"2026-11-25":["600261","600327","600520","600619","600641","600715","601133","601595","603001","603009","603037","603040","603051","603078","603130","603283","603366","603391","603516","603580","603660","603706","603725","603838","603928","603955","603976","603985","605118","605255","605288","605588","000026","000635","000892","001229","001266","001301","002119","002148","002199","002425","002549","002652","002811","002929","002947","003038","300550"],"2026-11-26":["603391","605378","000820","001278","002685","300044","300469","300670"],"2026-11-27":["001219"],"2026-12-01":["600103","600156","600467","600671","600814","600825","601188","603960","000530","000826","002144","002148","002242","002548","002651","002685","002771","300044"],"2026-12-02":["300663"]},"zpx":{"300270":9.36,"300287":4.74,"300366":7.19,"300541":11.34,"300921":14.94,"600130":4.36,"600198":6.62,"600410":26.18,"600505":10.48,"600510":7.96,"600601":9.85,"600605":25.41,"600611":4.21,"600728":4.68,"600839":7.61,"600892":4.92,"600980":19.93,"601869":282.81,"603011":17.15,"603051":27.7,"603080":20.42,"603097":23.01,"603109":16.65,"603206":16.79,"603232":16.01,"603270":28.7,"603366":9.82,"603378":3.94,"603386":18.91,"603496":22.46,"603583":27.85,"603595":31.46,"603608":19.7,"603687":15.73,"603706":22.43,"603708":11.24,"603711":12.35,"603880":6.64,"603881":20.86,"603887":9.81,"603958":16.74,"605128":20.48,"605580":15.71,"688020":85.34,"688030":17,"688386":61.66,"688636":27,"688801":472.69,"000034":26.17,"000062":23.72,"000158":20.33,"000409":9.7,"000525":5.18,"000544":8.02,"000536":3.28,"000682":9.93,"000716":6.66,"000721":6.07,"000860":12.08,"000925":6.82,"000988":79.11,"001268":19.58,"002026":14.2,"002055":5.08,"002065":6.71,"002086":4.68,"002183":3.89,"002197":10.33,"002261":30.7,"002281":115.87,"002331":7.13,"002388":5.62,"002439":14.71,"002443":11.24,"002436":33.58,"002527":11.12,"002542":1.36,"002565":10.73,"002642":11.45,"002667":22.88,"002724":10.95,"002767":14.93,"002792":25.85,"002889":14.95,"002930":7.7,"002947":53.08,"003007":37},"dpx":{"300663":6.38},"lastDay":"2026-12-02","cVer":"senti-v1"};
+
+// 由 pipeline/gen_senti_base.mjs 生成，勿手改。
+// 同刻「曾触板」基准：东财涨停池 + 炸板池合并，按 fbt（首次封板时间）累积。
+//   touch[i][j] = days[i] 这天，到 at[j] 时刻（HHMMSS）为止曾封上涨停的只数
+// 只算曾触板，不算当前封住：炸板池没有 zbt，封不住数无法重建（详见脚本头注释）。
+// 跌停不在此文件内 —— 跌停池只有 lbt，重建出来是严格下界，不能当基准用。
+// 15 个交易日（20261112 → 20261202）
+const SENTI_BASE = {"days":["20261112","20261113","20261116","20261117","20261118","20261119","20261120","20261123","20261124","20261125","20261126","20261127","20261130","20261201","20261202"],"at":[93500,95000,100000,101500,103000,104500,110000,111500,113000,131500,133000,134500,140000,141500,143000,144500,150000],"touch":[[27,37,44,49,54,56,59,62,65,68,69,69,70,70,70,71,72],[18,25,31,35,37,41,45,49,52,54,54,56,57,57,58,58,58],[15,24,26,27,31,35,38,42,43,45,47,47,47,48,48,48,48],[17,25,30,32,34,35,38,47,49,52,54,55,56,56,57,57,57],[18,31,36,41,43,43,44,48,51,51,61,64,65,65,65,65,65],[13,23,26,27,32,32,34,34,36,41,45,45,45,46,46,47,47],[5,13,14,19,20,24,26,27,34,35,35,35,35,35,35,35,35],[17,37,41,49,49,50,53,67,74,85,112,133,148,159,161,166,170],[42,68,75,81,89,102,105,106,106,116,116,118,119,119,120,121,123],[26,44,50,57,59,67,70,73,74,76,77,78,78,78,79,79,81],[27,40,47,58,64,70,73,73,77,83,87,89,90,90,90,92,94],[30,37,44,60,64,81,86,93,103,188,211,242,260,270,287,335,351],[52,64,64,66,66,67,68,89,110,137,141,145,149,161,175,184,188],[33,49,51,61,69,72,78,83,85,86,87,88,91,98,101,103,103],[31,50,60,63,64,68,72,75,81,89,96,105,106,109,112,113,114]],"cVer":"sb-v1"};
 
 // ---- 内联的 STK1 解析（由 build.mjs 生成，勿手改）----
 /**
@@ -20554,3 +12902,7699 @@ function deepLink(){
 </script>
 </body>
 </html>`;
+
+// ---- Worker 主体 ----
+
+/**
+ * ETF 全市场行情 API —— Cloudflare Worker
+ * =========================================
+ * 覆盖境内上市全部 ETF（1700+ 只，含跨境/债券/货币/商品）
+ *
+ * 【CPU 预算约束】
+ * Cloudflare Workers 免费版只有 10ms CPU / 请求。实测在 Worker 里
+ * JSON.parse 全量(0.6MB) 3.4ms + 分类1717次 10.3ms + 排序 1.2ms ≈ 15ms，
+ * 必然触发 1102 错误。因此本 Worker 刻意「零解析」：
+ *   - 只把上游 20 页文本拼成一个 JSON 数组字符串直接透传（实测 0.7ms）
+ *   - 字段映射、分类、排序、筛选全部交给浏览器（浏览器没有 CPU 限制）
+ *
+ * 【多源竞速 + 自动降级】
+ *   东财 push2delay（带 IOPV/溢价率） vs 新浪 etf_hq_fund（全量稳定）
+ *   并发发起，先返回且条数有效的胜出，败者静默丢弃。
+ *
+ * 路由：
+ *   GET  /                    前端页面（带 ETag，需口令）
+ *   POST /__auth              口令登录，成功后种 Cookie（唯一免口令的入口）
+ *   GET  /__out               退出登录，清 Cookie
+ *   GET  /api/all             全市场原始数据（透传）
+ *   GET  /api/quote?codes=    自选批量（东财 ulist，失败返回 ok:false）
+ *   GET  /api/probe           多源自检
+ *   GET  /api/hist?code=      单只历史二进制（R2 透传，需绑定 BUCKET）
+ *   GET  /api/watch           读云端自选（需绑定 KV）
+ *   POST /api/watch           写云端自选，body {"list":["510300",...]}
+ *   GET  /api/status          部署自检：R2/KV 绑定状态、历史数据日期
+ *
+ * 【访问控制】除 /__auth 外全部需要口令（env.ACCESS_PASS），
+ * 细节见下方「访问门禁」一节。没配 ACCESS_PASS 时整站拒绝服务，宁可不给也不裸奔。
+ */
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+const TTL = 5;              // 边缘缓存秒数
+const EM_TIMEOUT = 2800;    // 东财竞速超时
+const SINA_PAGES = 20;      // 1717 只约需 18 页
+const MIN_ROWS = 100;       // 认定某源有效的最少条数（防止半页空响应被当成成功）
+const GOOD_ROWS = 1500;     // 超过这个数才算「完整快照」，先到可以直接采信
+const WAIT_TOTAL = 6000;    // 先到者不完整时，等另一个源的上限
+
+// ---- 全市场快照的三层缓存 ----
+// 起因：东财对机房 IP 直接 502，全部压力落到新浪；而新浪 20 页从 Cloudflare
+// 出口打过去实测要 43 秒（沙箱侧只要 2 秒），任何「一次请求内拉完」的写法都
+// 必然撞超时，页面就整块空白。现在改成：只用缓存回答，刷新放后台。
+const ALL_TTL = 60;                 // 边缘缓存有效期（秒）
+/* 「多久算新鲜」只该用来判断**兜底快照**还能不能直接端出去，不能拿来当主数据源。
+   曾经设成 12 分钟（想跟 10 分钟的写盘间隔对齐），结果 09:49 写过快照之后，
+   直到 10:01 每次缓存 miss 都把这份 12 分钟前的数据当新鲜货返回——盘中看到的是
+   十几分钟前的价格，这是致命的。
+   现在 90 秒：只要快照超过一个边缘缓存周期（60 秒），就一定会去抢一次上游。 */
+const ALL_FRESH_MS = 90 * 1000;
+// 为什么是 3 分钟而不是 60 秒：16:00 那次线上自检，新浪 20 页 6 秒内就回来了；
+// 17:50 再测要 43 秒。中间唯一的变量就是新加的 60 秒轮询把请求量放大了一个量级，
+// 撞上游限流。既然自选已经走腾讯 5 秒实时，全市场 3 分钟够用，先把压力降下来。
+const ALL_BUDGET = 22000;           // 冷启动时同步等上游的硬上限
+const ALL_KV = 'all-last-v1';       // KV 里最近一次成功快照
+const ALL_KV_GAP = 10 * 60 * 1000;  // KV 最少间隔 10 分钟写一次。
+// 原来 2 分钟 → 一天 720 次写，单它一项就吃掉免费额度（1000 写/天）的七成。
+// 这份快照只是「边缘缓存 miss 时的兜底」，常规访问走 60 秒的边缘缓存，10 分钟足够。
+const SINA_ABORT = 9000;            // 新浪单页超时
+const SINA_CONC = 6;                // 新浪并发页数（20 个并发会被对端限速）
+
+// ---------------------------------------------------------------- 东财全量
+async function emPage(pn) {
+  const qs = new URLSearchParams({
+    pn: String(pn), pz: '100', po: '1', np: '1',
+    ut: 'bd1d9ddb04089700cf9c27f6f7426281',
+    fltt: '2', invt: '2', wbp2u: '|0|0|0|web', fid: 'f12',
+    fs: 'b:MK0021,b:MK0022,b:MK0023,b:MK0024,b:MK0827',
+    fields: 'f2,f3,f6,f8,f10,f12,f14,f15,f16,f17,f18,f441',
+  });
+  const r = await fetch('https://push2delay.eastmoney.com/api/qt/clist/get?' + qs, {
+    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+  });
+  if (!r.ok) throw new Error('EM HTTP ' + r.status);
+  const j = await r.json();
+  const d = j && j.data;
+  if (!d || !d.diff) throw new Error('EM empty');
+  return { total: d.total || 0, diff: Array.isArray(d.diff) ? d.diff : Object.values(d.diff) };
+}
+
+async function fetchEM() {
+  const first = await emPage(1);
+  if (!first.diff.length) throw new Error('EM no rows');
+  const pages = Math.min(Math.ceil((first.total || 100) / 100), 24);
+  let all = first.diff;
+  if (pages > 1) {
+    /* 单页失败以前是 .catch(()=>[]) 静默吞掉：那份快照少 100 只，但条数仍在
+       GOOD_ROWS 之上，于是被当成「完整」端出去——用户看到的就是「同指数写着
+       10 只，点开只有 5 只」。先给每页两次重试，还失败就整份丢弃：
+       半份快照比旧快照更坑，旧快照至少是自洽的。 */
+    const rest = await Promise.all(
+      Array.from({ length: pages - 1 }, (_, i) =>
+        emPageRetry(i + 2).then((x) => x.diff).catch(() => null))
+    );
+    const holes = rest.filter((r) => r === null).length;
+    if (holes) throw new Error('EM ' + holes + '/' + pages + ' 页失败，整份丢弃');
+    for (const rs of rest) all = all.concat(rs);
+  }
+  // 透传格式：{src, ts, n, raw}，raw 为东财原始 diff 数组
+  return JSON.stringify({ src: 'eastmoney', n: all.length, raw: all });
+}
+
+/** 单页带退避重试。东财限流是「偶发 502/空响应」，原地重试一次多半就回来了 */
+async function emPageRetry(pn) {
+  let last;
+  for (let k = 0; k < 3; k++) {
+    try {
+      return await emPage(pn);
+    } catch (e) {
+      last = e;
+      if (k < 2) await new Promise((r) => setTimeout(r, 150 + k * 350));
+    }
+  }
+  throw last;
+}
+
+// ---------------------------------------------------------------- 新浪全量
+async function sinaPage(p) {
+  const url = 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/'
+    + 'Market_Center.getHQNodeData?page=' + p
+    + '&num=100&sort=symbol&asc=1&node=etf_hq_fund&symbol=&_s_r_a=page';
+  // 单页偶发失败会让总数少 100 只（1717 → 1617），而 1617 仍高于完整性阈值，
+  // 于是残缺结果被当成完整快照、静默上线。重试一次的成本远低于此，所以在这里堵住。
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const r = await fetch(url, {
+        headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
+        // 单页必须有超时：没有它，一页卡住会把整次刷新拖到 40 秒以上，
+        // 而 Worker 的请求是有墙钟上限的，超了连兜底逻辑都跑不到。
+        signal: AbortSignal.timeout(SINA_ABORT),
+      });
+      if (!r.ok) throw new Error('SINA HTTP ' + r.status);
+      const t = (await r.text()).trim();
+      // 空页是正常的（末页之后），不重试
+      if (!t || t === 'null' || t === '[]') return '';
+      return t.slice(1, -1);   // 去掉外层 []
+    } catch (e) {
+      if (attempt >= 2) throw e;   // 最多 3 次，退避 120/300ms
+      await new Promise((res) => setTimeout(res, attempt === 0 ? 120 : 300));
+    }
+  }
+}
+
+/** 并发上限 worker pool：20 页一次性打出去会被对端当成攻击，反而更慢 */
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const k = next++;
+      if (k >= items.length) return;
+      out[k] = await fn(items[k]).catch(() => '');
+    }
+  });
+  await Promise.all(runners);
+  return out;
+}
+
+async function fetchSina() {
+  const pages = Array.from({ length: SINA_PAGES }, (_, i) => i + 1);
+  const parts = await mapLimit(pages, SINA_CONC, sinaPage);
+  /* 末尾的空页是正常的（页数给多了），**中间**的空页说明那 100 只没拿到。
+     以前这种空洞被静默接受，快照条数只掉 100、仍过 GOOD_ROWS 闸门，
+     页面就少了一百只而且看不出来。有洞就整份丢弃，让上层用旧快照。 */
+  let last = -1;
+  for (let i = 0; i < parts.length; i++) if (parts[i]) last = i;
+  const holes = parts.slice(0, Math.max(last, 0)).filter((t) => !t).length;
+  if (holes) throw new Error('SINA ' + holes + ' 页空洞，整份丢弃');
+  const inner = parts.filter(Boolean).join(',');
+  if (!inner) throw new Error('SINA empty');
+  // 关键：不做 JSON.parse，直接拼成 {src,...,raw:[...]} 的文本
+  return '{"src":"sina","n":' + countRows(inner) + ',"raw":[' + inner + ']}';
+}
+
+// 粗略数条数（不算 CPU 大头的 JSON.parse）：每条记录以 '{"symbol"' 开头
+function countRows(s) {
+  let n = 0, i = 0;
+  while ((i = s.indexOf('{"symbol"', i)) !== -1) { n++; i += 9; }
+  return n;
+}
+
+// ---------------------------------------------------------------- 缓存适配
+/**
+ * 跨运行时缓存层。
+ *   Cloudflare Workers : caches.default（全局默认缓存）
+ *   Deno Deploy        : caches.open(name)（只有命名缓存，没有 default）
+ * 两者都是 Web Cache API，match/put 语义一致，所以适配一层即可。
+ * 都不可用时返回 null，代码退化为「仅进程内 L1 缓存」。
+ */
+let _cacheP = null;
+function getCache() {
+  if (typeof caches === 'undefined') return Promise.resolve(null);
+  if (!_cacheP) {
+    _cacheP = (async () => {
+      try {
+        if (caches.default) return caches.default;                    // Cloudflare
+        if (typeof caches.open === 'function') return await caches.open('etf-board-v1'); // Deno
+      } catch (e) { /* 降级到无缓存 */ }
+      return null;
+    })();
+  }
+  return _cacheP;
+}
+
+// ---------------------------------------------------------------- 竞速
+let L1 = { ts: 0, body: null };
+
+async function loadAll() {
+  const now = Date.now();
+  if (L1.body && now - L1.ts < TTL * 1000) return L1.body;
+
+  // 两个源同时打，不串行——串行会让首屏白等一个源的往返
+  const emP = fetchEM().catch(() => null);
+  const snP = fetchSina().catch(() => null);
+
+  // 先到者只有在「看起来是完整快照」时才直接采信。
+  //
+  // 之前只要 >= MIN_ROWS 就先到先赢，结果东财被限流、只回了 600 条时
+  // 也能秒杀新浪的 1717 条，页面直接少三分之二标的。机房 IP 下几乎必现。
+  // 现在改成：不完整就继续等另一个源，最后取条数多的；都等不到才退而求其次。
+  const early = await withTimeout(Promise.race([emP, snP]), EM_TIMEOUT);
+
+  let body = null;
+  if (early && rowsOf(early) >= GOOD_ROWS) {
+    body = early;
+  } else {
+    const both = await withTimeout(Promise.all([emP, snP]), WAIT_TOTAL);
+    body = pickBest(both) || (rowsOf(early) >= MIN_ROWS ? early : null);
+  }
+
+  if (!body) throw new Error('所有行情源均不可用');
+  L1 = { ts: now, body };
+  return body;
+}
+
+// ---------------------------------------------------------------- 全市场：缓存优先
+// 快照外层加 ts（毫秒），前端据此显示「数据时间」并判断是不是旧数据。
+// 用字符串拼接而不是 JSON.parse：600KB 解析在 Worker 里是实打实的 CPU 开销。
+function withMeta(body, ts, stale) {
+  return '{' + '"ts":' + ts + (stale ? ',"stale":1' : '') + ',' + body.slice(1);
+}
+function tsOf(body) {
+  const m = /^\{"ts":(\d+)/.exec(body || '');
+  return m ? +m[1] : 0;
+}
+
+const ALL_CACHE_KEY = 'https://etf.internal/all-v1';
+
+async function kvGetAll(env) {
+  try {
+    if (!env || !env.WATCH) return null;
+    return await env.WATCH.get(ALL_KV);
+  } catch (e) { return null; }
+}
+async function kvPutAll(env, body) {
+  try {
+    if (env && env.WATCH && kvWriteAllowed('all-snap')) await env.WATCH.put(ALL_KV, body);
+  } catch (e) { /* KV 写失败不影响本次响应 */ }
+}
+
+function allResp(body, stale) {
+  return new Response(body, {
+    headers: {
+      ...CORS,
+      'X-All-Stale': stale ? '1' : '0',
+      'Cache-Control': 'public, max-age=' + (stale ? 5 : ALL_TTL),
+    },
+  });
+}
+
+/** 后台刷新：拉一次全量，写 KV（限频）和边缘缓存。失败时静默，旧的继续用 */
+async function refreshAll(env, cache) {
+  const body = await loadAll();
+  const ts = Date.now();
+  const out = withMeta(body, ts, false);
+  const prev = await kvGetAll(env);
+  if (!prev || ts - tsOf(prev) > ALL_KV_GAP) await kvPutAll(env, out);
+  if (cache) {
+    try {
+      await cache.put(ALL_CACHE_KEY, new Response(out, {
+        headers: { ...CORS, 'Cache-Control': 'public, max-age=' + ALL_TTL },
+      }));
+    } catch (e) { /* 缓存写入失败不影响主流程 */ }
+  }
+  return out;
+}
+
+async function serveAll(env, ctx) {
+  const cache = await getCache();
+  const now = Date.now();
+
+  // 1. 边缘缓存：60 秒内的请求直接命中，不打上游
+  if (cache) {
+    try {
+      const hit = await cache.match(ALL_CACHE_KEY);
+      if (hit) return hit;
+    } catch (e) { /* 缓存不可用时降级 */ }
+  }
+
+  // 2. KV 里最近一次成功快照（跨 isolate、跨实例，冷启动也有货）
+  const last = await kvGetAll(env);
+  const age = last ? now - tsOf(last) : Infinity;
+
+  if (last && age < ALL_FRESH_MS) return allResp(last, false);
+
+  // 3. 有旧数据但过期：先给后台刷新 5 秒的机会，抢到新的就直接给新的；
+  //    抢不到（上游慢/挂）立刻回落旧的，绝不让用户为一个 43 秒的上游干等。
+  if (last) {
+    const job = refreshAll(env, cache).catch(() => null);
+    const fresh = await Promise.race([
+      job,
+      new Promise((res) => setTimeout(() => res(null), 5000)),
+    ]);
+    if (fresh) return allResp(fresh, false);
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(job);
+    else await job;
+    return allResp(withMeta(last, tsOf(last), true), true);
+  }
+
+  // 4. 一份都没有（全新部署/首次访问）：只能同步等，但要设上限
+  try {
+    const body = await withTimeout(refreshAll(env, cache), ALL_BUDGET);
+    if (!body) throw new Error('行情源响应超时');
+    return allResp(body, false);
+  } catch (e) {
+    // retry:1 让前端知道「过一会儿重试」比「数据有问题」更准确
+    return json({ ok: false, error: String(e.message || e), retry: 1 });
+  }
+}
+
+// ---------------------------------------------------------------- 板块成交额日档
+/* 为什么需要它：板块地图只显示「今天谁强」，回答不了「钱是在进还是在出」。
+   要看后者必须跟昨天比，而盘中拿今天的累计额直接比昨天全天，是被时间进度污染的
+   ——10:30 的 3 亿跟昨天的 8 亿不是一回事。
+
+   为什么不用分钟线自己算昨日同期：新浪 minline 只有当天（kind=min 无日期参数），
+   东财 trends2 在本项目里实测连不通（见 fetchMin 的注释）。没有历史分钟数据，
+   「昨日同一时刻」这条路就堵死了。
+
+   所以改用占比口径：板块成交额 ÷ 当日行业板块成交额合计。分子分母同时被时间进度
+   放大，比值基本抵消掉。它衡量的不是「放了多大成交量」，而是「钱有多集中在这条线」。
+
+   为什么让前端 POST 存档而不是服务端自己解析：全量快照是 600KB 的原始 JSON，
+   在 Worker 里 parse 一次要吃掉不少 CPU；而且板块划分（SEC_DEF 关键词表）在
+   page.js 里，服务端再复制一份就会两边漂移。前端算完只 POST 三十几个数字，成本可忽略。
+   代价是「当天没人打开页面就缺一天」，5 日均值缺一两天不影响结论。
+
+   2026-11-07 从 v1 升到 v2：板块成员变了（科创半导体/芯片/创新药 这类主题原先
+   被 '科创' 前缀判成宽基，整块不进分子），半导体一天差 170 多亿。口径变了，
+   旧记录不能混进均值，直接换 key 重新攒。
+
+   同日再升到 v3：板块成交额改成「每个跟踪指数只算代表标的」，不再把同指数
+   克隆的成交额相加（克隆倍数 1.1×~2.3×，半导体 39.8%→42.8%）。
+
+   同日再升到 v4：板块从 12 格重划成 16 格（申万骨架 + 港股单列），键不一样了。
+
+   同日再升到 v5：板块分成 A股/港股/跨境 三组，各组独立分母，键改成「组码/板块名」
+   （A股和港股都有「医药」「消费」，只用板块名会互相覆盖）。 */
+
+const SEC_DAILY_KEY = 'sec-daily-v6';
+const SEC_DAILY_KEEP = 12;
+
+/* /api/mkt 的 KV 快照从这一版起又回来了，但换了个用途：不再是「板块接口抽风」的
+   兜底（那时上游是东财板块列表），而是「盘中逐只聚合断了」的兜底——给 5 分钟内
+   算出来的那个数，比退回上一交易日收盘强。键叫 mkt-live-v1，见 serveMkt。 */
+
+/**
+ * 每日板块成交额日档。
+ *
+ * 曾经只有 KV 一份：前端收盘后打开页面才写一条，「今天没人开页面」就等于没记录。
+ * 漏一天，资金箭头就跨两天比；漏几天，箭头直接消失。
+ *
+ * 现在主来源换成 data 分支的 sec_daily.json——GitHub Actions 每天 16:35 拉完全市场
+ * 日线后顺手回算 90 天（pipeline/gen_sec_hist.mjs），不依赖任何人打开页面。
+ * KV 退成兜底：Actions 挂了、文件还没发布时，至少还有前端现场记的那几条。
+ */
+async function loadSecDaily(env) {
+  try {
+    if (histSource(env)) {
+      const a = await readAsset(env, 'sec_daily.json');
+      if (a) {
+        const j = JSON.parse(await a.text());
+        if (j && Array.isArray(j.days) && j.days.length) {
+          // 半小时边缘缓存：一天只变一次，没必要每次都穿透到 GitHub
+          return json({ ok: true, days: j.days, src: 'data', last: j.last_trade_date }, 1800);
+        }
+      }
+    }
+  } catch (e) { /* 源文件读不到，往下走 KV */ }
+
+  try {
+    const raw = env && env.WATCH ? await env.WATCH.get(SEC_DAILY_KEY) : null;
+    const days = raw ? JSON.parse(raw) : [];
+    return json({ ok: true, days: Array.isArray(days) ? days : [], src: 'kv' }, 60);
+  } catch (e) {
+    return json({ ok: false, error: String(e.message || e) });
+  }
+}
+
+async function saveSecDaily(request, env) {
+  if (!env || !env.WATCH) return json({ ok: false, error: 'kv_not_bound' });
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return json({ ok: false, error: 'bad_json' });
+  }
+  const d = String((body && body.d) || '');
+  const s = body && body.s;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return json({ ok: false, error: 'bad_date' });
+  if (!s || typeof s !== 'object' || Array.isArray(s)) return json({ ok: false, error: 'bad_sectors' });
+
+  // 键名与成交额都做一次清洗：这个接口在前端跑，挡不住有人手搓。
+  // 上限 64 个：分三组后是 18+8+约 6 格，键名形如「hk/港股互联网」（组码/板块名）。
+  const clean = {};
+  let n = 0;
+  for (const k in s) {
+    if (n++ > 64) break;
+    const v = +s[k];
+    if (!k || !isFinite(v) || v < 0) continue;
+    clean[k.slice(0, 20)] = Math.round(v);
+  }
+  if (!Object.keys(clean).length) return json({ ok: false, error: 'empty' });
+
+  try {
+    const prev = await env.WATCH.get(SEC_DAILY_KEY);
+    let days = prev ? JSON.parse(prev) : [];
+    if (!Array.isArray(days)) days = [];
+    // 同一天多次 POST 取最后一次：收盘后成交额只会增不会减，后到的更完整
+    days = days.filter((x) => x && x.d !== d);
+    const rec = { d, t: String((body && body.t) || '').slice(0, 5), s: clean };
+    // 集中度/宽度（千分位）是可选的：老客户端不传，也就没有这两个字段，
+    // 前端读到缺字段的日档会跳过——四象限的散点云少一个点，不影响别的。
+    const cv = Math.round(+body.c), bv = Math.round(+body.b);
+    if (isFinite(cv) && cv > 0 && cv <= 1000) rec.c = cv;
+    if (isFinite(bv) && bv >= 0 && bv <= 1000) rec.b = bv;
+    days.push(rec);
+    days.sort((a, b) => (a.d < b.d ? -1 : 1));
+    if (days.length > SEC_DAILY_KEEP) days = days.slice(-SEC_DAILY_KEEP);
+    await env.WATCH.put(SEC_DAILY_KEY, JSON.stringify(days));
+    return json({ ok: true, days: days.length });
+  } catch (e) {
+    return json({ ok: false, error: String(e.message || e) });
+  }
+}
+
+// 只解析头部元信息，不解析 raw（避免 CPU 开销）
+function safeParse(b) {
+  if (typeof b !== 'string') return null;
+  const m = b.match(/^\{"src":"(\w+)","n":(\d+),"raw":\[/);
+  return m ? { src: m[1], n: parseInt(m[2], 10) } : null;
+}
+
+/** 给 promise 套一个上限；超时返回 fallback 而不是抛错（这里超时不算异常，只算「没等到」）*/
+async function withTimeout(p, ms, fallback = null) {
+  let t;
+  try {
+    return await Promise.race([
+      p,
+      new Promise((res) => { t = setTimeout(() => res(fallback), ms); }),
+    ]);
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+/** 只看条数，不建对象 */
+function rowsOf(b) {
+  const j = b ? safeParse(b) : null;
+  return j ? j.n : 0;
+}
+
+/** 多源候选里挑条数最多的；不足 MIN_ROWS 的一律丢弃 */
+function pickBest(list) {
+  let best = null, bestN = 0;
+  for (const b of list || []) {
+    const n = rowsOf(b);
+    if (n >= MIN_ROWS && n > bestN) { best = b; bestN = n; }
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------- 自选批量（东财 ulist）
+async function fetchQuote(codes) {
+  const secids = codes.map((c) => (c[0] === '5' || c[0] === '6' ? '1.' : '0.') + c).join(',');
+  const qs = new URLSearchParams({
+    secids, ut: 'bd1d9ddb04089700cf9c27f6f7426281', fltt: '2', invt: '2',
+    fields: 'f2,f3,f6,f8,f12,f14,f15,f16,f17,f18,f441',
+  });
+  const r = await fetch('https://push2delay.eastmoney.com/api/qt/ulist.np/get?' + qs, {
+    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+  });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const j = await r.json();
+  const d = j && j.data;
+  if (!d || !d.diff) throw new Error('empty');
+  const diff = Array.isArray(d.diff) ? d.diff : Object.values(d.diff);
+  return diff;
+}
+
+// ---------------------------------------------------------------- 历史数据源
+/**
+ * 历史数据有两个落脚点，优先级 R2 > GitHub 仓库：
+ *
+ *   R2     ：快，但开通要绑卡验身份（额度内不扣费，只是这道门槛）
+ *   GitHub ：Actions 把 dist/hist 推到 data 分支，Worker 从 raw 读。
+ *            完全免费、零配置，代价是回源慢一点，靠边缘缓存兜住
+ *
+ * 两者都没有时返回 null，页面把历史面板标成「未启用」，其余功能不受影响。
+ */
+function histSource(env) {
+  if (env && env.BUCKET) return 'r2';
+  if (env && env.HIST_BASE) return 'gh';
+  return null;
+}
+
+/** 抹平 R2Object 与 fetch Response 的差异，只暴露 body / text / etag */
+async function readAsset(env, key) {
+  if (env && env.BUCKET) {
+    const o = await env.BUCKET.get(key);
+    if (!o) return null;
+    return { body: o.body, text: () => o.text(), etag: o.httpEtag || null };
+  }
+  // 私有仓库：raw.githubusercontent.com 对匿名请求一律 404，必须走 API 取原始字节。
+  // 配了令牌就走这条，没配说明仓库是公开的，走下面的 raw 直连。
+  if (env.GITHUB_TOKEN) {
+    try {
+      const hit = await getViaApi(env, key);
+      if (hit !== undefined) return hit;
+    } catch (e) { /* 令牌失效或限流，降级到公开路径 */ }
+  }
+
+  const base = String(env.HIST_BASE).replace(/\/+$/, '');
+  try {
+    return await getFrom(base, key);
+  } catch (e) {
+    // raw.githubusercontent.com 在部分网络下会被阻断。jsDelivr 是同内容镜像，
+    // 地址规则不同（gh/{owner}/{repo}@{branch}），能推导出来就自动切一次。
+    const mirror = mirrorOf(base);
+    if (!mirror) throw e;
+    return await getFrom(mirror, key);
+  }
+}
+
+/**
+ * 用 GitHub Contents API 取原始字节。
+ *
+ * Accept: application/vnd.github.raw 让接口直接返回文件内容，
+ * Worker 只做字节透传，不做 base64 解码——否则 36KB 的文件解一遍
+ * 就要吃掉几十毫秒 CPU，免费版（10ms）直接超限。
+ *
+ * 返回 null 表示文件不存在，undefined 表示这条路径不适用（地址推不出 owner/repo）。
+ */
+async function getViaApi(env, key) {
+  const base = String(env.HIST_BASE).replace(/\/+$/, '');
+  const m = base.match(/^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)$/);
+  if (!m) return undefined;
+  const url = 'https://api.github.com/repos/' + m[1] + '/' + m[2]
+    + '/contents/' + key + '?ref=' + m[3];
+  const r = await fetch(url, {
+    headers: {
+      Authorization: 'Bearer ' + env.GITHUB_TOKEN,
+      Accept: 'application/vnd.github.raw',
+      'User-Agent': 'etf-board-worker',
+    },
+    signal: AbortSignal.timeout(6000),
+    cf: { cacheTtl: 1800, cacheEverything: true },
+  });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error('GitHub API ' + r.status);
+  return { body: r.body, text: () => r.text(), etag: r.headers.get('etag') };
+}
+
+async function getFrom(base, key) {
+  const r = await fetch(base + '/' + key, {
+    // 3 秒还没下来就别等了，交给镜像
+    signal: AbortSignal.timeout(3000),
+    // 让 Cloudflare 边缘再兜一层，减少对上游的依赖
+    cf: { cacheTtl: 1800, cacheEverything: true },
+  });
+  if (r.status === 404) return null;   // 确实没有这个文件，不用再试镜像
+  if (!r.ok) throw new Error('上游 HTTP ' + r.status);
+  return { body: r.body, text: () => r.text(), etag: r.headers.get('etag') };
+}
+
+/**
+ * raw → jsDelivr 的地址换算：
+ *   https://raw.githubusercontent.com/owner/repo/data
+ *   → https://cdn.jsdelivr.net/gh/owner/repo@data
+ * 不是 raw 地址就返回 null（比如用户直接填了 jsDelivr，就不需要再切）。
+ */
+function mirrorOf(base) {
+  const m = base.match(/^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)$/);
+  if (!m) return null;
+  return 'https://cdn.jsdelivr.net/gh/' + m[1] + '/' + m[2] + '@' + m[3];
+}
+
+// ---------------------------------------------------------------- 历史数据
+/**
+ * 取单只 ETF 的精简历史二进制。
+ *
+ * 为什么不在 Worker 里解 Parquet：单只 2.27MB / 165 列，zstd 解压这一步
+ * 就会吃掉几百毫秒，而免费版只有 10ms CPU。所以 Actions 侧另导了一份
+ * 定长二进制（近 500 天 × 17 字段，约 36KB），Worker 只做原样透传，
+ * 解析交给浏览器——那边没有 CPU 配额。
+ *
+ * 缓存 6 小时：历史数据一天只变一次，没必要每次回源。
+ */
+async function serveHist(code, env, ctx) {
+  if (!histSource(env)) {
+    return json({ ok: false, code: 'NO_HIST', error: '未配置历史数据源' });
+  }
+
+  const KEY = 'hist-v1/' + code;
+  const cache = await getCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(KEY);
+      if (hit) return hit;
+    } catch (e) { /* 无缓存继续回源 */ }
+  }
+
+  let obj;
+  try {
+    obj = await readAsset(env, 'hist/' + code + '.bin');
+  } catch (e) {
+    return json({ ok: false, code: 'HIST_ERR', error: '读取历史数据失败: ' + (e.message || e) });
+  }
+  if (!obj) return json({ ok: false, code: 'NOT_FOUND', error: '无此标的的历史数据' });
+
+  const h = new Headers();
+  if (obj.etag) h.set('ETag', obj.etag);
+  h.set('Content-Type', 'application/octet-stream');
+  h.set('Cache-Control', 'public, max-age=21600');
+  h.set('Access-Control-Allow-Origin', '*');
+
+  const resp = new Response(obj.body, { headers: h });
+  if (cache) {
+    try {
+      const p = cache.put(KEY, resp.clone());
+      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+      else await p;
+    } catch (e) { /* 写缓存失败不影响本次响应 */ }
+  }
+  return resp;
+}
+
+// ---------------------------------------------------------------- 个股日线（成分穿透）
+/*
+ * 成分面板里点一只票 → 看它的日 K。数据是提前算好的 ETH1 bin（与 ETF 同格式），
+ * 这里只做两件事：把 bin 原样透传（/api/stkhist）、把基座之后新增的那几根补上
+ * （/api/stkpatch）。合并放在前端——500×17 的数组在 Worker 里没有任何好处，
+ * 而免费版只有 10ms CPU。
+ *
+ * 分发是「历史包 + 每日增量」：全量 5900 只约 210MB，每天整包推 data 分支
+ * 会把仓库和网络都拖死；所以每周六重打一次 Release 基线包（沙箱首启下一次），
+ * 平时每天只产一份几百 KB 的增量。
+ */
+const STK_SYM_RE = /^(?:sh|sz|bj)\d{6}$|^hk\d{5}$|^gb_[a-z][a-z0-9_]{0,7}$|^ix_[a-z0-9]{2,10}$|^ft_[a-z0-9]{2,10}$/;
+
+/** 与 alpha/compute_stk.py 的 shard_of 必须完全一致：同一套 FNV-1a + 16 分片 */
+function stkShard(sym) {
+  let h = 2166136261;
+  for (let i = 0; i < sym.length; i++) {
+    h ^= sym.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) % 16;
+}
+
+async function serveStkHist(code, env, ctx) {
+  const sym = String(code || '').toLowerCase();
+  if (!STK_SYM_RE.test(sym)) return json({ ok: false, code: 'BAD_SYM', error: '代码格式不对' });
+  if (!histSource(env)) {
+    return json({ ok: false, code: 'NO_HIST', error: '未配置历史数据源' });
+  }
+  const KEY = 'stk-hist-v1/' + sym;
+  const cache = await getCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(KEY);
+      if (hit) return hit;
+    } catch (e) { /* 无缓存继续回源 */ }
+  }
+
+  let obj;
+  try {
+    obj = await readStkAsset(env, 'stk/' + sym + '.bin', sym + '.bin');
+  } catch (e) {
+    return json({ ok: false, code: 'HIST_ERR', error: '读取个股日线失败: ' + (e.message || e) });
+  }
+  if (!obj) {
+    return json({
+      ok: false, code: 'NOT_FOUND',
+      error: '该股日线还没生成（新上市或未收录），次周随基线包补齐；分时不受影响',
+    });
+  }
+
+  const h = new Headers();
+  if (obj.etag) h.set('ETag', obj.etag);
+  h.set('Content-Type', 'application/octet-stream');
+  h.set('Cache-Control', 'public, max-age=21600');
+  h.set('Access-Control-Allow-Origin', '*');
+
+  const resp = new Response(obj.body, { headers: h });
+  if (cache) {
+    try {
+      const p = cache.put(KEY, resp.clone());
+      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+      else await p;
+    } catch (e) { /* 写缓存失败不影响本次响应 */ }
+  }
+  return resp;
+}
+
+/**
+ * 个股日线的文件单独放一个分支（stk-data）。
+ *
+ * 不能塞进 data 分支：那份是每天 force push 重建的，5571 个 bin 共 187MB，
+ * 天天整包上传会把 Actions 和仓库都拖死。所以 bin 每周推到 stk-data 一次，
+ * 每天的增量（457KB）仍走 data 分支——小文件不心疼。
+ * 绑了 R2 时照旧优先 R2（dist 目录结构一致，路径都是 stk/...）。
+ *
+ * key 和 remote 是两套写法，不能合并：R2/本地按 dist 的目录结构存（stk/hk00700.bin），
+ * 而 stk-data 分支是拿 mktemp 目录直接 git init 推上去的，bin 全在**分支根目录**
+ * （hk00700.bin）。混用的后果是线上永远 NOT_FOUND、本地一切正常——2026-11-28
+ * 就是带着这个 bug 部署的，接口返回 200 + 「该股日线还没生成」，看着像数据没跑。
+ */
+async function readStkAsset(env, key, remote) {
+  if (env && env.BUCKET) return readAsset(env, key);
+  if (!env || !env.STK_BASE) return null;
+  const base = String(env.STK_BASE).replace(/\/+$/, '');
+  const rk = remote || key;
+  try {
+    return await getFrom(base, rk);
+  } catch (e) {
+    const mirror = mirrorOf(base);
+    if (!mirror) throw e;
+    return await getFrom(mirror, rk);
+  }
+}
+
+/* STK1 的解析搬去 stk1.js 了：那段布局约定出过一次线上事故（见文件头注释），
+   放在这里没法单测——测试要起一个 Worker 才能跑到它。 */
+async function serveStkPatch(code, from, env, ctx) {
+  const sym = String(code || '').toLowerCase();
+  if (!STK_SYM_RE.test(sym)) return json({ ok: false, code: 'BAD_SYM', error: '代码格式不对' });
+  if (!histSource(env)) return json({ ok: false, code: 'NO_HIST', error: '未配置历史数据源' });
+
+  /* v2：v1 的响应是按错位布局拼出来的（见 stk1.js 文件头），缓存里全是
+     坏行。改 key 让旧条目自然过期，否则修完还得等 3600s 才生效。 */
+  const KEY = 'stk-patch-v2/' + sym + '/' + (from || '0');
+  const cache = await getCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(KEY);
+      if (hit) return hit;
+    } catch (e) { /* 忽略 */ }
+  }
+
+  let idx = null;
+  try {
+    const o = await readAsset(env, 'stk/inc/index.json');
+    if (o) idx = JSON.parse(await o.text());
+  } catch (e) { /* 没有增量就返回空 */ }
+  if (!idx || !Array.isArray(idx.days) || !idx.days.length) {
+    return json({ ok: true, code: sym, rows: [], full: false, n: 0 });
+  }
+
+  // 基线包最多一周重打一次，所以补丁最多 7~8 天；多取几个只是保险
+  const days = idx.days.filter((d) => !from || d > from).slice(-10);
+  const k = stkShard(sym);
+  const rows = [];
+  let full = false;
+  for (const d of days) {
+    let buf;
+    try {
+      const o = await readAsset(env, 'stk/inc/' + d + '-' + k + '.bin');
+      if (!o) continue;
+      buf = await new Response(o.body).arrayBuffer();
+    } catch (e) { continue; }
+    const got = stkPatchRows(buf, sym);
+    if (!got) continue;
+    if (got.n >= 400) full = true;         // 整段替换（复权基座变了）
+    for (const r of got.rows) rows.push(r);
+    if (full) break;
+  }
+
+  const res = json({ ok: true, code: sym, rows, full, n: rows.length, days: days.length }, 3600);
+  if (cache) {
+    try {
+      const p = cache.put(KEY, res.clone());
+      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+      else await p;
+    } catch (e) { /* 忽略 */ }
+  }
+  return res;
+}
+
+// ---------------------------------------------------------------- 自选同步（KV）
+/**
+ * 云端自选：一个 key，几 KB。
+ *
+ * 故意用 PUT 覆盖而不是合并：合并需要知道「删除」意图，只靠并集会
+ * 让删掉的自选复活。由前端保证提交的是完整列表。
+ */
+const WATCH_KEY = 'watch:list';
+const WATCH_MAX = 80;
+
+/**
+ * 每份自选按 uid 分桶。
+ *
+ * 一个 key 存所有人意味着：陌生人打开这个网址，看到的是你的自选，
+ * 他一按「+」就把你的覆盖掉。uid 由前端生成存在 localStorage，
+ * 想把自选带到另一台设备，就把链接加上 ?u=<同步码> 打开。
+ */
+function watchKey(url) {
+  const raw = (url.searchParams.get('u') || 'default');
+  const uid = raw.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24);
+  if (!uid || uid === 'default') return WATCH_KEY;   // 老链接/无 uid 沿用原有那份
+  return WATCH_KEY + ':' + uid;
+}
+
+async function serveWatch(request, env) {
+  if (!env || !env.WATCH) {
+    return json({ ok: false, code: 'NO_KV', error: '未绑定 KV，自选仅存本地' });
+  }
+  const KEY = watchKey(new URL(request.url));
+  if (request.method === 'GET') {
+    try {
+      // 必须区分「没写过」和「写了空数组」：前者要用本地列表初始化云端，
+      // 后者代表用户主动清空了自选，其他设备必须跟着清空。
+      // 只返回 list 的话两者都是 []，清空操作会在另一台设备上被"复活"。
+      const raw = await env.WATCH.get(KEY);
+      let list = [];
+      if (raw) {
+        try { list = JSON.parse(raw); } catch (e) { list = []; }
+      }
+      return json({ ok: true, exists: raw != null, list: Array.isArray(list) ? list : [] });
+    } catch (e) {
+      return json({ ok: false, error: String(e.message || e) });
+    }
+  }
+  // POST
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return json({ ok: false, error: 'body 不是合法 JSON' });
+  }
+  const list = (Array.isArray(body && body.list) ? body.list : [])
+    .filter((c) => typeof c === 'string' && /^\d{6}$/.test(c))
+    .slice(0, WATCH_MAX);
+  try {
+    await env.WATCH.put(KEY, JSON.stringify(list));
+    return json({ ok: true, n: list.length });
+  } catch (e) {
+    return json({ ok: false, error: String(e.message || e) });
+  }
+}
+
+/**
+ * 当天的因子研究数据（IC 检验 + 样本外回测）。
+ *
+ * 页面里内嵌的是「部署那一刻的快照」，data 分支上的是每天 Actions 重算的。
+ * 这里只负责把远端那份吐出去；拿不到就返回 ok:false，让前端继续用内嵌的——
+ * 不把「没数据」包装成错误，页面才不会因为一次请求失败而空掉。
+ */
+/**
+ * 全市场异动快照。
+ *
+ * 数据由 alpha/events.py 在收盘后算好，跟着 hist 目录发布到 data 分支——
+ * 之所以放在 hist/ 下面，是因为发布流水线只整目录复制 dist/hist，
+ * 单独复制一个顶层文件要改 workflow，而当前 token 没有 workflow 权限。
+ *
+ * 26KB，边缘缓存 30 分钟。它一天只变一次，缓存成本可以忽略。
+ */
+/* ---------------------------------------------------------------- 隔夜行情
+   盘前 8:30 打开页面，第一个问题是「隔夜发生了什么、对哪些 A 股 ETF 有影响」。
+   这条接口只管行情本身：美股收盘 + 外盘期货，赛道到 ETF 的映射在前端做——
+   页面上本来就有 1717 只的名单和 IDX_GROUPS 映射，服务端再解析一份 600KB
+   快照纯浪费 CPU，而且映射表跟界面同源，永远不会两边漂移。
+
+   数据源分工（都实测过）：
+   - 美股/美股指数：腾讯 qt.gtimg.cn，v_usXXX 一批全量返回。a[3] 现价、
+     a[4] 昨收、a[30] 时间、a[32] 涨跌幅%——和 A 股同一套下标，解析函数共用。
+     美股此时已收盘，a[1] 就是最近一个完整交易日的收盘价。
+   - 外盘期货：东财 push2delay 批量（103.NQ00Y 纳指 / 104.CN00Y A50 /
+     101.GC00Y 黄金 / 102.CL00Y 原油），f3 直接就是涨跌幅%，与全量快照同一条
+     链路——新浪 hq.sinajs.cn 对部分数据中心出口 IP 直接 403（workbuddy 发布
+     平台实测中招），腾讯对 hf_ 返回 200 空体，所以东财当主源，新浪降级备源，
+     两边都挂才空，前端隐藏期货行不挡美股主数据。
+   - 汇率/夜期恒指这类字段不稳定（fx_ 偶发 403），v1 不接，宁缺毋滥。
+
+   美股收盘时间：美东 16:00 = 北京 04:00（冬令时 05:00）。盘前看这个数，
+   看到的就是「昨晚美股收盘」。edge 缓存 10 分钟：期货整夜在动，美股不动。 */
+const ON_US_SYMS = ['usNVDA','usAMD','usAVGO','usTSM','usMRVL','usAMAT','usLRCX',
+  'usKLAC','usASML','usANET','usCOHR','usCIEN','usLITE','usFN','usMSFT','usGOOG',
+  'usAMZN','usMETA','usORCL','usSNOW','usADBE','usCRM','usNOW','usPLTR','usAPP',
+  'usVST','usCEG','usTLN','usNRG','usGEV','usAAPL','usDELL','usSMCI','usTSLA',
+  'usUBER','usBABA','usJD','usPDD','usBIDU','usNTES','usLLY','usMRK','usAZN',
+  'usNVO','usPFE','usNDX','usINX','usDJI'];
+/* 亚太行：和美股/期货同一批 ulist 拉回来。A股三大指数 + 恒生科技是「今天正在
+   交易」的市场，日经/KOSPI 开盘更早——A股开盘前，它们已经是「今天」的了，
+   和隔夜（还没开盘的美股）正好互补。代码来自东财搜索接口：
+   MktNum 100 = 全球指数、124 = 港股指数、1/0 = 沪/深 A 股指数。 */
+const ON_ASIA_SECIDS = [
+  ['1.000001', '上证指数'], ['1.000688', '科创50'], ['0.399006', '创业板指'],
+  ['124.HSTECH', '恒生科技'], ['100.N225', '日经225'], ['100.KS11', '韩国KOSPI'],
+];
+
+const ON_FUT_SECIDS = [
+  ['103.NQ00Y', 'hf_NQ', '纳指期货'],
+  ['104.CN00Y', 'hf_CHA50CFD', '富时A50期货'],
+  ['101.GC00Y', 'hf_GC', 'COMEX黄金'],
+  ['102.CL00Y', 'hf_CL', 'NYMEX原油'],
+];
+
+/** 期货主源：东财 push2delay（和全量快照同链路，数据中心出口不被 403） */
+/* 东财 ulist 偶发空返回/短超时（实测沙箱与 Worker 都遇到过，一次重试基本必中）。
+   这两个函数都是纯读取，重试无害。 */
+function emRetry(fn, wait) {
+  return fn().catch((e1) => new Promise((res, rej) => setTimeout(() => {
+    fn().then(res, (e2) => rej(e2 instanceof Error ? e2 : e1));
+  }, wait || 400)));
+}
+
+async function fetchFutEm() {
+  const qs = ON_FUT_SECIDS.map((x) => x[0]).join(',');
+  const r = await fetch('https://push2delay.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2'
+    + '&secids=' + qs + '&fields=f2,f3,f12,f14', {
+    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!r.ok) throw new Error('FUT(EM) HTTP ' + r.status);
+  const j = await r.json();
+  const rows = j && j.data && j.data.diff;
+  if (!rows || !rows.length) throw new Error('FUT(EM) empty');
+  const out = {};
+  for (const row of (Array.isArray(rows) ? rows : Object.values(rows))) {
+    const hit = ON_FUT_SECIDS.find((x) => x[0].split('.')[1] === row.f12);
+    if (!hit || !isFinite(+row.f3)) continue;
+    out[hit[1]] = { n: hit[2], p: +row.f2, chg: +row.f3 };
+  }
+  if (!Object.keys(out).length) throw new Error('FUT(EM) unparseable');
+  return out;
+}
+
+/** 亚太指数：和期货同一个 ulist 批量接口，一组 secid 一次拿完
+ *  ms 由调用方按剩余预算给：这条链路最坏要走主源+备源+兜底，各自 8 秒加起来
+ *  能把隔夜卡拖到十几秒，卡着不动比少几只更难受。 */
+async function fetchAsia(ms) {
+  const qs = ON_ASIA_SECIDS.map((x) => x[0]).join(',');
+  const r = await fetch('https://push2delay.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2'
+    + '&secids=' + qs + '&fields=f2,f3,f12,f14', {
+    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+    signal: AbortSignal.timeout(ms || 9000),
+  });
+  if (!r.ok) throw new Error('ASIA HTTP ' + r.status);
+  const j = await r.json();
+  const rows = j && j.data && j.data.diff;
+  if (!rows) throw new Error('ASIA empty');
+  const out = [];
+  for (const row of (Array.isArray(rows) ? rows : Object.values(rows))) {
+    const hit = ON_ASIA_SECIDS.find((x) => x[0].split('.')[1] === row.f12);
+    // 名称固定用配置里的写法：东财对同一个指数会给出「恒生科技指数」「恒生科技」
+    // 两种叫法，换源时名字一跳，看着像换了标的
+    if (hit && isFinite(+row.f3)) out.push({ sid: hit[0], n: hit[1], p: +row.f2, chg: +row.f3 });
+  }
+  // 按配置顺序输出，不给上游排序自由
+  out.sort((a, b) => ON_ASIA_SECIDS.findIndex((x) => x[0] === a.sid) - ON_ASIA_SECIDS.findIndex((x) => x[0] === b.sid));
+  return out;
+}
+
+/* 亚太备源。
+   主源是东财 ulist，一次请求拿 6 个 secid，好处是一致性好，坏处是**全有或全无**：
+   同出口短时间连打会被直接断连（实测同一 IP 连打 20 次只成功 1 次），一次失败
+   整批为空，前端那张卡就整块消失——这就是「亚太偶尔丢掉」的表现。
+   备源刻意换厂商，避免跟主源同生共死：
+     上证/科创50/创业板/恒生科技 → 腾讯 qt.gtimg（和美股那条链路同一个源）
+     日经225                      → 新浪 int_nikkei（int_ 系列里唯一稳定给值的）
+     韩国KOSPI                    → 东财单只 stock/get（ulist 挂了它通常还活着）
+   涨跌幅一律用「现价 ÷ 昨收」自算，不赌上游的字段下标——腾讯 A 股 88 项、
+   港股 78 项，靠下标取涨幅会搞错。 */
+async function fetchAsiaBackup(sids, ms) {
+  const want = new Set(sids);
+  const to = Math.max(500, ms || 8000);
+  const out = [];
+
+  /* KOSPI/日经的第三档：CNBC 报价。KOSPI 前面只有东财单只一条路，
+     东财一抽就整只消失（亚太行少一个格子），而 CNBC 的 .KS11 一直活着。
+     这个接口实测 2 秒才回（比前面几档慢一个数量级），所以**在函数开头就发出**，
+     末尾再收——挂在后面串行等的话，前面四只已经好了还要再多等两秒。 */
+  const cnbcP = fetchCnbcAsia(want, 4500).catch(() => []);
+
+  const TX = [
+    ['sh000001', '1.000001'], ['sh000688', '1.000688'],
+    ['sz399006', '0.399006'], ['hkHSTECH', '124.HSTECH'],
+  ];
+  const txq = TX.filter((x) => want.has(x[1])).map((x) => x[0]);
+  if (txq.length) {
+    try {
+      const r = await fetch('https://qt.gtimg.cn/q=' + txq.join(','), {
+        headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
+        signal: AbortSignal.timeout(to),
+      });
+      if (r.ok) {
+        const t = new TextDecoder('gbk').decode(await r.arrayBuffer());
+        const re = /v_(\S+?)="([^"]*)"/g;
+        let m;
+        while ((m = re.exec(t))) {
+          const f = m[2].split('~');
+          const hit = TX.find((x) => x[0].toLowerCase() === m[1].toLowerCase());
+          if (!hit || f.length < 6) continue;
+          const p = +f[3], prev = +f[4];
+          if (!(p > 0) || !(prev > 0)) continue;
+          // 名字取配置里的写法，不用上游的：腾讯叫「恒生科技指数」、东财叫「恒生科技」，
+          // 源一换名字就跳，看着像换了标的
+          const nm = (ON_ASIA_SECIDS.find((x) => x[0] === hit[1]) || [])[1] || f[1] || hit[1];
+          out.push({ sid: hit[1], n: nm, p, chg: (p / prev - 1) * 100 });
+        }
+      }
+    } catch (e) { /* 腾讯也挂了就走下面两个 */ }
+  }
+
+  /* 开头那笔 CNBC 请求到这里收。日经/KOSPI 优先用 CNBC：分时图也是它给的，
+     报价和图的基准同源，卡片写 -0.70%、图上也是 -0.70%，不会出现「图上写着
+     -0.70%、卡片写着 -0.90%」这种让人怀疑数据坏了的画面。
+     （新浪 int_nikkei 与 CNBC 在这两只上差 0.2 个百分点，价格差 35%——
+     哪个对先不论，同一张卡上不能同时出现两套数。） */
+  for (const x of await cnbcP) {
+    if (!out.some((o) => o.sid === x.sid)) out.push(x);
+  }
+
+  if (want.has('100.N225') && !out.some((x) => x.sid === '100.N225')) {
+    try {
+      const r = await fetch('https://hq.sinajs.cn/list=int_nikkei', {
+        headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
+        signal: AbortSignal.timeout(to),
+      });
+      if (r.ok) {
+        const t = new TextDecoder('gbk').decode(await r.arrayBuffer());
+        const m = /"([^"]*)"/.exec(t);
+        const f = m ? m[1].split(',') : [];
+        const p = +f[1], chg = +f[3];
+        // 名字用配置里的固定写法：新浪叫「日经指数」、东财叫「日经225」，
+        // 不统一的话源一换名字就跳，看着像换了标的
+        if (p > 0 && isFinite(chg)) out.push({ sid: '100.N225', n: '日经225', p, chg });
+      }
+    } catch (e) { /* 日经缺了就先不显示这一只 */ }
+  }
+
+  if (want.has('100.KS11')) {
+    /* KOSPI 没有腾讯/新浪的可用代码（腾讯 pv_none_match、新浪 int_kospi 空壳），
+       只能留在东财。但 ulist 挂的时候单只 stock/get 往往还活着——两个域名都试，
+       单只接口比批量接口轻得多，限流阈值不在一个档上。
+       紧跟主源失败之后再打同一域名容易被连坐，所以给一轮 350ms 的退避重试。 */
+    for (let round = 0; round < 2 && !out.some((x) => x.sid === '100.KS11'); round++) {
+      if (round) await new Promise((r) => setTimeout(r, 350));
+      for (const host of ['push2delay', 'push2']) {
+        if (out.some((x) => x.sid === '100.KS11')) break;
+        try {
+          const r = await fetch('https://' + host + '.eastmoney.com/api/qt/stock/get?secid=100.KS11'
+            + '&fields=f43,f58,f169,f170', {
+            headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+            signal: AbortSignal.timeout(Math.max(400, Math.round(to / 2))),
+          });
+          if (!r.ok) continue;
+          const j = await r.json();
+          const d = j && j.data;
+          // 单只接口不传 fltt 时给的是放大 100 倍的整数
+          const p = d ? +d.f43 / 100 : 0;
+          const chg = d ? +d.f170 / 100 : NaN;
+          if (p > 0 && isFinite(chg)) out.push({ sid: '100.KS11', n: '韩国KOSPI', p, chg });
+        } catch (e) { /* 换下一个域名 */ }
+      }
+    }
+  }
+
+  /* 开头那笔 CNBC 请求到这里收：前面几档没补上的才用它。
+     逐个 symbol 请求——多 symbol 拼在一个 URL 里返回的是嵌套结构，
+     解析要按两种形状分支，不如多打一次省掉这层判断。 */
+
+  return out;
+}
+
+/* CNBC 亚太报价：.N225 / .KS11。last/prev 都带千分位逗号（"44,946.64"），
+   parseFloat 直接吃会得到 44——这一条差点把日经报价写成两位数。 */
+async function fetchCnbcAsia(want, ms) {
+  const LIST = [['.KS11', '100.KS11', '韩国KOSPI'], ['.N225', '100.N225', '日经225']]
+    .filter((x) => want.has(x[1]));
+  const rows = await Promise.all(LIST.map(async ([sym, sid, nm]) => {
+    try {
+      const r = await fetch('https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol'
+        + '?symbols=' + encodeURIComponent(sym) + '&requestMethod=itv&noform=1&partnerId=2'
+        + '&fund=1&exthrs=1&output=json&events=1', {
+        headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
+        signal: AbortSignal.timeout(ms || 4500),
+      });
+      if (!r.ok) return null;
+      const j = await r.json();
+      const q0 = j && j.FormattedQuoteResult && j.FormattedQuoteResult.FormattedQuote;
+      const row = Array.isArray(q0) ? q0[0] : (q0 && q0.FormattedQuote);
+      const num = (v) => parseFloat(String(v == null ? '' : v).replace(/[,%]/g, ''));
+      const p = num(row && row.last);
+      const prev = num(row && row.previous_day_closing);
+      const chg = num(row && row.change_pct);
+      if (!(p > 0)) return null;
+      return { sid, n: nm, p, chg: isFinite(chg) ? chg : (prev > 0 ? (p / prev - 1) * 100 : NaN) };
+    } catch (e) { return null; }
+  }));
+  return rows.filter(Boolean);
+}
+
+/* 把主源已有的和备源补上的拼一起，按 ON_ASIA_SECIDS 的顺序输出，主源优先。 */
+function mergeAsia(primary, backup) {
+  const map = new Map();
+  for (const x of backup || []) map.set(x.sid, x);
+  for (const x of primary || []) map.set(x.sid, x);
+  const out = [];
+  for (const [sid] of ON_ASIA_SECIDS) if (map.has(sid)) out.push(map.get(sid));
+  return out;
+}
+
+/** 期货备源：新浪 hf_（f0 现价、f7 昨结算，涨跌基准是昨结算——期货的规矩） */async function fetchFutSina() {
+  const UA2 = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+    + '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+  const r = await fetch('https://hq.sinajs.cn/list=' + ON_FUT_SECIDS.map((x) => x[1]).join(','), {
+    headers: { 'User-Agent': UA2, Referer: 'https://finance.sina.com.cn/' },
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!r.ok) throw new Error('FUT HTTP ' + r.status);
+  const text = new TextDecoder('gbk').decode(await r.arrayBuffer());
+  const out = {};
+  const re = /var hq_str_(\S+?)="([^"]*)"/g;
+  let m;
+  while ((m = re.exec(text))) {
+    const f = m[2].split(',');
+    const p = +f[0], base = +f[7];
+    if (!(p > 0) || !(base > 0)) continue;
+    const hit = ON_FUT_SECIDS.find((x) => x[1] === m[1]);
+    out[m[1]] = { n: hit ? hit[2] : (f[13] || m[1]), p, chg: (p / base - 1) * 100 };
+  }
+  return out;
+}
+
+/* 期货第三档：用外盘期货分钟线的最后一点当现价。
+   `hq.sinajs.cn/list=hf_*` 挂了的时候，`stock2` 这条（同一家的另一套接口）
+   往往还活着——分时的最后一根就是此刻的价，配日线昨收算涨跌幅。
+   四个品种各两次请求（分时 + 日线），只在前两档全空时才走到这里。 */
+async function fetchFutSinaMinQuote() {
+  const out = {};
+  await Promise.all(ON_FUT_SECIDS.map(async ([sid, key, nm]) => {
+    try {
+      const m = await fetchSinaFutMin(sid);
+      if (!m || !m.pts.length || !(m.pre > 0)) return;
+      const p = m.pts[m.pts.length - 1][1];
+      if (!(p > 0)) return;
+      out[key] = { n: nm, p, chg: (p / m.pre - 1) * 100 };
+    } catch (e) { /* 这一只缺就先不显示 */ }
+  }));
+  return out;
+}
+
+/* 亚太最近一次成功的快照，主备源都挂时拿出来顶着。
+   和板块地图那份一个思路：宁给几分钟前的数，也不让整块内容凭空消失。
+   KV 键只存 6 个指数的数，几百字节，写也要节流（写额度是共享的）。 */
+const ASIA_KV = 'on-asia-v1';
+const ASIA_SNAP_GAP = 5 * 60 * 1000;   // 至少 5 分钟写一次
+let asiaSnapAt = 0;
+let asiaSnapSig = '';
+
+async function asiaSnapFromKV(env) {
+  if (!env || !env.WATCH) return null;
+  try {
+    const raw = await env.WATCH.get(ASIA_KV);
+    if (!raw) return null;
+    const j = JSON.parse(raw);
+    if (!j || !Array.isArray(j.a) || !j.a.length) return null;
+    return j;
+  } catch (e) { return null; }
+}
+
+/* 费城半导体（.SOX）走东财，不进上面那批腾讯代码——腾讯这一档没有它：
+   usSOX / usPHLX 都回 pv_none_match，只有 usSOXX（iShares 半导体 ETF）和
+   usSMH（VanEck 半导体 ETF）。不拿 ETF 顶替是指数口径问题：ETF 有跟踪误差和
+   折溢价，昨夜 SOX −2.41%、SOXX −2.75%，差 0.34 个百分点，摆在道指旁边会被
+   读成「半导体比大盘惨得多」，而这个差值本身只是产品溢价。同一时刻新浪
+   gb_sox 也是 9419.72 / −2.41%，两家对得上。
+   市场号 251 = 纳斯达克国际指数，费半、SOXQ 这类都挂在这一档。 */
+const SOX_SECID = '251.SOX';
+
+/* 东财那一档（原来唯一的一档）。2026-11-20 沙箱实测：push2delay / push2his /
+   push2 三个域对 251.SOX 同时空回，而 searchapi 还能查到代码——说明是 IP 限流，
+   不是代码失效。限流期间整个费半那格消失，所以往下再挂两档。 */
+async function fetchSoxEm() {
+  const r = await fetch('https://push2delay.eastmoney.com/api/qt/stock/get?fltt=2&invt=2'
+    + '&secid=' + SOX_SECID + '&fields=f43,f58,f60,f170,f86', {
+    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+    signal: AbortSignal.timeout(3000),
+  });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const j = await r.json();
+  const d = j && j.data;
+  if (!d || !(+d.f43 > 0) || !isFinite(+d.f170)) throw new Error('空壳');
+  /* d 只留日期：前端从 a[30]（腾讯的 "2026-11-19 16:59:13"）里 slice(5,10)
+     取「美东哪天收盘」，给 "2026-11-19" 取出来一样是 "11-19"。
+     f86 是 UTC 秒，而美东 16:00 收盘对应 UTC 20:00~21:00，仍在同一日期，
+     所以直接用 UTC 日期不会跨天。 */
+  const t = d.f86 ? new Date(d.f86 * 1000) : null;
+  const day = t && !isNaN(t) ? t.toISOString().slice(0, 10) : '';
+  return { s: 'SOX', n: '费城半导体', p: +d.f43, chg: +d.f170, d: day };
+}
+
+/* 新浪：gb_sox 是这一档里唯一有费半的实时接口，数值和东财逐位一致
+   （9419.7224 / −2.41% / 昨收 9652.7966）。它的问题在出口——hq.sinajs.cn
+   对数据中心 IP 常常直接 403，所以不能当主源，只能排在后面。
+   字段位：[1] 最新价 [2] 涨跌幅% [3] 北京时间更新时刻 … [26] 昨收。 */
+async function fetchSoxSina() {
+  const r = await fetch('https://hq.sinajs.cn/list=gb_sox', {
+    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const text = new TextDecoder('gbk').decode(await r.arrayBuffer());
+  const m = /hq_str_gb_sox="([^"]*)"/.exec(text);
+  const a = m && m[1] ? m[1].split(',') : null;
+  if (!a || !(a.length > 5)) throw new Error('空壳');
+  const p = +a[1], chg = +a[2];
+  if (!(p > 0) || !isFinite(chg)) throw new Error('数值非法');
+  return { s: 'SOX', n: '费城半导体', p, chg, d: usDateOfBjStamp(a[3]) };
+}
+
+/* Nasdaq 官方报价。指数页的 primaryData 里 lastSalePrice / percentageChange /
+   lastTradeTimestamp 一次给全，字段名是死的，不会随页面改版变。
+   它和另外两家同一个上游（费城交易所），9919.72 这种数不会出现口径差。 */
+async function fetchSoxNasdaqOnce() {
+  const r = await fetch('https://api.nasdaq.com/api/quote/SOX/info?assetclass=index', {
+    headers: { 'User-Agent': UA, Accept: 'application/json' },
+    signal: AbortSignal.timeout(7000),
+  });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const j = await r.json();
+  const d = j && j.data && j.data.primaryData;
+  if (!d) throw new Error('空壳');
+  const p = parseFloat(String(d.lastSalePrice || '').replace(/,/g, ''));
+  const chg = parseFloat(String(d.percentageChange || '').replace('%', ''));
+  if (!(p > 0) || !isFinite(chg)) throw new Error('数值非法');
+  return { s: 'SOX', n: '费城半导体', p, chg, d: usDateOfText(d.lastTradeTimestamp) };
+}
+
+/* 一次抖动就重试一次。这一档是数据中心出口唯一稳定的源（东财对 251.SOX 基本
+   必空、新浪对机房 IP 常年 403），而一次失败会让卡片上的费半格消失整整 55 秒
+   ——响应是带 Cache-Control 缓存的。多打一个请求换「不再整格消失」很划算。 */
+async function fetchSoxNasdaq(tries = 2) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try { return await fetchSoxNasdaqOnce(); } catch (e) {
+      last = e;
+      if (i + 1 < tries) await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+  throw last;
+}
+
+/* 东财和 Nasdaq 同时发，谁先给出有效值用谁；两家都挂才试新浪。
+   原来的串行版本看起来更省请求，其实一点没省：东财对数据中心出口几乎每次都
+   立刻断（实测 0.09 秒空回复），所以每轮本来也会打到 Nasdaq。串行唯一的后果是
+   Nasdaq 那一档的耗时被东财白白垫高，遇到它自己抖一下就整格消失。 */
+async function fetchSox() {
+  const errs = [];
+  const race = (name, p) => p.then((v) => {
+    if (!(v && v.p > 0)) throw new Error('空值');
+    return { ...v, src: name };
+  }).catch((e) => {
+    errs.push(name + ':' + String((e && e.message) || e).slice(0, 24));
+    throw e;
+  });
+
+  try {
+    return await Promise.any([race('em', fetchSoxEm()), race('nasdaq', fetchSoxNasdaq())]);
+  } catch (e) { /* 两家都失败，往下走新浪 */ }
+  try {
+    const v = await fetchSoxSina();
+    if (v && v.p > 0) return { ...v, src: 'sina' };
+  } catch (e) {
+    errs.push('sina:' + String((e && e.message) || e).slice(0, 24));
+  }
+  throw new Error('费半三源均不可用（' + errs.join(' / ') + '）');
+}
+
+/* 北京时刻串 → 美东日期。新浪的 [3] 是「标的最末更新的北京时间」，
+   转成绝对时刻再减美东偏移，得到「这颗数属于美东哪一天」。
+   例：北京 11-20 09:16 → UTC 01:16 → 美东 11-19 20:16 → 2026-11-19。 */
+function usDateOfBjStamp(s) {
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{1,2})/.exec(String(s || ''));
+  if (!m) return '';
+  const y = +m[1], mo = +m[2], da = +m[3];
+  const utc = Date.UTC(y, mo - 1, da, +m[4] - 8, +m[5]);
+  const t = new Date(utc - (usDst(y, mo, da) ? 4 : 5) * 3600e3);
+  return isNaN(t) ? '' : t.toISOString().slice(0, 10);
+}
+
+/* "Nov 19, 2026" → "2026-11-19"。Nasdaq 只给这种人类可读格式。 */
+const US_MONTHS = { Jan: 1, Feb: 2, Mar: 3, Apr: 4, May: 5, Jun: 6,
+  Jul: 7, Aug: 8, Sep: 9, Oct: 10, Nov: 11, Dec: 12 };
+function usDateOfText(s) {
+  const m = /([A-Z][a-z]{2})[a-z]*\s+(\d{1,2}),?\s*(\d{4})/.exec(String(s || ''));
+  if (!m || !US_MONTHS[m[1]]) return '';
+  const p2 = (n) => (n < 10 ? '0' + n : '' + n);
+  return m[3] + '-' + p2(US_MONTHS[m[1]]) + '-' + p2(+m[2]);
+}
+
+async function serveOvernight(env, ctx) {
+  const UA2 = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+    + '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+  const usP = fetch('https://qt.gtimg.cn/q=' + ON_US_SYMS.join(','), {
+    headers: { 'User-Agent': UA2, Referer: 'https://gu.qq.com/' },
+    signal: AbortSignal.timeout(9000),
+  }).then(async (r) => {
+    if (!r.ok) throw new Error('US HTTP ' + r.status);
+    const text = new TextDecoder('gbk').decode(await r.arrayBuffer());
+    const out = {};
+    const re = /v_([A-Za-z0-9_]+)="([^"]*)"/g;
+    let m;
+    while ((m = re.exec(text))) {
+      const a = m[2].split('~');
+      if (a.length < 35 || m[1].slice(0, 2).toLowerCase() !== 'us') continue;
+      const p = +a[3], prev = +a[4], chg = +a[32];
+      if (!(p > 0) || !isFinite(chg)) continue;    // 上游对不认识的代码返回 200 空壳
+      out[m[1].toLowerCase()] = { s: m[1].slice(2).toUpperCase(), n: a[1], p, chg, d: a[30] || '' };
+    }
+    if (!Object.keys(out).length) throw new Error('US empty');
+    return out;
+  });
+
+  /* 和上面那批腾讯代码并行发，但走另一个域：东财挂了只丢这一格，
+     不连累三大指数；反过来腾讯整批空壳时它照样出数。 */
+  const soxP = fetchSox().catch(() => null);
+
+  const futP = emRetry(fetchFutEm)
+    .catch(() => fetchFutSina())
+    /* 第三档：新浪的两个接口是分开挂的。`hq.sinajs.cn/list=hf_*` 对数据中心出口
+       常常直接 403，而同一家的 `stock2.finance.sina.com.cn` 外盘期货接口一直活着
+       ——它给的是分钟线，最后一个点就是现价，配上日线昨收就能算出涨跌幅。
+       多花 8 个子请求，换的是「东财一抽，隔夜卡上四个期货全消失」不再发生。 */
+    .then((r) => (r && Object.keys(r).length ? r : fetchFutSinaMinQuote()))
+    .catch(() => ({}));   // 期货整体失败允许：返回空对象，前端隐藏该行
+
+  /* 亚太三档：主源 → 备源（换厂商）→ 上次成功的那份（KV）。
+     主源一次失败就是整批空，而这张卡只有「有数组」和「整块隐藏」两种状态，
+     空着等于凭空少一块信息，所以不能像期货那样允许它空。 */
+  const asiaP = (async () => {
+    const t0 = Date.now();
+    /* 整条链路给 3.6 秒总预算：最坏情况主源超时 + 备源三个源再各超时，能把隔夜卡
+       拖到十几秒，卡着不动比少几只难受得多。超预算就用手上的 + KV 补。 */
+    const left = (cap) => Math.max(400, Math.min(cap, 3600 - (Date.now() - t0)));
+    let rows = [];
+    /* 主源只给 1.8 秒且不重试：同一个接口连打两次的命中率提升有限，却会把预算吃光，
+       让「换厂商的备源」根本轮不上——而备源才是真正能救命的那档。 */
+    try { rows = await fetchAsia(left(1800)); } catch (e) { rows = []; }
+    // 预算判断必须用「纯剩余量」。之前写成 left(0) > 600，而 left 有个 400 的保底，
+    // 结果恒等 400，备源一次都没跑过——主源一挂就直接掉到 KV。
+    if (rows.length < ON_ASIA_SECIDS.length && 3600 - (Date.now() - t0) > 600) {
+      const have = new Set(rows.map((x) => x.sid));
+      const miss = ON_ASIA_SECIDS.map((x) => x[0]).filter((sid) => !have.has(sid));
+      try {
+        const more = await fetchAsiaBackup(miss, left(1600));
+        if (more.length) rows = mergeAsia(rows, more);
+      } catch (e) { /* 备源也挂，往下看 KV */ }
+    }
+    /* 还缺个别项（KOSPI 只有一个源，它挂了就缺这一只）时，用 KV 里这一只最近的
+       值补上，标 old——整行标红说「源端无响应」太重，5 只新的陪 1 只旧的，
+       只要把那只标出来就够了。超过 30 分钟的不补：那时候它已经不是「刚才的价」。 */
+    if (rows.length && rows.length < ON_ASIA_SECIDS.length) {
+      const snap0 = await asiaSnapFromKV(env);
+      const fresh = Date.now() - 30 * 60 * 1000;
+      if (snap0) {
+        const have0 = new Set(rows.map((x) => x.sid));
+        const fill = snap0.a
+          .filter((x) => !have0.has(x.sid) && (x.t || snap0.t || 0) >= fresh)
+          .map((x) => ({ sid: x.sid, n: x.n, p: x.p, chg: x.chg, old: true, t: x.t || snap0.t }));
+        if (fill.length) rows = mergeAsia(rows, fill);
+      }
+    }
+    if (rows.length >= 4) {
+      const sig = rows.map((x) => x.sid + ':' + x.p.toFixed(2)).join('|');
+      const nowMs = Date.now();
+      if (env && env.WATCH && sig !== asiaSnapSig && nowMs - asiaSnapAt >= ASIA_SNAP_GAP
+          && kvWriteAllowed('on-asia')) {
+        asiaSnapAt = nowMs;
+        asiaSnapSig = sig;
+        // 每条带上自己的时间：补进来的旧值保留原时间，否则下一次会被当成刚抓的
+        const keep = { a: rows.map((x) => ({ sid: x.sid, n: x.n, p: x.p, chg: x.chg,
+          t: x.old ? (x.t || nowMs) : nowMs })), t: nowMs };
+        const put = env.WATCH.put(ASIA_KV, JSON.stringify(keep), { expirationTtl: 259200 });
+        if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(Promise.resolve(put).catch(() => {}));
+        else await Promise.resolve(put).catch(() => {});
+      }
+      return { a: rows, stale: false, ts: nowMs };
+    }
+    const snap = await asiaSnapFromKV(env);
+    if (snap) return { a: snap.a, stale: true, ts: snap.t };
+    return { a: rows, stale: false, ts: Date.now() };
+  })();
+
+  const [us, fut, asiaR, sox] = await Promise.all([usP, futP, asiaP, soxP]);
+  /* 费半只塞进 us 这一层，key 写成 'ussox'：前端是按 'us' + 大写代码的小写
+     去取的（ON.us['us' + 'SOX'.toLowerCase()]），这样它和三大指数走同一套
+     渲染与点击分时，不用给前端加特例。取不到就不塞，卡片少一格而已。 */
+  if (sox) us.ussox = sox;
+  /* 55 秒，不是 600。原先按「美股收盘后一整天都不动」设的 10 分钟，可亚太那张卡
+     和它共用这份响应：日经、KOSPI、恒生在盘中每分钟都在动，10 分钟才换一次，
+     跟旁边 60 秒一刷的板块地图差着两个数量级，看着就像卡死了。
+     55 秒和全站其余接口同一档（比前端的 60 秒轮询短 5 秒，保证每轮都命中新的）。 */
+  return json({
+    ok: true, us, fut,
+    asia: asiaR.a, asiaStale: asiaR.stale, asiaTs: asiaR.ts,
+    ts: Date.now(),
+  }, 55);
+}
+
+/* ------------------------------------------------------------ 十年美债收益率
+   隔夜卡的最后一块拼图：美股为什么涨、成长股为什么杀估值，那个早上最直接的
+   解释变量就是它。两个口径上的讲究：
+     - 数值用收益率本身（4.99%），不是债券价格——价格涨=收益率跌，混着看必错；
+     - 变动用 bp（1bp = 0.01 个百分点）。「从 4.99 涨到 5.02」说「涨 0.6%」
+       在债券里没人这么讲，说「+3bp」才是行话。
+   源：CNBC 的 US10Y（Tradeweb 行情，带前收和变动两个字段，不用自己减）。
+   东财也有这只（100.UST10Y），但 100 号段最近连分时都不给，先只挂验证过的源；
+   300 秒缓存：收益率日内动得慢，没必要跟着 55 秒的隔夜卡一起刷。 */
+async function serveBond() {
+  const cache = await getCache();
+  const key = new Request('https://etf.internal/bond/v1', { method: 'GET' });
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return hit;
+    } catch (e) { /* 降级直连 */ }
+  }
+  let out = null;
+  try {
+    const r = await fetch('https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol'
+      + '?symbols=US10Y&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json&events=1', {
+      headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!r.ok) throw new Error('美债 HTTP ' + r.status);
+    const j = await r.json();
+    const q0 = j && j.FormattedQuoteResult && j.FormattedQuoteResult.FormattedQuote;
+    const q = Array.isArray(q0) ? q0[0] : (q0 && q0.FormattedQuote);
+    const p = parseFloat(String((q && q.last) || '').replace('%', ''));
+    const prev = parseFloat(String((q && q.previous_day_closing) || '').replace('%', ''));
+    const d = parseFloat(q && q.change);
+    if (p > 0.2 && p < 20) {
+      out = {
+        p, prev: isFinite(prev) ? prev : 0,
+        // change 是百分点（+0.003），乘 100 换成 bp，前端只负责加单位
+        bp: isFinite(d) ? d * 100 : (isFinite(prev) ? (p - prev) * 100 : 0),
+        t: String((q && q.last_time) || ''),
+        src: 'cnbc',
+      };
+    }
+  } catch (e) {
+    return json({ ok: false, error: '美债上游取不到：' + String((e && e.message) || e) });
+  }
+  if (!out) return json({ ok: false, error: '美债解析为空' });
+  const res = json({ ok: true, ...out, ts: Date.now() }, 300);
+  if (cache) {
+    try { await cache.put(key, res.clone()); } catch (e) { /* 忽略 */ }
+  }
+  return res;
+}
+
+/* 分时代理：隔夜/亚太条目点开画的线。东财 trends2，ndays=1 取最近一个
+   完整交易时段——美股指数/期货拿到的是昨晚那场，亚太拿到的是今天（或最近
+   半场）。secid 白名单限定全球/港股指数 + A 股指数 + 外盘期货市场号，
+   不给任意转发。 */
+/* A 股指数精确白名单：只放行亚太行用到的几个（直接对齐 ON_ASIA_SECIDS，
+   防止 6 位数字规则把个股也放进来——个股走 K 线面板，不给任意转发）。
+   105/106/107 是美股三个市场号：105=NASDAQ、106=NYSE、107=AMEX。隔夜卡的
+   赛道成分股（英伟达、台积电这些）点开看分时/日线走的是这一档，前缀本身就是
+   白名单粒度——和上面 100~104 放行「任一代码」是同一个口径，域固定为东财
+   行情接口，不存在任意转发。市场号不能靠规则猜：45 只实测 25 只在 105、
+   20 只在 106，同名代码换个前缀就查不到，所以前端带的是逐只探测过的全码。 */
+/* 251 单列：东财的「纳斯达克国际指数」市场号，费城半导体 251.SOX 挂在这里。
+   它和 100 号段（全球指数）不是一套服务，但同样是「不止一个代码」的一档，
+   按前缀放行任一代码，和 100~104 的口径一致。 */
+const OV_SID_RE = /^(100|101|102|103|104|105|106|107|124|251)\.[A-Za-z0-9]{1,12}$/;
+function isOvSid(sid) {
+  return OV_SID_RE.test(sid) || ON_ASIA_SECIDS.some((x) => x[0] === sid);
+}
+
+/** 东财 secid → 腾讯代码。腾讯这套分钟接口对 A 股（sh/sz）、港股（hk）、
+ *  美股（us，不带 .OQ 后缀也认）都通；日经、韩国和中金所期货没有对应代码，
+ *  那几类只能留在东财。市场号 105/106/107 都是美股，实测统一用 us 即可。 */
+function txCodeOf(sid) {
+  const m = /^(\d+)\.([A-Za-z0-9.]+)$/.exec(String(sid || ''));
+  if (!m) return null;
+  const mkt = m[1], code = m[2];
+  /* 100 号段（东财全球指数）在腾讯是另一套代码，一只只对出来的：
+     NDX100=纳指100（28374，和卡片同值）、SPX=标普500、DJIA=道指、
+     NDX=纳斯达克综合。别拿「NDX」去顶「纳斯达克100」——那是综合指，
+     价格差 10%，图上涨跌幅和旁边卡片对不上，这种错最难发现。 */
+  if (mkt === '100') return OV_TX_ALIAS[code] || null;
+  if (mkt === '1') return 'sh' + code;
+  if (mkt === '0') return 'sz' + code;
+  if (mkt === '124') return 'hk' + code;
+  if (mkt === '105' || mkt === '106' || mkt === '107') return 'us' + code;
+  return null;
+}
+/* 东财全球指数代码 → 腾讯代码。日经、韩国、A50、外盘期货不在表里：
+   腾讯对它们要么 pv_none_match，要么返回空体，写了也是白写。 */
+const OV_TX_ALIAS = { NDX100: 'usNDX', SPX: 'usINX', DJIA: 'usDJI', NDX: 'usIXIC' };
+
+/* ------------------------------------------------------------ 东财域名分流
+   东财把行情拆在几个域上，同一个路径换个域就是另一套服务：
+     push2his   实时历史（A 股、港股、美股、大部分指数）——K 线、分时的正主
+     push2delay 延迟行情（全球指数、外盘期货、外汇、债券收益率）15 分钟延迟
+     push2      实时快照（ulist 那类批量接口）
+   2026-11-12 实测：secid 用错域不会回空 JSON，而是 TLS 握手后被直接断连，
+   Worker 侧只看到 `fetch failed`——和「整个东财挂了」长得一模一样，
+   于是隔夜卡上的纳指/标普/道指/四个期货点开全是「分时上游取不到」，
+   而同一时刻 105.NDX、1.000001、124.HSTECH 都正常出图。
+   前缀就是域的路由依据：100~104 是延迟行情（全球指数 100、黄金 101、
+   原油 102、期货 103、外汇/CFD 104），其余走实时域。两边都留作兜底：
+   延迟版好过空白，但只能排在首选之后。 */
+const EM_DELAY_RE = /^(100|101|102|103|104)\./;
+function emHostOrder(sid) {
+  return EM_DELAY_RE.test(sid)
+    ? ['push2delay', 'push2his', 'push2']
+    : ['push2his', 'push2delay', 'push2'];
+}
+
+/** 按 emHostOrder 逐个域尝试，第一个「有内容」的就返回。
+ *  pick(j) 返回 falsy 表示这个域回了 200 但没数据（空壳），继续试下一个——
+ *  对 100.* 这类 secid，空壳和断连都出现过，不能只按 HTTP 状态判断。
+ *  budget：整条链的总墙钟上限。三个域各等 7 秒最坏 21 秒，点开弹窗等到
+ *  用户关页面都出不来，所以按剩余时间递减，见底就收手报错。 */
+async function emTryHosts(sid, path, pick, budget) {
+  const t0 = Date.now();
+  const tried = [];
+  for (const h of emHostOrder(sid)) {
+    const left = (budget || 9000) - (Date.now() - t0);
+    if (left < 800) { tried.push(h + ':预算耗尽'); break; }
+    try {
+      const r = await fetch('https://' + h + '.eastmoney.com' + path, {
+        headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+        signal: AbortSignal.timeout(Math.min(left, 7000)),
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const v = pick(await r.json());
+      if (v) return { v, host: h, tried };
+      tried.push(h + ':空');
+    } catch (e) {
+      tried.push(h + ':' + String((e && e.message) || e).slice(0, 40));
+    }
+  }
+  const err = new Error(tried.join(' / ') || '东财不可达');
+  err.tried = tried;
+  throw err;
+}
+
+/* 新浪外盘期货分时：（东财对 101/102/103/104 号段不提供 trends2，
+   push2his/push2delay/push2 三个域全是握手后被断连，实测 2026-11-12 多次复现。）
+   新浪这套 symbol 和东财的 secid 是两套命名，一只只对出来的：
+     NQ   纳指期货     GC   COMEX 黄金
+     CL   NYMEX 原油   CHA50CFD  富时 A50（新加坡）
+   返回的 minLine_1d 有两种行长：首条带日期/交易所/开盘（10 字段），
+   之后是 6 字段的 [时间, 价格, 量, 量, 均价, '完整日期时间']。
+   统一只认**最后一个字段的完整日期时间**和**第二个字段的价格**——
+   按位置数下标会在首条和后续两种行长之间错位，画出来就是首点乱飞。 */
+const SINA_FUT = {
+  '103.NQ00Y': 'NQ', '101.GC00Y': 'GC', '102.CL00Y': 'CL', '104.CN00Y': 'CHA50CFD',
+};
+
+async function fetchSinaFutMin(sid) {
+  const sym = SINA_FUT[sid];
+  if (!sym) return null;
+  const r = await fetch('https://stock2.finance.sina.com.cn/futures/api/openapi.php/'
+    + 'GlobalFuturesService.getGlobalFuturesMinLine?symbol=' + sym, {
+    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
+    signal: AbortSignal.timeout(7000),
+  });
+  if (!r.ok) throw new Error('新浪期货分时 HTTP ' + r.status);
+  const j = await r.json();
+  const rows = j && j.result && j.result.data && j.result.data.minLine_1d;
+  if (!Array.isArray(rows) || !rows.length) throw new Error('新浪期货分时为空');
+
+  const pts = [];
+  const seen = new Set();
+  for (const row of rows) {
+    if (!Array.isArray(row)) continue;
+    const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})/.exec(String(row[row.length - 1] || ''));
+    const px = +row[1];
+    if (!m || !(px > 0)) continue;
+    const t = m[2] + '-' + m[3] + ' ' + m[4] + ':' + m[5];
+    if (seen.has(t)) continue;      // 首条和后续可能给同一个分钟
+    seen.add(t);
+    pts.push([t, px]);
+  }
+  if (pts.length < 2) throw new Error('新浪期货分时解析为空');
+
+  /* 昨收：分时首点是「电子盘开盘价」，不等于昨收（隔夜跳空全在这一点上），
+     拿它当 0 轴画出来，涨跌幅永远从 0 开始，和卡片上的 -0.91% 对不上。
+     日线接口的收盘价才是昨收；只读尾部 800 字节，不为两个数解析 340KB。 */
+  let pre = 0;
+  try {
+    const rd = await fetch('https://stock2.finance.sina.com.cn/futures/api/openapi.php/'
+      + 'GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=' + sym, {
+      headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (rd.ok) {
+      const tail = (await rd.text()).slice(-1200);
+      const all = tail.match(/"date":"[^"]+","open":"[^"]+","high":"[^"]+","low":"[^"]+","close":"[^"]+"/g) || [];
+      // 倒数第二根就是「上一个完整交易日」，最后一根是今天（可能还没收）
+      for (let i = all.length - 1; i >= 0 && !pre; i--) {
+        const mm = /"date":"(\d{4}-\d{2}-\d{2})".*?"close":"([\d.]+)"/.exec(all[i]);
+        if (!mm) continue;
+        const today = pts[0][0].slice(0, 5);
+        if (mm[1].slice(5) === today && i === all.length - 1) continue;
+        if (+mm[2] > 0) pre = +mm[2];
+      }
+    }
+  } catch (e) { /* 拿不到就交给前端退回「较本时段开盘」的口径 */ }
+  return { pre, pts };
+}
+
+/* 分时快照兜底：所有源都挂时，回放这只标的最近一次成功的那份，标明时间。
+   断网五分钟和断网五小时，对读图的人来说是两件事，所以超过 3 天的直接不用。 */
+const OV_SNAP_KV = 'ovmin-snap/v1/';
+const ovSnapDay = {};      // sid → 已写入的交易日，省掉每 35 秒一次的重复写
+
+async function ovSnapPut(env, sid, pre, pts) {
+  if (!env || !env.WATCH || !pts.length) return;
+  const day = String(pts[0][0] || '').slice(0, 5);
+  if (ovSnapDay[sid] === day) return;
+  ovSnapDay[sid] = day;
+  try {
+    await env.WATCH.put(OV_SNAP_KV + sid, JSON.stringify({ pre, pts, ts: Date.now() }));
+  } catch (e) { ovSnapDay[sid] = ''; }
+}
+
+async function ovSnapGet(env, sid) {
+  if (!env || !env.WATCH) return null;
+  try {
+    const raw = await env.WATCH.get(OV_SNAP_KV + sid);
+    if (!raw) return null;
+    const o = JSON.parse(raw);
+    if (!o || !Array.isArray(o.pts) || !o.pts.length) return null;
+    if (Date.now() - (o.ts || 0) > 3 * 86400e3) return null;
+    return o;
+  } catch (e) { return null; }
+}
+
+/* 日经 225 / 韩国 KOSPI 的分时：CNBC 的图表接口。
+   这两只是整张隔夜卡上最难的——东财对 100 号段（全球指数）连 trends2 都不给，
+   腾讯 pv_none_match，新浪的全球指数分时接口（GlobalService.getMinLine）
+   已经下线（线上实测返回 Service not found），Yahoo 在这个出口上稳定 429。
+   CNBC 的 ts-api 一次给 1 个交易日窗口的分钟 bar，实测覆盖 .N225 / .KS11，
+   顺带也覆盖 .NDX / .SPX / .DJI / @GC.1 / @CL.1 / US10Y。
+   两个坑：
+     1) tradeTime 是「美东时区表达的绝对时刻」——日经 09:00（东京）标成 19:00，
+        所以必须按美东→北京换算（+13h 冬令时），直接当时钟用会把横轴错 14 小时；
+     2) 1D 窗口是最近 24 小时，日经/韩股这种带午休的市场会带回前一个交易日的尾巴，
+        所以从最后一根往前回溯，遇到大于 3 小时的间隔就停，切出「当前这一场」。 */
+const CNBC_MIN = { '100.N225': '.N225', '100.KS11': '.KS11', '251.SOX': '.SOX' };
+
+/* 美股指数的 1D 会带盘前盘后：11-19 实测 bar 一直拖到 17:15，而指数在 16:00
+   收盘后价格不再变，尾巴是一长串同一个价。图上看着像「尾盘横盘一小时」，
+   容易被读成「最后没有波动」。按常规时段截断。
+   日经/韩国不进这张表：它们的 1D 只有本国时段，靠「间隔 > 3 小时」切段就够，
+   而它们的「常规时段」换算成美东是个跨午夜的区间，用同一套截断反而会切错。 */
+const CNBC_REGULAR = { '.SOX': [930, 1600] };
+
+function cnbcMs(ts) {
+  const s = String(ts || '');
+  if (!/^\d{14}$/.test(s)) return 0;
+  return Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8),
+    +s.slice(8, 10), +s.slice(10, 12), +s.slice(12, 14));
+}
+
+async function fetchCnbcMin(sid) {
+  const sym = CNBC_MIN[sid];
+  if (!sym) return null;
+  const r = await fetch('https://ts-api.cnbc.com/harmony/app/charts/1D.json?symbol='
+    + encodeURIComponent(sym), {
+    headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!r.ok) throw new Error('CNBC 分时 HTTP ' + r.status);
+  const j = await r.json();
+  const bars = j && j.barData && j.barData.priceBars;
+  if (!Array.isArray(bars) || bars.length < 10) throw new Error('CNBC 分时为空');
+
+  /* 先按常规时段筛，再切「当前这一场」——顺序反了的话盘后那段平线会被当成
+     连续行情的一部分，回溯停在盘前，横轴上就多出一截收盘后几小时的空走。 */
+  const reg = CNBC_REGULAR[sym];
+  const rows = [];
+  for (const b of bars) {
+    const s = String((b && b.tradeTime) || '');
+    const px = +b.close;
+    if (!/^\d{14}$/.test(s) || !(px > 0)) continue;
+    if (reg) {
+      const hm = +s.slice(8, 10) * 100 + +s.slice(10, 12);
+      if (hm < reg[0] || hm > reg[1]) continue;
+    }
+    rows.push({ s, px, ms: cnbcMs(s) });
+  }
+  if (rows.length < 10) throw new Error('CNBC 分时为空（筛常规时段后）');
+
+  let i = rows.length - 1;
+  while (i > 0 && rows[i].ms - rows[i - 1].ms <= 180 * 60000) i--;
+  const pts = [];
+  for (let k = i; k < rows.length; k++) {
+    const s = rows[k].s;
+    pts.push([etClockToBj(s.slice(0, 8), +s.slice(8, 10), +s.slice(10, 12)), rows[k].px]);
+  }
+  if (pts.length < 10) throw new Error('CNBC 分时解析为空');
+
+  // 昨收：CNBC 报价接口里的 previous_day_closing，和分时同一套数据源
+  let pre = 0;
+  try {
+    const rq = await fetch('https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol'
+      + '?symbols=' + encodeURIComponent(sym) + '&requestMethod=itv&noform=1&partnerId=2'
+      + '&fund=1&exthrs=1&output=json&events=1', {
+      headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (rq.ok) {
+      const q = await rq.json();
+      const q0 = q && q.FormattedQuoteResult && q.FormattedQuoteResult.FormattedQuote;
+      const row = Array.isArray(q0) ? q0[0] : (q0 && q0.FormattedQuote);
+      const v = parseFloat(String((row && row.previous_day_closing) || '').replace(/,/g, ''));
+      if (v > 0) pre = v;
+    }
+  } catch (e) { /* 拿不到就用本时段首点当基准，前端会标注 */ }
+
+  /* CNBC 的 previous_day_closing 对 .SOX 是错的：返回 9419.722，和当日收盘
+     一模一样。拿它当基准，整条分时线会贴在 0% 附近，而卡片写的是 −2.41%，
+     两个数字互相打脸，看图的人会以为图表坏了。
+     识别方式是「它等于最新价」。这时从 1D 序列里取上一交易日的最后一根收盘
+     ——那段本来就在这次响应里，不用多发一次请求，也不会转去问别家。 */
+  const lastPx = pts.length ? pts[pts.length - 1][1] : 0;
+  if (pre > 0 && lastPx > 0 && Math.abs(pre / lastPx - 1) < 1e-4) pre = 0;
+  if (!pre && i > 0) pre = rows[i - 1].px;
+
+  return { pre, pts };
+}
+
+/* 北京日期（YYYY-MM-DD）。CNBC 的 tradeTime 一律是「美东时区表达的绝对时刻」，
+   分钟 bar 的日期要按北京算才不会在 23:00 之后串到前一天。 */
+function bjYmd(ts) {
+  const s = String(ts || '');
+  if (!/^\d{14}$/.test(s)) return '';
+  const y = +s.slice(0, 4), mo = +s.slice(4, 6), da = +s.slice(6, 8);
+  const t = new Date(Date.UTC(y, mo - 1, da, +s.slice(8, 10), +s.slice(10, 12))
+    + (usDst(y, mo, da) ? 12 : 13) * 3600e3);
+  return t.toISOString().slice(0, 10);
+}
+
+function bjToday() {
+  return new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+}
+
+/* 美东今天。
+   美股的交易日必须按美东日期切：北京 11-20 凌晨 04:30 那一刻，美东还是
+   11-19 15:30，用 bjToday() 会把 11-19 后半场算成「今天」，日线于是多出
+   一根假蜡烛——开盘价是昨天中午的、最低价是昨天的最低，收盘却是昨天的收盘，
+   OHLC 四个数来自两个不同交易日，肉眼完全看不出错。 */
+function usToday() {
+  const now = new Date();
+  const off = usDst(now.getUTCFullYear(), now.getUTCMonth() + 1, now.getUTCDate()) ? 4 : 5;
+  return new Date(now.getTime() - off * 3600e3).toISOString().slice(0, 10);
+}
+
+/** CNBC 日线：日经 225 与韩国 KOSPI 用。
+ *
+ *  这两只在腾讯那边没有代码（`pv_none_match`），新浪的外盘日线也不认它们，
+ *  分时补了 CNBC，日线就同源同家地补——两处数字必须一套，否则图上收在
+ *  A、卡片写着 B。
+ *
+ *  range 用 `3M`：名字和实际窗口不一致（实测 485 根、约两年），但 1M 只有
+ *  240 根，而 /api/ovk 最多要 300 根，不够。按根数取尾部，不信 range 名字。
+ *
+ *  tradeTime 在日粒度上是 `YYYYMMDD000000`，日期部分就是本地交易日，不做时区
+ *  换算——换算（+13h）虽然也落在同一天，但没必要绕。
+ *
+ *  当天这根日线要等收盘后几小时才进序列，盘中打开日线会缺今天、和分时末点
+ *  对不上。所以末根不是今天就再拉一次 5D 分钟 bar，把今天聚成一根接上。 */
+async function fetchCnbcDaily(sid, lim) {
+  const sym = CNBC_MIN[sid];
+  if (!sym) return null;
+  const r = await fetch('https://ts-api.cnbc.com/harmony/app/charts/3M.json?symbol='
+    + encodeURIComponent(sym), {
+    headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!r.ok) throw new Error('CNBC 日线 HTTP ' + r.status);
+  const j = await r.json();
+  const rows = j && j.barData && j.barData.priceBars;
+  if (!Array.isArray(rows) || rows.length < 20) throw new Error('CNBC 日线为空');
+
+  const bars = [];
+  for (const b of rows) {
+    const s = String((b && b.tradeTime) || '');
+    if (!/^\d{8}000000$/.test(s)) continue;      // 只要日粒度；5D 那档是分钟 bar
+    const o = +b.open, h = +b.high, l = +b.low, c = +b.close;
+    if (!(o > 0 && h > 0 && l > 0 && c > 0)) continue;
+    bars.push([s.slice(0, 4) + '-' + s.slice(4, 6) + '-' + s.slice(6, 8),
+      o, h, l, c, +(b.volume || 0)]);
+  }
+  if (bars.length < 20) throw new Error('CNBC 日线解析为空');
+
+  /* 交易日的切法按符号分两套：美股用 tradeTime 自带的日期（它本来就是美东
+     表达，日期部分就是交易日）；日经/韩国要先转北京——东京 11-20 09:00 在
+     CNBC 里标成 11-19 19:00，直接取日期会整体错一天。 */
+  const reg = CNBC_REGULAR[sym];
+  const today = reg ? usToday() : bjToday();
+  const dayOf = (s) => (reg
+    ? String(s).slice(0, 4) + '-' + String(s).slice(4, 6) + '-' + String(s).slice(6, 8)
+    : bjYmd(s));
+
+  if (bars[bars.length - 1][0] !== today) {
+    /* 先试报价接口：open/high/low/last/volume 一次给全，比把分钟 bar 聚成
+       一根省一次 RTT。只用 last_time 就是今天的——休市日（周末、当地假期）
+       报价里是上一个交易日的数，照补就会多出一根假蜡烛。
+       美股跳过这一档：盘前时段它给的 open/high/low 还是昨天的，配今天的
+       last 会拼出一根自相矛盾的蜡烛（实测 11-20 盘前补出 O 9772.855 /
+       L 9412.19 / C 9419.722，四个数来自两个交易日）。 */
+    let added = false;
+    if (!reg) {
+      try {
+        const rq = await fetch('https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol'
+          + '?symbols=' + encodeURIComponent(sym) + '&requestMethod=itv&noform=1&partnerId=2'
+          + '&fund=1&exthrs=1&output=json&events=1', {
+          headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
+          signal: AbortSignal.timeout(6000),
+        });
+        if (rq.ok) {
+          const jq = await rq.json();
+          const q0 = jq && jq.FormattedQuoteResult && jq.FormattedQuoteResult.FormattedQuote;
+          const row = Array.isArray(q0) ? q0[0] : (q0 && q0.FormattedQuote);
+          const num = (v) => parseFloat(String(v == null ? '' : v).replace(/[,%]/g, ''));
+          const qt = String((row && row.last_time) || '').slice(0, 10);   // '2026-11-12'
+          const o = num(row && row.open), h = num(row && row.high);
+          const l = num(row && row.low), c = num(row && row.last);
+          if (qt === today && o > 0 && c > 0) {
+            /* volume 要 ×1000：报价接口给的是「千股」（KOSPI 实测 233,733，
+               同一交易日的日线是 233,733,000，正好差一千倍），直接写进去
+               图上今天那根量柱会矮到看不见，像当天没成交。 */
+            bars.push([today, o, h > 0 ? h : Math.max(o, c), l > 0 ? l : Math.min(o, c),
+              c, (num(row && row.volume) || 0) * 1000]);
+            added = true;
+          }
+        }
+      } catch (e) { /* 退到分钟聚合 */ }
+    }
+
+    if (!added) {
+      try {
+        const rd = await fetch('https://ts-api.cnbc.com/harmony/app/charts/5D.json?symbol='
+          + encodeURIComponent(sym), {
+          headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (rd.ok) {
+          const jd = await rd.json();
+          const mins = (jd && jd.barData && jd.barData.priceBars) || [];
+          let o = 0, h = 0, l = 0, c = 0, v = 0;
+          for (const b of mins) {
+            const s = String((b && b.tradeTime) || '');
+            if (/^\d{8}000000$/.test(s) || dayOf(s) !== today) continue;
+            /* 只收常规时段：盘前盘后的 bar 会把「开盘价」拉到盘前第一笔，
+               而那天其实还没开盘。收盘后再补一根也一样是假的。 */
+            if (reg) {
+              const hm = +s.slice(8, 10) * 100 + +s.slice(10, 12);
+              if (hm < reg[0] || hm > reg[1]) continue;
+            }
+            const px = +b.close;
+            if (!(px > 0)) continue;
+            if (!o) o = +b.open > 0 ? +b.open : px;
+            h = Math.max(h, +b.high > 0 ? +b.high : px);
+            l = l ? Math.min(l, +b.low > 0 ? +b.low : px) : (+b.low > 0 ? +b.low : px);
+            c = px;
+            v += +(b.volume || 0);
+          }
+          if (o > 0 && c > 0) bars.push([today, o, h, l, c, v]);
+        }
+      } catch (e) { /* 补不上今天就先只到昨天，不至于整条链失败 */ }
+    }
+  }
+
+  if (bars.length > lim) bars.splice(0, bars.length - lim);
+  return bars;
+}
+
+/** 腾讯分时兜底：东财几个域都不可达时用。 *
+ *  A 股/港股走 minute/query，美股走 usMinute/query，返回都是
+ *  "0930 4.145 42868 …" 这种以空格分隔的行——第三列是累计成交量，不是
+ *  分钟量，所以只取前两列（价格），别照东财 trends2 的列序去理解。
+ *
+ *  域名必须是 proxy.finance.qq.com：同一套路径放在 web.ifzq.gtimg.cn 上
+ *  会被腾讯 WAF 拦成 501 拦截页（实测冷却后仍然拦），换域名就正常。
+ *
+ *  这个接口只在东财失败后才走，且外层有 120 秒缓存，打不到腾讯限流的频率。 */
+async function fetchTxMin(sid) {
+  const code = txCodeOf(sid);
+  if (!code) return null;
+  const us = code.slice(0, 2) === 'us';
+  const url = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/'
+    + (us ? 'usMinute' : 'minute') + '/query?code=' + code;
+  const r = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
+    signal: AbortSignal.timeout(7000),
+  });
+  if (!r.ok) throw new Error('腾讯分时 HTTP ' + r.status);
+  const j = await r.json();
+  const node = j && j.data && j.data[code];
+  const rows = node && node.data && node.data.data;
+  if (!Array.isArray(rows) || !rows.length) throw new Error('腾讯分时为空');
+
+  // 日期用响应里带的（美股是美东日期，和本地日期不是一回事）
+  const dd = String((node.data && node.data.date) || '');
+  const md = dd.length === 8 ? dd.slice(4, 6) + '-' + dd.slice(6, 8) : '';
+  const pts = [];
+  for (const s of rows) {
+    const a = String(s).split(' ');
+    const hm = a[0];
+    const p = +a[1];
+    if (!/^\d{4}$/.test(hm) || !(p > 0)) continue;
+    let t = (md ? md + ' ' : '') + hm.slice(0, 2) + ':' + hm.slice(2);
+    /* 腾讯给美股打的是**美东**钟点（09:31~16:00），东财给同一只打的是北京时间
+       （22:31~05:00）。两个源共用一个弹窗、一根横轴，不换算的话切一次源
+       整张图的时间就平移 13 小时——形状全对、时间全错，比空图更容易误读。 */
+    if (us && /^\d{8}$/.test(dd)) t = etClockToBj(dd, +hm.slice(0, 2), +hm.slice(2));
+    pts.push([t, p]);
+  }
+  if (!pts.length) throw new Error('腾讯分时解析为空');
+
+  // 昨收：qt 节点里是「~」分隔的快照，第 5 个字段是昨收。拿不到就交给前端
+  // 退回「较本时段开盘」的口径，不硬编一个假的 0 轴。
+  let pre = 0;
+  const qt = node && node.qt && node.qt[code];
+  if (Array.isArray(qt) && +qt[4] > 0) pre = +qt[4];
+  return { pre, pts };
+}
+
+/* 美东钟点 → 北京「MM-DD HH:MM」。
+   美东 09:30 = 北京 22:30（冬令时）/ 21:30（夏令时），美股一个交易日的分时
+   在横轴上正好跨过零点，所以日期必须跟着一起进位，不能只加小时。 */
+function etClockToBj(dd, hh, mm) {
+  const y = +dd.slice(0, 4), mo = +dd.slice(4, 6), da = +dd.slice(6, 8);
+  // 当作纯钟表时刻算（Date.UTC），再加时差；夏令时 +12h、冬令时 +13h
+  const t = new Date(Date.UTC(y, mo - 1, da, hh, mm) + (usDst(y, mo, da) ? 12 : 13) * 3600e3);
+  const p2 = (n) => (n < 10 ? '0' + n : '' + n);
+  return p2(t.getUTCMonth() + 1) + '-' + p2(t.getUTCDate()) + ' '
+    + p2(t.getUTCHours()) + ':' + p2(t.getUTCMinutes());
+}
+
+/* 美东是否在夏令时：3 月第二个周日 02:00 起，11 月第一个周日 02:00 止。
+   只按日期算，不精确到小时——分时横轴上差一小时只在换时令那两天出现，
+   而那两天本来就没有分时数据。 */
+function usDst(y, mo, da) {
+  if (mo < 3 || mo > 11) return false;
+  if (mo > 3 && mo < 11) return true;
+  const nthSun = (m, n) => {
+    const first = new Date(Date.UTC(y, m - 1, 1)).getUTCDay();
+    return 1 + ((7 - first) % 7) + (n - 1) * 7;
+  };
+  return mo === 3 ? da >= nthSun(3, 2) : da < nthSun(11, 1);
+}
+
+/* 美股代码的交易所后缀（AAPL.OQ 这种）。腾讯的日线接口不认裸代码：
+   给 usAAPL 只会回「上市首日 + 最新」两条，加后缀才是完整序列。
+   后缀从 qt 快照的第 3 个字段取，一只只查过一次就记下来。 */
+const TX_US_SUFFIX = {};
+async function txUsSuffix(code) {
+  if (TX_US_SUFFIX[code]) return TX_US_SUFFIX[code];
+  try {
+    const r = await fetch('https://qt.gtimg.cn/q=us' + code, {
+      headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!r.ok) return null;
+    const t = new TextDecoder('gbk').decode(await r.arrayBuffer());
+    const m = /="([^"]*)"/.exec(t);
+    const f = m ? m[1].split('~') : [];
+    const full = f[2] || '';
+    if (full.indexOf('.') > 0) { TX_US_SUFFIX[code] = full; return full; }
+  } catch (e) { /* 下一轮再试 */ }
+  return null;
+}
+
+/** 腾讯日线兜底。A 股/港股走 newfqkline 的 qfqday，美股走 day（无复权）。
+ *  两边列序一致：日期,开,收,高,低,量 —— 和东财那边重排后的 o/h/l/c 正好对得上。 */
+async function fetchTxKline(sid, lim) {
+  let sym = txCodeOf(sid);
+  if (!sym) return null;
+  const isUs = sym.slice(0, 2) === 'us';
+  if (isUs) {
+    /* 个股必须带交易所后缀（AAPL.OQ），裸代码只回「上市首日 + 最新」两条；
+       指数反过来——usNDX/usINX/usDJI 裸代码就是完整序列，而快照里给的后缀是
+       「.NDX」这种点开头的串，拼成 us.NDX 多一层不确定性，不要。 */
+    const suf = await txUsSuffix(sym.slice(2));
+    if (suf) sym = 'us' + suf;
+  }
+  const url = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get'
+    + '?param=' + sym + ',day,,,' + lim + ',qfq';
+  const r = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!r.ok) throw new Error('腾讯 K 线 HTTP ' + r.status);
+  const j = await r.json();
+  const node = j && j.data && (j.data[sym] || j.data[Object.keys(j.data)[0]]);
+  const rows = node && (node.qfqday || node.day);
+  if (!Array.isArray(rows) || !rows.length) throw new Error('腾讯 K 线为空');
+  const bars = rows.map((a) => [a[0], +a[1], +a[3], +a[4], +a[2], +a[5]])
+    .filter((b) => b[1] > 0 && b[4] > 0);
+  // 裸代码的历史接口只给两条（首日 + 最新），那不是 K 线，别拿它充数
+  if (!bars.length || (isUs && bars.length < 10)) throw new Error('腾讯 K 线解析为空');
+  return bars;
+}
+
+/* 新浪外盘期货日线：四个期货标的的 K 线兜底。接口一次吐全历史（340KB），
+   只要最后 lim 根，所以按尾部字符串切，不做整份 JSON.parse——
+   Worker 免费版 10ms 的 CPU 预算，解析 340KB 会把它吃光。 */
+async function fetchSinaFutKline(sid, lim) {
+  const sym = SINA_FUT[sid];
+  if (!sym) return null;
+  const r = await fetch('https://stock2.finance.sina.com.cn/futures/api/openapi.php/'
+    + 'GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=' + sym, {
+    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!r.ok) throw new Error('新浪期货日线 HTTP ' + r.status);
+  const txt = await r.text();
+  const rows = txt.match(/"date":"\d{4}-\d{2}-\d{2}","open":"[\d.]+","high":"[\d.]+","low":"[\d.]+","close":"[\d.]+"/g) || [];
+  const bars = [];
+  for (const s of rows.slice(-lim)) {
+    const m = /"date":"([\d-]+)","open":"([\d.]+)","high":"([\d.]+)","low":"([\d.]+)","close":"([\d.]+)"/.exec(s);
+    if (!m) continue;
+    bars.push([m[1], +m[2], +m[3], +m[4], +m[5], 0]);
+  }
+  if (!bars.length) throw new Error('新浪期货日线解析为空');
+  return bars;
+}
+
+async function serveOvProbe(url) {
+  /* ?trial=1：日经/KOSPI 的分时源试打。这两只没有腾讯/新浪期货的对应代码，
+     唯一可能是新浪的全球指数接口——但它在当前出口上到底通不通、返回什么结构，
+     在部署环境里打一发比猜快。只放白名单 URL，不做通用转发。 */
+  if (url.searchParams.get('trial') === '1') {
+    const LIST = [
+      ['sina_json_v2', 'https://quotes.sina.cn/global/api/json_v2.php/GlobalService.getMinLine?symbol=int_nikkei'],
+      ['sina_openapi', 'https://quotes.sina.cn/global/api/openapi.php/GlobalService.getMinLine?symbol=int_nikkei'],
+      ['sina_jsonp', 'https://quotes.sina.cn/global/api/jsonp_v2.php/var%20t=/GlobalService.getMinLine?symbol=int_nikkei'],
+      ['sina_kline', 'https://quotes.sina.cn/global/api/openapi.php/GlobalService.getKLine?symbol=int_nikkei&day=1'],
+      ['sina_hq', 'https://hq.sinajs.cn/list=int_nikkei'],
+      ['sina_kospi', 'https://hq.sinajs.cn/list=int_kospi'],
+      /* Yahoo 是唯一一个同时覆盖日经、KOSPI、外盘期货、美债的免费源。
+         沙箱出口实测 429（Edge: Too Many Requests），线上出口未必同样待遇，
+         所以放到部署环境里打一发——通了就能一次性替掉四五个单点。 */
+      ['yahoo_n225', 'https://query1.finance.yahoo.com/v8/finance/chart/%5EN225?interval=1m&range=1d'],
+      ['yahoo_ks11', 'https://query1.finance.yahoo.com/v8/finance/chart/%5EKS11?interval=1m&range=1d'],
+      ['yahoo_nq', 'https://query2.finance.yahoo.com/v8/finance/chart/NQ%3DF?interval=1m&range=1d'],
+      ['yahoo_tnx', 'https://query1.finance.yahoo.com/v8/finance/chart/%5ETNX?interval=1m&range=1d'],
+    ];
+    const rows = await Promise.all(LIST.map(async ([k, u]) => {
+      const t0 = Date.now();
+      try {
+        const r = await fetch(u, {
+          headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
+          signal: AbortSignal.timeout(7000),
+        });
+        const t = await r.text();
+        return { k, s: r.status, ms: Date.now() - t0, bytes: t.length, head: t.slice(0, 260) };
+      } catch (e) {
+        return { k, s: 0, ms: Date.now() - t0, err: String((e && e.message) || e).slice(0, 60) };
+      }
+    }));
+    return json({ ok: true, mode: 'trial', rows });
+  }
+  const snap = String(url.searchParams.get('snap') || '').trim();
+  if (snap) {
+    const sids = snap.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 20);
+    if (!sids.length) return json({ ok: false, error: 'snap 为空' });
+    const out = [];
+    for (const host of ['push2delay', 'push2']) {
+      const t0 = Date.now();
+      try {
+        const r = await fetch('https://' + host + '.eastmoney.com/api/qt/ulist.np/get'
+          + '?fltt=2&invt=2&secids=' + sids.join(',')
+          + '&fields=f2,f3,f4,f12,f13,f14', {
+          headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+          signal: AbortSignal.timeout(7000),
+        });
+        const j = await r.json().catch(() => null);
+        const diff = (j && j.data && j.data.diff) || [];
+        out.push({
+          host, s: r.status, ms: Date.now() - t0,
+          rows: (Array.isArray(diff) ? diff : Object.values(diff))
+            .map((x) => ({ secid: (x.f13 != null ? x.f13 + '.' : '') + x.f12, n: x.f14, p: x.f2, chg: x.f3, d: x.f4 })),
+        });
+      } catch (e) {
+        out.push({ host, s: 0, ms: Date.now() - t0, err: String((e && e.message) || e).slice(0, 80) });
+      }
+    }
+    return json({ ok: true, mode: 'snap', out });
+  }
+
+  const sids = String(url.searchParams.get('sids') || '').split(',')
+    .map((s) => s.trim()).filter((s) => isOvSid(s)).slice(0, 6);
+  if (!sids.length) return json({ ok: false, error: 'sids 需为逗号分隔的 secid（最多 6 个）' });
+  const hosts = String(url.searchParams.get('hosts') || 'push2his,push2delay,push2')
+    .split(',').map((s) => s.trim()).filter((h) => /^push2[a-z]*$/.test(h)).slice(0, 3);
+  const vs = String(url.searchParams.get('v') || '1,3')
+    .split(',').map((s) => +s).filter((n) => n >= 1 && n <= 4).slice(0, 4);
+
+  /* 变体：
+     1 trends2 原样（A 股/美股这条一直通）
+     2 trends2 + ut（缺 token 被拒时会回 200 空体，不报错，所以要和大写一起看）
+     3 kline klt=1 分钟线——分时拿不到时的替代路径，前端按点画折线即可
+     4 kline klt=101 日线（K 线弹窗同源） */
+  const PATHS = {
+    1: (s) => '/api/qt/stock/trends2/get?secid=' + s
+      + '&fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=f51,f53&iscr=0&ndays=1',
+    2: (s) => '/api/qt/stock/trends2/get?secid=' + s
+      + '&ut=fa5fd1943c7b386f172d6893dbfba10b&fields1=f1,f2,f3,f4,f5,f6,f7,f8'
+      + '&fields2=f51,f53&iscr=0&iscca=0&ndays=1',
+    3: (s) => '/api/qt/stock/kline/get?secid=' + s + '&klt=1&fqt=1&lmt=400'
+      + '&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57',
+    4: (s) => '/api/qt/stock/kline/get?secid=' + s + '&klt=101&fqt=1&lmt=60'
+      + '&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57',
+  };
+
+  const jobs = [];
+  for (const sid of sids) {
+    for (const host of hosts) {
+      for (const v of vs) {
+        jobs.push((async () => {
+          const t0 = Date.now();
+          try {
+            const r = await fetch('https://' + host + '.eastmoney.com' + PATHS[v](sid), {
+              headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+              signal: AbortSignal.timeout(6000),
+            });
+            const j = await r.json().catch(() => null);
+            const arr = (j && j.data && (j.data.trends || j.data.klines)) || null;
+            const ref = v === 3 ? j && j.data && j.data.preClose : null;
+            return {
+              sid, host, v, s: r.status, ms: Date.now() - t0,
+              n: Array.isArray(arr) ? arr.length : 0,
+              pre: ref || (j && j.data && (j.data.preClose || j.data.preSettlement)) || 0,
+              head: Array.isArray(arr) && arr.length ? String(arr[arr.length - 1]).slice(0, 24) : '',
+            };
+          } catch (e) {
+            return { sid, host, v, s: 0, ms: Date.now() - t0, err: String((e && e.message) || e).slice(0, 50) };
+          }
+        })());
+      }
+    }
+  }
+  const rows = await Promise.all(jobs);
+  // 汇总成「每只一行、域×变体一列」的矩阵，比按请求顺序滚一遍好读
+  const bySid = {};
+  for (const r of rows) {
+    const k = r.host.replace('push2', 'p') + '/v' + r.v;
+    (bySid[r.sid] = bySid[r.sid] || []).push(
+      r.n ? k + '=' + r.n : (r.err ? k + '=✗' : k + '=[s' + r.s + ']'));
+  }
+  return json({ ok: true, mode: 'trends', rows, summary: bySid });
+}
+
+/* 隔夜/亚太条目的 K 线：同一个 secid，换成东财的日线接口。
+   分时回答「今天怎么走」，K 线回答「现在这个位置算高还是低」——
+   隔夜卡上那几个指数（纳指、金价、A50）价格在什么区间里，光看一根分时看不出来。
+   前复权（fqt=1）：指数无所谓，但期货连续合约换月会跳空，不复权就是一根假缺口。
+   缓存 5 分钟：日线一天只变一次，点开时才请求，不值得为它做秒级。 */
+async function serveShares(url, env, ctx) {
+  const code = String(url.searchParams.get('code') || '').trim();
+  const isIx = url.searchParams.get('ix') === '1';
+  if (code && !/^\d{6}$/.test(code)) return json({ ok: false, error: 'code 非法' }, 60);
+  const key = code ? 'shares/' + code + '.json' : (isIx ? 'shares/ix.json' : 'shares/last.json');
+  const ttl = code || isIx ? 1800 : 300;
+
+  const cache = await getCache();
+  const ck = new Request('https://etf-board.internal/' + key, { method: 'GET' });
+  if (cache) {
+    try {
+      const hit = await cache.match(ck);
+      if (hit) return hit;
+    } catch (e) { /* 缓存读失败继续回源 */ }
+  }
+
+  let obj;
+  try {
+    obj = await readAsset(env, key);
+  } catch (e) {
+    // 失败只缓存 60 秒：pipeline 一旦补上数据，页面不用再等半小时
+    return json({ ok: false, code: 'SHARES_ERR', error: '读取份额数据失败: ' + (e.message || e) }, 60);
+  }
+  if (!obj) return json({ ok: false, code: 'NO_SHARES', error: '份额数据还没生成' }, 60);
+
+  const h = new Headers();
+  if (obj.etag) h.set('ETag', obj.etag);
+  h.set('Content-Type', 'application/json; charset=utf-8');
+  h.set('Cache-Control', 'public, max-age=' + ttl);
+  h.set('Access-Control-Allow-Origin', '*');
+  const resp = new Response(obj.body, { headers: h });
+  if (cache) {
+    try {
+      const p = cache.put(ck, resp.clone());
+      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+      else await p;
+    } catch (e) { /* 忽略 */ }
+  }
+  return resp;
+}
+
+/* ================================================================
+ * 全 A 市场结构：集中度 × 宽度
+ * ================================================================
+ * 口径：TOP3 三级行业成交额 ÷ 全 A 个股成交额，行业取 EM2016（244 个三级）。
+ * 一只股票只归一个三级行业，互不重叠；没有三级归属的（极少数）只进分母。
+ *
+ * 两条取数路，同一个口径：
+ *   盘中 —— 拉一次全 A 列表（f12/f3/f6），按 MKT_IND_OF 归行业现算
+ *   其余 —— 读 mkt_hist.json（管线每天 16:35 回算的 250 天）
+ *
+ * 为什么不用东财板块接口现算了：那张表是申万口径（名字带 Ⅱ/Ⅲ），和 EM2016
+ * 的 244 个三级名只重合 89 个，筛不全就抛错，整块卡片跟着挂。
+ */
+const MKT_CVER = 'em2016-l3';
+const MKT_LIVE_KEY = 'mkt-live-v1';    // 最近一次成功的盘中快照
+const MKT_LIVE_GAP = 5 * 60 * 1000;    // 5 分钟写一次：一天 60 来次，够“最近”，也不吃 KV 额度
+
+/* 沪深主板 + 创业板 + 科创板。北交所在历史回算里就剔了，这里保持一致，
+   否则盘中 c 的分母比历史大 1% 左右，点会整体往下飘。
+   分四段是为了 pz 被限流时能逐段重试——比按页翻 53 次省得多。 */
+const MKT_FS = ['m:1+t:2', 'm:1+t:23', 'm:0+t:6', 'm:0+t:80'];
+const MKT_FS_ALL = MKT_FS.join(',');
+
+/* 北京时间的「现在是哪一段」。
+ *   live   09:15–15:05  每 30 秒重算
+ *   settle 15:05–20:00  收盘值已成定局，但静态文件要等管线 16:35 才更新，
+ *                       这段仍然现算，缓存放宽到 120 秒
+ *   closed 其余         直接读静态
+ * 不判节假日：休市日 clist 回来的是上一交易日的数据，由 f124 验日拦掉，
+ * 自然落到静态。集合竞价（09:15–09:25）成交额还没起来，也会被 n>=1500 拦掉。 */
+function mktClock() {
+  const bj = new Date(Date.now() + 8 * 3600e3);
+  const wd = bj.getUTCDay();
+  const mins = bj.getUTCHours() * 60 + bj.getUTCMinutes();
+  const day = bj.toISOString().slice(0, 10);
+  const hhmm = String(bj.getUTCHours()).padStart(2, '0') + ':'
+    + String(bj.getUTCMinutes()).padStart(2, '0');
+  const workday = wd >= 1 && wd <= 5;
+  const phase = !workday ? 'closed'
+    : (mins >= 555 && mins < 905) ? 'live'
+      : (mins >= 905 && mins < 1200) ? 'settle'
+        : 'closed';
+  return { phase, day, mins, hhmm, workday };
+}
+
+/* 250 天历史。isolate 内缓存 60 秒：盘中的 live 路径每次都要借它当 hist，
+   不缓存就变成每分钟读一遍 30KB 的 JSON。 */
+let _mktBase = { at: 0, h: null };
+async function mktBase(env) {
+  if (_mktBase.h && Date.now() - _mktBase.at < 60000) return _mktBase.h;
+  let h = null;
+  try {
+    if (histSource(env)) {
+      const a = await readAsset(env, 'mkt_hist.json');
+      if (a) {
+        const j = JSON.parse(await a.text());
+        /* 只认自家口径。data 分支上那份是上一次发布留下的，换口径的当天它还是旧的，
+           不校验就会拿旧口径的 c 配新口径的点云，当天的点直接被甩到云最顶上。 */
+        if (j && Array.isArray(j.d) && j.d.length >= 60 && j.cVer === MKT_CVER) h = j;
+      }
+    }
+  } catch (e) { /* 读不到就走内联那份，卡片不能因此空掉 */ }
+  // 内联那份是部署时固化的，只作兜底：它的「最新一天」会随着不重新部署越来越旧
+  if (!h && MKT_HIST && Array.isArray(MKT_HIST.d) && MKT_HIST.d.length >= 60) h = MKT_HIST;
+  if (h) _mktBase = { at: Date.now(), h };
+  return h;
+}
+
+/** 把一份 250 天的历史压成「最新一天 + 全量历史」。c/b 存的是千分位整数，
+ *  出口统一换成百分数，页面直接显示。 */
+function mktPack(h, src) {
+  const i = h.d.length - 1;
+  const u = h.u[i] || 0, w = h.w[i] || 0;
+  return {
+    ok: true, mode: 'close', d: h.d[i], asOf: h.d[i], snapAt: '',
+    cVer: h.cVer || MKT_CVER,
+    c: h.c[i] / 10, b: h.b[i] / 10,
+    // 页面历史上用 stockUp/stockDn/stockN 这三个名字，保持兼容
+    stockUp: u, stockDn: w, stockN: (u + w) || h.n[i] || 0,
+    n: h.n[i] || 0, p5: (h.p5 && h.p5[i] / 10) || 0,
+    amt: (h.a && h.a[i]) || 0,
+    top3: h.t3 || [], inds: h.inds || (h.ind || []).length,
+    /* TOP3 是成交额前三，不是涨幅前三，所以名字后面必须跟当天的涨幅：
+       只给名字的「额前三」在普跌的日子会被读成「这三个在涨」。
+       存的是「百分数 ×100」的整数（−292 = −2.92%），出口还原成小数。 */
+    t3p: (h.t3p && h.t3p[i]) ? h.t3p[i].map((v) => v / 100) : [],
+    t3a: (h.t3a && h.t3a[i]) || [],
+    src,
+    // 点散点时要用 t/ind 回答「那天钱压在哪条线」，光两个数字不够
+    hist: { d: h.d, c: h.c, b: h.b, n: h.n, u: h.u, w: h.w, a: h.a,
+      t3: h.t3 || [], t: h.t, ind: h.ind, p5: h.p5, cVer: h.cVer || '',
+      t3p: h.t3p || [] },
+  };
+}
+
+async function serveMktStatic(env, ctx, note) {
+  const cache = await getCache();
+  const key = new Request('https://etf-board.internal/mkt/static/v3', { method: 'GET' });
+  // 带 note 的是诊断请求：不吃缓存，否则永远看不到这次失败的原因
+  if (!note && cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return hit;
+    } catch (e) { /* 缓存读失败不影响主流程 */ }
+  }
+  const h = await mktBase(env);
+  if (!h) return json({ ok: false, code: 'NO_MKT', error: '市场结构数据还没有生成' }, 60);
+  const out = mktPack(h, h === MKT_HIST ? 'inline' : 'file');
+  // note 只在盘中现算失败时出现，页面不显示，留给 /api/mktprobe?t=kv 和排查用
+  if (note) out.note = String(note).slice(0, 200);
+  const res = json(out, 120);
+  if (cache && ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(cache.put(key, res.clone()).catch(() => {}));
+  }
+  return res;
+}
+
+/** 一次 clist：pn=1 + 大 pz。字段只要代码/涨跌幅/成交额/时间戳，别的一律不带——
+ *  5200 只 × 4 个字段约 250KB，多带 f14（名字）这份就要 600KB，白烧 CPU。 */
+async function mktClist(host, fs, pz) {
+  const qs = new URLSearchParams({
+    pn: '1', pz: String(pz), po: '0', np: '1', fltt: '2', invt: '2',
+    ut: 'bd1d9ddb04089700cf9c27f6f7426281', fid: 'f12',
+    fs, fields: 'f12,f3,f6,f124',
+  });
+  const r = await fetch('https://' + host + '.eastmoney.com/api/qt/clist/get?' + qs, {
+    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const j = await r.json();
+  const d = j && j.data;
+  if (!d || !d.diff) throw new Error('空壳');
+  return { rows: Array.isArray(d.diff) ? d.diff : Object.values(d.diff), total: d.total || 0 };
+}
+
+/* 一批 700 只。线上探针实测（?t=sina）：700 只 169KB / 1.4 秒正常，
+   900 只 URL 顶到 8.1KB 直接被新浪回 431，所以 700 是稳的上界。
+   8 批 3 并发，约 4~5 秒。 */
+const MKT_BATCH = 700;
+const MKT_CONC = 3;
+
+/** 一次批量报价。返回 {rows, day}，rows 的形状与东财 clist 对齐（f12/f3/f6/f124），
+ *  下游 aggLive 不用区分来源。
+ *
+ *  为什么用新浪 hq：东财 ulist 连打 11 批会被限流（第 1 组就 502，快速失败不是超时）；
+ *  新浪这个是老接口，全网行情软件在用，限流宽得多，而且一次能带 700 只。
+ *  返回 GBK，按 utf-8 解出来中文是乱码——不管它：只需要 昨收/现价/成交额/日期
+ *  四个位置，GBK 双字节不会落在 0x2C（逗号）和 0x22（引号）上，分隔符安全。 */
+async function mktSinaBatch(codes) {
+  const q = codes.map((c) => (c[0] === '6' ? 'sh' : 'sz') + c).join(',');
+  const r = await fetch('https://hq.sinajs.cn/list=' + q, {
+    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn' },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const txt = new TextDecoder('utf-8').decode(await r.arrayBuffer());
+  const re = /hq_str_(?:sh|sz)(\d{6})="([^"]*)"/g;
+  const rows = [];
+  let day = '', m;
+  while ((m = re.exec(txt))) {
+    const f = m[2].split(',');
+    if (f.length < 32) continue;
+    if (!day && /^\d{4}-\d{2}-\d{2}$/.test(f[30])) day = f[30];
+    const prev = +f[2], last = +f[3];
+    rows.push({
+      f12: m[1],
+      // 停牌时现价为 0：算成平盘，成交额也是 0，aggLive 会把它排除在 n 之外
+      f3: (prev > 0 && last > 0) ? (last - prev) / prev * 100 : 0,
+      f2: last,     // 现价。全 A 聚合用不上，行业成分股那张表要显示，顺手带着
+      f6: +f[9] || 0,
+      f124: 0,      // 下面按批统一填，见 dsec
+      /* ---- 涨跌停判定要的四列（只有 /api/senti 用，aggLive 不读）----
+         东财 clist 有对应列的沿用真编号，盘口这两列东财没有，用显式名。
+         注意 f20/f21 在东财是市值，绝不能借来当买一价/卖一价。 */
+      f15: +f[4] || 0,   // 最高（东财 clist f15 = 最高）
+      f16: +f[5] || 0,   // 最低（东财 clist f16 = 最低）：判一字板要用
+      f17: +f[1] || 0,   // 今开（东财 clist f17 = 今开）：判 T 字板要用
+      f18: prev,         // 昨收（东财 clist f18 = 昨收）
+      b1: +f[6] || 0,    // 买一价
+      b1v: +f[10] || 0,  // 买一量（股）
+      a1: +f[7] || 0,    // 卖一价（封死为 0）
+      // GBK 中文解成 utf-8 之后是乱码，但 ST 是 ASCII 字节，能完好保留
+      st: /^\*?ST/.test(f[0]) ? 1 : 0,
+    });
+  }
+  const dsec = day ? Date.parse(day + 'T00:00:00+08:00') / 1000 : 0;
+  for (const x of rows) x.f124 = dsec;
+  return { rows, day };
+}
+
+/** 拿全 A 的当日快照。
+ *
+ * 为什么不是 clist：它的 pz 被硬卡在 100（要 6000 只也只回 100 条，而且直接 502），
+ * 5564 只按 100 翻页要 56 个子请求，免费版 50 就爆了。
+ * 新浪批量 700 只一次，5223 只分 8 批。
+ *
+ * 已知偏差：表是每周刷新的，当期新上市的几只不在里面，不进分母（占比影响 <0.1pt）。
+ * 北交所本来就不在表里，历史回算也剔了它，口径一致。
+ *
+ * 任一批失败就整份丢弃——半份列表会让集中度凭空偏低，比拿不到更糟。 */
+async function fetchAAll() {
+  const codes = Object.keys(MKT_IND_OF);
+  const batches = [];
+  for (let i = 0; i < codes.length; i += MKT_BATCH) batches.push(codes.slice(i, i + MKT_BATCH));
+
+  const rows = [];
+  const t0 = Date.now();
+  for (let i = 0; i < batches.length; i += MKT_CONC) {
+    const part = await Promise.all(batches.slice(i, i + MKT_CONC).map((b) =>
+      mktSinaBatch(b).catch(() => mktSinaBatch(b).catch(() => null))));
+    const bad = part.findIndex((x) => !x || !x.rows.length);
+    if (bad >= 0) {
+      const err = new Error('批量报价缺第 ' + (i + bad + 1) + '/' + batches.length + ' 组'
+        + '（已取 ' + rows.length + ' 只）');
+      err.tried = ['sina ' + batches.length + ' 批'];
+      throw err;
+    }
+    for (const x of part) rows.push(...x.rows);
+  }
+  return { rows, tried: ['sina ' + batches.length + ' 批 / ' + rows.length + ' 只 / ' + (Date.now() - t0) + 'ms'] };
+}
+
+/** 纯聚合：一次遍历出 c / b / n / amt，再排一次出 p5。
+ *  不建中间对象、不 split、不写正则——5200 只要压在几毫秒里。
+ *  返回 day 是这批数据归属的交易日（按 f124 取众数），调用方拿它跟今天比对。 */
+function aggLive(rows) {
+  const NI = MKT_IND_NAMES.length;
+  const indAmt = new Float64Array(NI);
+  /* 行业的「今天涨了多少」，按成交额加权（一只票成交越大，说的话越算数）。
+     之前 top3 只有名字，卡片上顺手写成「领涨 集成电路、电子元件、通信传输设备」，
+     但那三个是成交额前三，跌的时候也是它们三个——名字后面不带数字，
+     读者只能自己去猜，普跌的日子里就变成了明显的错话。 */
+  const indPv = new Float64Array(NI);
+  const amts = new Float64Array(rows.length);
+  // f124 只会落在少数几天里（活跃股今天、停牌股停牌前），用 8 格线性表数众数
+  const dayKey = [], dayCnt = [];
+  let n = 0, up = 0, dn = 0, amt = 0, k = 0;
+
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r) continue;
+    const t = r.f124;
+    if (t > 0) {
+      const dk = Math.floor((t + 8 * 3600) / 86400);
+      const at = dayKey.indexOf(dk);
+      if (at >= 0) dayCnt[at]++;
+      else if (dayKey.length < 8) { dayKey.push(dk); dayCnt.push(1); }
+    }
+    const a = +r.f6;
+    // 停牌、未上市、当日无成交：不进 n、不进成交额、不进 p5 分母
+    if (!(a > 0)) continue;
+    n++; amt += a; amts[k++] = a;
+    const p = +r.f3;                       // fltt=2 时停牌给 '-'，转成 NaN，两边都不计
+    if (p > 0) up++; else if (p < 0) dn++;
+    const ix = MKT_IND_OF[r.f12];          // 没有三级归属的只进分母，与历史口径一致
+    if (ix != null) {
+      indAmt[ix] += a;
+      if (p === p) indPv[ix] += a * p;     // 停牌那条 f3 是 '-'，NaN 不进分子
+    }
+  }
+  if (!n) return null;
+
+  // 众数日：取计数最大的那格
+  let best = -1, bc = 0;
+  for (let i = 0; i < dayKey.length; i++) if (dayCnt[i] > bc) { bc = dayCnt[i]; best = dayKey[i]; }
+  const day = best < 0 ? '' : new Date(best * 86400e3).toISOString().slice(0, 10);
+
+  // TOP3 一次遍历：不排序 244 个数，只维护三个槽
+  let i0 = -1, i1 = -1, i2 = -1, v0 = 0, v1 = 0, v2 = 0;
+  for (let i = 0; i < NI; i++) {
+    const v = indAmt[i];
+    if (v <= 0) continue;
+    if (v > v0) { v2 = v1; i2 = i1; v1 = v0; i1 = i0; v0 = v; i0 = i; }
+    else if (v > v1) { v2 = v1; i2 = i1; v1 = v; i1 = i; }
+    else if (v > v2) { v2 = v; i2 = i; }
+  }
+  const t3i = [i0, i1, i2].filter((x) => x >= 0);
+  const top3 = t3i.map((x) => MKT_IND_NAMES[x]);
+  /* 名字后面必须跟数字。只给名字的「成交额前三」，在普跌的日子里会被读成
+     「这三个在涨」——加涨幅（加权）和成交额，是涨是跌一眼就看出来。 */
+  const top3p = t3i.map((x) => (indAmt[x] > 0 ? +(indPv[x] / indAmt[x]).toFixed(2) : 0));
+  const top3a = t3i.map((x) => +(indAmt[x] / 1e8).toFixed(1));
+
+  // 前 5% 个股成交额占比。typed array 的 sort 是纯数值排序，比普通数组快一个量级
+  const sub = amts.subarray(0, k).sort();
+  let cut = Math.max(1, Math.round(k * 0.05)), tail = 0;
+  for (let i = k - cut; i < k; i++) tail += sub[i];
+
+  return {
+    day,
+    c: amt > 0 ? (v0 + v1 + v2) / amt * 100 : 0,
+    b: (up + dn) > 0 ? up / (up + dn) * 100 : 0,
+    u: up, w: dn, n,
+    amt: Math.round(amt / 1e8),
+    p5: amt > 0 ? tail / amt * 100 : 0,
+    top3, top3p, top3a,
+  };
+}
+
+/* ---------------------------------------------------------------- 情绪取数
+   5223 行的全 A 快照 /api/mkt 和 /api/senti 都要。不共用就是 16 个子请求，
+   免费版子请求上限 50，一次抖动就可能超。所以这里做 isolate 级单飞 memo：
+   30 秒 TTL、并发时共用同一个 promise、失败不入 memo（否则一次抖动会被
+   钉死 30 秒，而那正好是盘中要看的 30 秒）。
+
+   内存：5223 × 12 属性 ≈ 1 MB/isolate，远低于 128 MB 上限。
+   ?t=raw / ?t=sentiraw 刻意不走 memo——诊断要看到真实的上游耗时。 */
+let _aAllAt = 0, _aAllVal = null, _aAllWait = null;
+async function aAllMemo() {
+  if (_aAllVal && Date.now() - _aAllAt < 30000) return _aAllVal;
+  if (_aAllWait) return _aAllWait;
+  const p = fetchAAll()
+    .then((v) => { _aAllVal = v; _aAllAt = Date.now(); return v; })
+    .catch((e) => { _aAllVal = null; throw e; })
+    .finally(() => { if (_aAllWait === p) _aAllWait = null; });
+  _aAllWait = p;
+  return p;
+}
+
+/* 涨跌幅限制。20cm 是 688/300/301/302 —— 科创、创业板的 ST 仍是 20%；
+   只有「主板 + ST/*ST」才是 5%。
+   与 pipeline/gen_mkt_hist.mjs 里那份必须一致，否则盘中的「今天」和历史
+   「那一刻」不是同一把尺子。（管线那边刻意忽略 isSt，因为历史 ST 状态不可回溯，
+   而这里用的是当天简称，是准的——两边差异只影响几只 ST 票，且方向一致。） */
+function sentiRate(code, isSt) {
+  const s3 = code.slice(0, 3);
+  if (s3 === '688' || s3 === '300' || s3 === '301' || s3 === '302') return 0.20;
+  return isSt ? 0.05 : 0.10;
+}
+
+/** 中位数。入参就地排序，调用方别复用原数组。空样本返回 null 而不是 0——
+ *  「样本没有」和「中位数恰好是 0」在盘面上是两件完全不同的事。 */
+function medOf(a) {
+  if (!a || !a.length) return null;
+  a.sort((x, y) => x - y);
+  const n = a.length;
+  return +((n % 2) ? a[(n - 1) >> 1] : (a[n / 2 - 1] + a[n / 2]) / 2).toFixed(2);
+}
+
+/** 情绪聚合：单遍扫 5223 行，三类指标一次出。
+ *
+ *  A 类（昨日涨停池今日表现）：样本 N 在盘中固定不变，这是它 09:35 就能定调的
+ *    根本原因——红盘率偏差 ≤10pt、大面率二元性极强（0% vs 16~30%）。
+ *  B 类（封板率）：分子分母同为「到此刻」的累积量，比值抗时间，可直接看绝对值。
+ *  C 类（涨停 / 炸板 / 跌停家数）：单向累积，盘中绝对值没有意义，只能同刻对标。
+ *
+ *  yzt / ydt 是「昨日」的两个池（来自 senti_hist.js）。传空就是样本不足，
+ *  此时 A 类整块为 null —— 绝不填 0，0 会被读成「冰点」，是完全相反的信息。
+ *
+ *  wantList 时才拼三份名单：默认不拼，免费版 CPU 只有 10ms。
+ */
+function aggSenti(rows, yzt, ydt, wantList, useSt) {
+  const ymap = yzt instanceof Map ? yzt : new Map(yzt || []);
+  const yset = ydt instanceof Set ? ydt : new Set(ydt || []);
+  const ps = [];                    // 昨涨停池成员的今日涨跌幅，用于中位数
+  let n = 0, halt = 0, zt = 0, touch = 0, dtN = 0, diag = 0;
+  let pn = 0, pRed = 0, pBig = 0, pPromo = 0, pTouch = 0;
+  let dn = 0, dRed = 0, dStill = 0;
+  let mx = 0;
+  const tiers = [0, 0, 0, 0, 0, 0, 0, 0];   // 1..7 板，index 7 = 8 板及以上
+  /* 涨停的三种形态：一字（开盘即封，买不到）/ T 字（开过口又回封）/ 换手（盘中
+     才封上）。同一批涨停里一字多还是换手多，决定「这波你能不能参与」——
+     一字板再多也和你没关系。判定要用最低价和开盘价，所以 sina 那批多带 f16/f17。 */
+  let ztYz = 0, ztTz = 0, ztHs = 0;
+  let zbHold = 0;                            // 炸板后现价仍 ≥ +7%：炸而未崩
+  /* 昨日涨停池按板数分层。整体红盘率会被「池子大小」加权：一波首板普涨日里
+     首板占九成，龙头那几只的表现被稀释。分开看才知道是「接力资金撤了」
+     还是「高位票自己在走」。 */
+  let pnLo = 0, pRedLo = 0, pnHi = 0, pRedHi = 0;
+  const psLo = [], psHi = [];
+  const indCnt = Object.create(null);        // 涨停按行业分布：普涨还是单赛道
+  const ztL = wantList ? [] : null, zbL = wantList ? [] : null, dtL = wantList ? [] : null;
+  const dayKey = [], dayCnt = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r) continue;
+    const t = r.f124;
+    if (t > 0) {                    // 众数日，与 aggLive 同一套 8 格线性表
+      const dk = Math.floor((t + 8 * 3600) / 86400);
+      const at = dayKey.indexOf(dk);
+      if (at >= 0) dayCnt[at]++;
+      else if (dayKey.length < 8) { dayKey.push(dk); dayCnt.push(1); }
+    }
+    const amt = +r.f6, last = +r.f2, prev = +r.f18;
+    /* 停牌必须显式排除，且必须在判涨跌停之前。last=0 时 lastC=0 恒 <= 跌停价，
+       不挡的话全部停牌股都会被算成跌停——实测这条会让跌停家数直接翻倍，
+       连带污染封板率和「昨日跌停池仍跌停」。 */
+    if (!(amt > 0) || !(last > 0) || !(prev > 0)) { halt++; continue; }
+    n++;
+
+    const pct = +r.f3;              // 百分比，10.0 = +10%
+    /* useSt 为 false 时不看简称的 ST。收盘后回看历史那天，「今天的简称」和
+       「那天的简称」可能不是一回事（11-13 之后才戴帽的票，简称里已经带了 ST，
+       按 5% 判会把 -6% 的下跌算成跌停）。此时必须和 250 天日线口径一致——
+       那边也是忽略 ST 的，否则名单条数会和卡片上的家数对不上（实测 44 vs 39）。
+       盘中则相反：当天的 ST 就写在当天简称里，必须判 5%。 */
+    const rate = sentiRate(r.f12, useSt ? r.st : 0);
+    const prevC = Math.round(prev * 100), lastC = Math.round(last * 100);
+    const limUp = Math.round(prevC * (1 + rate));
+    const limDn = Math.round(prevC * (1 - rate));
+    // 新股首日 / 复牌跳空没有涨跌幅限制，幅度能到 ±40%，超出 1.6 倍一律不计
+    const band = pct <= rate * 160 && pct >= -rate * 160;
+
+    /* 判定走整数分：round(昨收×1.05, 2) 在 x.xx5 边界会因二进制误差低一分
+       （2.90×1.05=3.045 → 304 而不是 305），浮点容差必然错几只。
+       再加一条强信号：卖一为空 + 买一有量 + 距涨停价 0.6pt 以内，无条件判封死。
+       这条是兜底，用来绕开 rate 判断错（ST 摘帽当天）与 round 的全部风险。 */
+    const isZt = (band && lastC >= limUp)
+      || (band && r.a1 === 0 && r.b1 > 0 && pct >= rate * 100 - 0.6);
+    const isDt = (band && lastC <= limDn)
+      || (band && r.b1 === 0 && r.a1 > 0 && pct <= -rate * 100 + 0.6);
+    // 涨停必然触板，但脏数据里偶有最高价 < 现价，所以两个条件取或
+    const isTouch = isZt || (band && Math.round((+r.f15 || last) * 100) >= limUp);
+    /* 诊断：涨幅与「涨停价换算出的涨幅」差在 0.02pt 以内却没判成涨停。
+       这是 round 到分或 rate 判错的信号，正常必须为 0。只在 ?t=senti 里看。 */
+    if (!isZt && Math.abs(pct - (limUp / prevC - 1) * 100) < 0.02) diag++;
+
+    const lbY = ymap.get(r.f12);    // 昨日连板数，undefined = 昨日没涨停
+    if (isZt) {
+      zt++;
+      const lb = lbY ? lbY + 1 : 1;
+      if (lb > mx) mx = lb;
+      tiers[lb >= 8 ? 7 : lb - 1]++;
+      /* 一字 / T 字 / 换手。f16 缺失（0）时按换手算——宁可低估买不到的，
+         也不要把一只换手板报成「一字，你买不到」。 */
+      const openC = Math.round((+r.f17 || 0) * 100);
+      const lowC = Math.round((+r.f16 || 0) * 100);
+      if (lowC > 0 && lowC >= limUp) ztYz++;
+      else if (openC > 0 && openC >= limUp) ztTz++;
+      else ztHs++;
+      const ix = MKT_IND_OF[r.f12];
+      if (ix != null) indCnt[ix] = (indCnt[ix] || 0) + 1;
+      if (ztL) ztL.push({ c: r.f12, n: MKT_STK_NAME[r.f12] || '', p: +pct.toFixed(2),
+        px: last, a: amt, lb, seal: +(r.b1 * r.b1v).toFixed(0) });
+    } else if (isTouch && zbL) {
+      zbL.push({ c: r.f12, n: MKT_STK_NAME[r.f12] || '', p: +pct.toFixed(2), px: last, a: amt,
+        lb: lbY || 0, seal: +(r.b1 * r.b1v).toFixed(0) });
+    }
+    if (isTouch) {
+      touch++;
+      /* 炸了之后还有多少价：只看「炸板家数」分不清是主动分歧还是被动错杀。
+         阈值取 +7%（与「大面 ≤-7%」对称），炸完还在 7% 以上说明有人接。 */
+      if (!isZt && pct >= 7) zbHold++;
+    }
+    if (isDt) {
+      dtN++;
+      if (dtL) dtL.push({ c: r.f12, n: MKT_STK_NAME[r.f12] || '', p: +pct.toFixed(2), px: last, a: amt });
+    }
+
+    if (lbY) {
+      pn++;
+      ps.push(pct);
+      if (pct > 0) pRed++;
+      if (pct <= -7) pBig++;
+      if (isZt) pPromo++;
+      if (isTouch) pTouch++;
+      if (lbY >= 2) { pnHi++; psHi.push(pct); if (pct > 0) pRedHi++; }
+      else { pnLo++; psLo.push(pct); if (pct > 0) pRedLo++; }
+    }
+    if (yset.has(r.f12)) {
+      dn++;
+      if (pct > 0) dRed++;
+      if (isDt) dStill++;
+    }
+  }
+  if (!n) return null;
+
+  let best = -1, bc = 0;
+  for (let i = 0; i < dayKey.length; i++) if (dayCnt[i] > bc) { bc = dayCnt[i]; best = dayKey[i]; }
+  const day = best < 0 ? '' : new Date(best * 86400e3).toISOString().slice(0, 10);
+
+  const mid = medOf(ps);
+
+  /* 涨停的行业集中度：38 家涨停散在 30 个行业里是普涨，挤在 3 个行业里是
+     单赛道行情——这两种「涨停 38 家」对第二天的意义完全相反，但只看家数
+     一模一样。分母用 zt，没有三级行业归属的票留在分母里，所以占比只会偏低。 */
+  let indTop = null, indTop3 = 0;
+  const ixs = Object.keys(indCnt);
+  if (ixs.length) {
+    ixs.sort((a, b) => indCnt[b] - indCnt[a]);
+    indTop = ixs.slice(0, 3).map((k) => ({ k: MKT_IND_NAMES[k] || k, c: indCnt[k] }));
+    for (let i = 0; i < indTop.length; i++) indTop3 += indTop[i].c;
+  }
+
+  const out = {
+    day, n, halt,
+    zt, touch, zb: Math.max(0, touch - zt), dt: dtN, diag,
+    seal: touch > 0 ? zt / touch : null,
+    ladder: { t: tiers, mx },
+    form: { yz: ztYz, tz: ztTz, hs: ztHs },
+    zbHold,
+    ind: indTop, indTop3,
+    prem: pn ? {
+      n: pn,
+      red: pRed / pn,
+      big: pBig / pn,
+      mid,
+      promo: pPromo,
+      touchN: pTouch,
+      lb: (pnLo || pnHi) ? {
+        n1: pnLo, red1: pnLo ? pRedLo / pnLo : null, mid1: medOf(psLo),
+        n2: pnHi, red2: pnHi ? pRedHi / pnHi : null, mid2: medOf(psHi),
+      } : null,
+    } : null,
+    /* 昨日跌停池：样本 0 是常态（普涨日全市场 0 家跌停），此时整块 null，
+       前端写「昨日无跌停」而不是 0%——那会被读成「一只都没翻身」。 */
+    yprem: dn ? { n: dn, red: dRed / dn, still: dStill / dn } : null,
+  };
+  if (wantList) out.list = { zt: ztL, zb: zbL, dt: dtL };
+  return out;
+}
+
+/** live 值 + 历史序列。历史里若已经有今天（管线提前跑过），切掉尾巴，
+ *  否则散点会在同一个位置叠两层点。 */
+function mktLiveOut(live, base) {
+  let hist = null;
+  if (base && Array.isArray(base.d) && base.d.length >= 60) {
+    hist = { d: base.d, c: base.c, b: base.b, n: base.n, u: base.u, w: base.w, a: base.a,
+      t3: base.t3 || [], t: base.t, ind: base.ind, p5: base.p5, cVer: base.cVer || '',
+      t3p: base.t3p || [] };
+    if (hist.d.length && hist.d[hist.d.length - 1] === live.day) {
+      for (const k of ['d', 'c', 'b', 'n', 'u', 'w', 'a', 'p5', 't', 't3p']) {
+        if (Array.isArray(hist[k])) hist[k] = hist[k].slice(0, -1);
+      }
+      hist.t3 = live.top3;
+    }
+  }
+  return {
+    ok: true, mode: 'live', d: live.day, asOf: live.day, snapAt: live.hhmm,
+    // 保留两位：JSON 里挂一串 21.212649572002377 既难看又白占字节
+    cVer: MKT_CVER, c: +live.c.toFixed(2), b: +live.b.toFixed(2),
+    stockUp: live.u, stockDn: live.w, stockN: live.u + live.w,
+    n: live.n, p5: +live.p5.toFixed(2), amt: live.amt, top3: live.top3,
+    // 名字 + 涨幅 + 成交额：前端要和名字并排显示，缺一个就得回头再查
+    t3p: live.top3p || [], t3a: live.top3a || [],
+    inds: MKT_IND_NAMES.length, src: 'em', hist,
+  };
+}
+
+/* ---------------------------------------------------------------- 行业成分股
+   卡片上「钱压在集成电路、电子元件、通信传输设备上」只是三个名字，回答不了
+   「这 21% 是哪几只票堆出来的」。点开就要看到名单，而且要带当日涨跌和成交额——
+   只给代码和简称，等于让人自己去一只只查。
+
+   一个行业最多 224 只（汽车零部件），中位只有 11 只，一次新浪批量就拉完
+   （实测 700 只 1.4 秒），不必走全 A 那条 8 批的路。所以这里是「按需现拉」，
+   而不是从 /api/mkt 的快照里切：好处是点哪个行业都只要一次子请求，
+   不受「刚才有没有人刷过全 A」的时序影响。
+
+   30 秒桶缓存，与 /api/mkt 同频：两张界面上的数字是同一时刻的。
+*/
+async function serveInd(q, ctx) {
+  const NI = MKT_IND_NAMES.length;
+  // 行业名里带「其他」「Ⅱ」这类字符，前端必须 encodeURIComponent 后再传
+  let i = -1;
+  if (/^[0-9]+$/.test(q)) i = +q;
+  else i = MKT_IND_NAMES.indexOf(q);
+  if (!(i >= 0 && i < NI)) return json({ ok: false, code: 'NO_IND', error: '没有这个行业：' + q });
+
+  const codes = MKT_IND_MEM[i] || [];
+  if (!codes.length) return json({ ok: false, code: 'EMPTY_IND', error: '这个行业没有成分股' });
+
+  const bucket = Math.floor(Date.now() / 30000);
+  const key = new Request('https://etf-board.internal/ind/v1/' + i + '/' + bucket, { method: 'GET' });
+  const cache = await getCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return hit;
+    } catch (e) { /* 缓存读失败不影响主流程 */ }
+  }
+
+  // 一次批量就够了，但仍重试一次：新浪偶发空回，重试比让用户再点一次便宜
+  let got = null;
+  for (let k = 0; k < 2 && !got; k++) {
+    got = await mktSinaBatch(codes).catch(() => null);
+    if (got && !got.rows.length) got = null;
+  }
+  if (!got) return json({ ok: false, code: 'UPSTREAM', error: '上游没返回，稍后再点一次' });
+
+  let amt = 0, wsum = 0, up = 0, dn = 0, flat = 0, halt = 0;
+  const mem = [];
+  for (const r of got.rows) {
+    const a = +r.f6 || 0;                 // 元
+    const p = +r.f3;
+    // 停牌 / 当日没成交：不给涨跌幅（0.00% 会被读成「平盘」，那是另一件事）
+    if (!(a > 0) || !isFinite(p)) {
+      halt++;
+      mem.push({ c: r.f12, n: MKT_STK_NAME[r.f12] || '', p: null, px: 0, a: 0 });
+      continue;
+    }
+    amt += a;
+    if (p > 0) up++; else if (p < 0) dn++; else flat++;
+    wsum += p * a;                        // 成交额加权：小票拉不动指数，也不该拉动这个数
+    mem.push({ c: r.f12, n: MKT_STK_NAME[r.f12] || '', p: +p.toFixed(2), px: +r.f2 || 0, a });
+  }
+  // 成交额降序：看「这个行业的钱集中在谁身上」时，第一屏就该是答案
+  mem.sort((x, y) => y.a - x.a);
+  for (const m of mem) m.a = +(m.a / 1e8).toFixed(2);
+
+  const out = {
+    ok: true,
+    ind: MKT_IND_NAMES[i], i, n: codes.length, day: got.day,
+    amt: +(amt / 1e8).toFixed(1),
+    pct: amt > 0 ? +(wsum / amt).toFixed(2) : null,
+    up, dn, flat, halt,
+    mem,
+  };
+  const res = json(out, 30);
+  if (cache && ctx && typeof ctx.waitUntil === 'function') {
+    try { ctx.waitUntil(cache.put(key, res.clone())); } catch (e) { /* 写缓存失败不影响响应 */ }
+  }
+  return res;
+}
+
+let _mktLiveAt = 0;
+let _mktLiveSig = '';
+
+async function serveMkt(env, ctx) {
+  const clock = mktClock();
+  const base = await mktBase(env);
+
+  // 静态已经是最新（管线跑完之后），不必再打上游
+  const baseDay = base && base.d.length ? base.d[base.d.length - 1] : '';
+  if (!base || baseDay === clock.day) return serveMktStatic(env, ctx);
+  if (clock.phase === 'closed') return serveMktStatic(env, ctx);
+
+  const ttl = clock.phase === 'live' ? 30 : 120;
+  const cache = await getCache();
+  // 日期进键：跨日不会读到昨天那份
+  const key = new Request('https://etf-board.internal/mkt/live/v3/' + clock.day, { method: 'GET' });
+  const failKey = new Request('https://etf-board.internal/mkt/fail/v3/' + clock.day, { method: 'GET' });
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return hit;
+    } catch (e) { /* 缓存读失败不影响主流程 */ }
+    /* 刚断过就 20 秒内别再打。两个域名各等 6 秒，一轮 12 秒——不记这一笔，
+       盘中页面每个请求都要白等 12 秒才拿到昨天的数，比不实时更难受。 */
+    try {
+      if (await cache.match(failKey)) return serveMktStatic(env, ctx, '刚刚失败过');
+    } catch (e) { /* 忽略 */ }
+  }
+  const noteFail = () => {
+    if (cache && ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(cache.put(failKey,
+        new Response('1', { headers: { 'Cache-Control': 'max-age=20' } })).catch(() => {}));
+    }
+  };
+
+  let live = null, err = '';
+  try {
+    // 走 isolate 级 memo：/api/senti 与它共用这 5223 行，不共用就是 16 个子请求
+    const got = await aAllMemo();
+    const agg = aggLive(got.rows);
+    if (!agg) err = '无有效成交';
+    else if (agg.day !== clock.day) err = '数据归属 ' + agg.day + '，不是今天（休市？）';
+    else if (agg.n < 1500) err = '有效成交只有 ' + agg.n + ' 只（集合竞价？）';
+    else { agg.hhmm = clock.hhmm; live = agg; }
+  } catch (e) {
+    err = String((e && e.message) || e);
+  }
+
+  if (live) {
+    const out = mktLiveOut(live, base);
+    const res = json(out, ttl);
+    if (cache && ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(cache.put(key, res.clone()).catch(() => {}));
+    }
+    /* 留一份盘中快照。断连时给「几分钟前的盘中值」，比退回昨天收盘强——
+       但写入要节制：5 分钟一次、值真变了才写。 */
+    const sig = [live.day, live.c, live.b, live.amt].join('|');
+    if (env && env.WATCH && sig !== _mktLiveSig
+      && Date.now() - _mktLiveAt >= MKT_LIVE_GAP && kvWriteAllowed('mkt-live')) {
+      _mktLiveAt = Date.now();
+      _mktLiveSig = sig;
+      const keep = { ...out };
+      delete keep.hist;                    // 快照只要数字，30KB 的历史没必要跟着写
+      const put = env.WATCH.put(MKT_LIVE_KEY, JSON.stringify(keep), { expirationTtl: 259200 });
+      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(Promise.resolve(put).catch(() => {}));
+      else await put.catch(() => {});
+    }
+    return res;
+  }
+
+  // 上游不给：先给最近一次盘中快照，再给静态
+  noteFail();
+  try {
+    if (env && env.WATCH) {
+      const raw = await env.WATCH.get(MKT_LIVE_KEY);
+      if (raw) {
+        const s = JSON.parse(raw);
+        if (s && s.d === clock.day && s.c > 0) {
+          return json({ ...s, ok: true, mode: 'snap', src: 'kv', note: err }, 20);
+        }
+      }
+    }
+  } catch (e) { /* KV 也读不到，往下走静态 */ }
+  return serveMktStatic(env, ctx, err);
+}
+
+/* ---------------------------------------------------------------- 情绪端点
+   /api/senti 回答一个问题：**现在这个时刻，情绪是强还是弱。**
+
+   三类指标混在一张卡上，但用法完全不同（详细口径见 aggSenti 的注释）：
+     A 类 昨日涨停池今日表现 —— 样本盘中固定，09:35 就能定调，直接看绝对值
+     B 类 封板率             —— 分子分母同为累积量，抗时间，直接看绝对值
+     C 类 涨停/炸板/跌停家数  —— 单向累积，必须与「历史同一时刻」并列才有意义
+
+   历史基准有两个来源，各管一段：
+     senti_hist.js  250 天日线回算 → A 类分布 + 昨日两池（主力）
+     senti_base.js  东财 15 天同刻曲线 → 只有「曾触板」一条（C 类的对照物）
+
+   为什么跌停没有同刻对照：跌停池只有 lbt（最后封板时间），没有 fbt。
+   lbt<=t 等价于「t 时刻跌停且此后再没开过板」，是严格下界——11-13 收盘 33 家
+   里 26 家开过板，10:00 重建值只有 2。拿下界当基准，会让盘中真实的 5 家显示成
+   「比历史多 150%」，方向恰好是最坏的假恐慌。所以跌停只报绝对值，恶化程度交给
+   「昨日跌停池今日表现」（A 类，样本固定）。 */
+
+let _sentiH = { at: 0, h: null };
+async function sentiHist(env) {
+  if (_sentiH.h && Date.now() - _sentiH.at < 60000) return _sentiH.h;
+  let h = null;
+  try {
+    if (histSource(env)) {
+      const a = await readAsset(env, 'senti_hist.json');
+      if (a) {
+        const j = JSON.parse(await a.text());
+        // 只认自家口径（与 mktBase 同样的理由：换口径当天 data 分支上还是旧的）
+        if (j && Array.isArray(j.d) && j.d.length >= 60 && j.cVer === 'senti-v1') h = j;
+      }
+    }
+  } catch (e) { /* 读不到就用内联那份，卡片不能因此空掉 */ }
+  if (!h && SENTI_HIST && Array.isArray(SENTI_HIST.d) && SENTI_HIST.d.length >= 60) h = SENTI_HIST;
+  if (h) _sentiH = { at: Date.now(), h };
+  return h;
+}
+
+/** 历史表新鲜度：昨日两个池的收盘价 vs 今日行情的「昨收」。
+ *
+ *  为什么不用日历日差：春节/国庆连休 9 天，日历差必然误杀；而「池内票今天的
+ *  昨收等于它们上一交易日的收盘」这一条在任何休市长度下都成立。
+ *  阈值取 75% 而不是 100%：当日除权的票，行情给的昨收是除权后的价，与探针
+ *  存的除权前收盘对不上，这类票在池里通常有个位数。 */
+function sentiProbe(rows, H) {
+  const zpx = (H && H.zpx) || {};
+  const codes = Object.keys(zpx);
+  if (!codes.length) return { ok: false, hit: 0, n: 0 };
+  let hit = 0, n = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const want = zpx[r.f12];
+    if (want === undefined) continue;
+    const prev = +r.f18;
+    if (!(prev > 0)) continue;
+    n++;
+    if (Math.abs(prev - want) < 0.015) hit++;
+  }
+  return { ok: n >= 5 && hit / n >= 0.75, hit, n };
+}
+
+/** 同刻基准：取 at 里 <= 当前时刻的最后一档，横跨所有历史日取中位与极值。
+ *  n=15 天时 min/max 是最不稳的两个次序统计量，但它们真实发生过——用户看到
+ *  「41（27–51）」会自然理解成「波动大」，比一个孤零零的中位数更难被误读。 */
+function sentiRef(mins) {
+  const B = SENTI_BASE;
+  if (!B || !Array.isArray(B.days) || !B.days.length) return null;
+  const hh = Math.floor(mins / 60), mm = mins % 60;
+  const t = hh * 10000 + mm * 100;
+  let j = -1;
+  for (let i = 0; i < B.at.length; i++) if (B.at[i] <= t) j = i;
+  if (j < 0) return null;
+  const v = B.touch.map((row) => row[j]).sort((a, b) => a - b);
+  const n = v.length;
+  return { at: B.at[j], n, med: v[(n - 1) >> 1], lo: v[0], hi: v[n - 1] };
+}
+
+/* ---- 当日情绪曲线：从今天两个池的首次封板时间回算 ----
+ *
+ * 面板上所有指标都只回答「现在多冷」，没有一个回答「还在往下掉还是已经横住」。
+ * 而这个维度恰好能精确重建：东财涨停池与炸板池的 fbt 都是首次封板时间，所以
+ * 「到 t 时刻曾触板几家」对**今天**同样成立——一次请求就能把 09:30 到现在整条
+ * 曲线画出来，包括页面根本没打开的那些时段。这比前端采样强的地方就在这儿：
+ * 采样只能记录「我打开着的时候」，曲线从这里开始才是完整的一天。
+ *
+ * 只画曾触板，不画涨停家数：炸板池没有炸板时间（只有炸板次数 zbc），
+ * 「t 时刻是否封住」重建不出来。涨停家数的当日轨迹交给前端采样（page.js 的
+ * SENTI_SAMPLES），两者量纲都是「家」，所以能同轴叠在一张图上。
+ *
+ * 两条线必须共用一组横坐标。今日曲线用基准那份 AT（17 档 15 分钟）+ 末尾一个
+ * 「此刻」，历史那条只在这些档上有值——插值出来的「今天在历史之上」是画出来的
+ * 错觉，不是数据。
+ */
+
+const SENTI_POOL_QS = 'ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt'
+  + '&Pageindex=0&pagesize=600';
+const SENTI_POOL_HEAD = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+    + '(KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+  Referer: 'https://data.eastmoney.com/',
+};
+
+/* 日期在这条链上有两种写法：senti_hist.d 是 2026-11-13（带横线，跟 clock.day
+   一致），senti_base.days 是 20261113（东财池接口要的格式）。差一个横线，
+   indexOf 就永远找不到，曲线会静默变成 null。统一在入口压平。 */
+const flatDay = (d) => String(d || '').replace(/-/g, '');
+
+async function sentiPool(kind, day) {
+  const u = 'https://push2ex.eastmoney.com/getTopic' + kind + 'Pool?' + SENTI_POOL_QS
+    + '&sort=fbt:asc&date=' + flatDay(day);
+  /* 超时给 8 秒：本地沙箱 0.1 秒，但 CF 出口到 push2ex 实测 3.5 秒（探针 §pool），
+     5 秒余量会随机截断，表现为「曲线时有时无」。 */
+  const r = await fetch(u, { headers: SENTI_POOL_HEAD, signal: AbortSignal.timeout(8000) });
+  if (!r.ok) throw new Error('pool ' + kind + ' HTTP ' + r.status);
+  const j = await r.json();
+  /* data 为 null 表示这天超出上游回溯窗口（约 14 个交易日），不是「零家涨停」。
+     两者混为一谈会让曲线画成一条贴地的直线，看起来像「今天没人封板」。 */
+  if (!j || !j.data || !Array.isArray(j.data.pool)) throw new Error('pool ' + kind + ' 无数据');
+  return j.data.pool;
+}
+
+/** 历史同刻基准（中位 / 25 分位 / 75 分位），排除 day 本身。 */
+function curveBase(at, day) {
+  const B = SENTI_BASE;
+  if (!B || !Array.isArray(B.at) || !Array.isArray(B.days)) return null;
+  const hist = [];
+  const k0 = flatDay(day);
+  for (let i = 0; i < B.days.length; i++) {
+    if (flatDay(B.days[i]) === k0) continue;   // 不能让今天给自己当基准
+    if (Array.isArray(B.touch[i])) hist.push(B.touch[i]);
+  }
+  if (hist.length < 5) return null;
+  const pick = (t) => { let j = -1; for (let k = 0; k < B.at.length; k++) if (B.at[k] <= t) j = k; return j; };
+  const med = [], lo = [], hi = [];
+  for (const t of at) {
+    const j = pick(t);
+    if (j < 0) { med.push(null); lo.push(null); hi.push(null); continue; }
+    const v = hist.map((r) => r[j]).sort((a, b) => a - b);
+    const n = v.length;
+    med.push(v[(n - 1) >> 1]);
+    lo.push(v[Math.floor((n - 1) * 0.25)]);
+    hi.push(v[Math.ceil((n - 1) * 0.75)]);
+  }
+  return { med, lo, hi, n: hist.length };
+}
+
+const hhmmssOf = (mins) => Math.floor(mins / 60) * 10000 + (mins % 60) * 100;
+
+/** 盘中实时曲线。失败一律返回 null，卡片不受影响。 */
+async function sentiCurve(day, touchNow, mins, isLive) {
+  const B = SENTI_BASE;
+  if (!B || !Array.isArray(B.at) || !B.at.length) return null;
+  const [zt, zb] = await Promise.all([sentiPool('ZT', day), sentiPool('ZB', day)]);
+  /* 合并去重：一只票不可能同时在两个池里，但上游偶发重复投递（11-04 实测
+     两池各重 4 个），不去重会把收盘值抬高。缺任何一池都不算：只有涨停池是
+     「收盘仍封住」，会漏掉当天冲高炸板的票，低估 35%（11-13 10:00 实测）。 */
+  const seen = new Set();
+  const seq = [];
+  for (const it of zt.concat(zb)) {
+    const c = it && it.c;
+    if (!c || seen.has(c) || !it.fbt) continue;
+    seen.add(c);
+    seq.push(+it.fbt);
+  }
+  seq.sort((a, b) => a - b);
+  if (seq.length < 3) return null;   // 开盘头几分钟确实可能只有一两家，那时候不画
+
+  const cumAt = (t) => {
+    let lo = 0, hi = seq.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (seq[m] <= t) lo = m + 1; else hi = m; }
+    return lo;
+  };
+
+  /* 午休（11:31–12:59）没有成交，此刻的档就是上午收盘那一档。拿 11:35 当档位，
+     at 里就多出一个午休时间戳——横轴上那是一段空白，画出来是一根戳在 11:30 和
+     13:00 中间的竖线，看着像数据错位。 */
+  const nowT = isLive ? hhmmssOf(mins > 690 && mins < 780 ? 690 : mins) : 150000;
+  /* 收盘态用 <=：15:00 那一档本身就是终点，用 < 会把它自己排掉，曲线少了尾巴。
+     盘中用 < 则是为了不出现「此刻之后还有一个值」——那个值必然是 0 增长。 */
+  const at = [];
+  for (const t of B.at) if (isLive ? t < nowT : t <= nowT) at.push(t);
+  if (isLive && (!at.length || at[at.length - 1] < nowT)) at.push(nowT);
+  if (at.length < 3) return null;
+
+  const today = at.map((t) => cumAt(t));
+  /* 末点用现算的曾触板覆盖：行情快照是秒级的，池子接口有几十秒的刷新延迟。
+     两者差得多说明池子慢或判定口径不同（比如北交所），差多少照实带出去。 */
+  const gap = touchNow != null ? touchNow - today[today.length - 1] : 0;
+  if (touchNow != null) today[today.length - 1] = touchNow;
+
+  const base = curveBase(at, day);
+  if (!base) return null;
+
+  /* 近 15 分钟新增：历史同一档的前后差，与今日同一个窗口对比。
+     「此刻 31 家」说不出是刚加速完还是已经停下，加速度要说这件事。 */
+  const t15 = Math.max(93000, hhmmssOf(Math.max(570, mins - 15)));
+  const v15 = cumAt(nowT) - cumAt(t15);
+  let v15med = null;
+  {
+    const pk = (t) => { let j = -1; for (let k = 0; k < B.at.length; k++) if (B.at[k] <= t) j = k; return j; };
+    const j = pk(nowT);
+    if (j > 0) {
+      const ds = [];
+      const k1 = flatDay(day);
+      for (let i = 0; i < B.days.length; i++) {
+        if (flatDay(B.days[i]) === k1 || !Array.isArray(B.touch[i])) continue;
+        ds.push(B.touch[i][j] - B.touch[i][j - 1]);
+      }
+      ds.sort((a, b) => a - b);
+      if (ds.length >= 5) v15med = ds[(ds.length - 1) >> 1];
+    }
+  }
+
+  return {
+    at, today, med: base.med, lo: base.lo, hi: base.hi, n: base.n,
+    now: today[today.length - 1], v15, v15med, gap, src: 'pool',
+  };
+}
+
+/** 收盘/降级态：同一条曲线，直接取基准表里那一天的行，不碰上游。
+ *
+ *  touchNow 是主接口用快照算出来的曾触板家数。不传它就会出现「卡片写 62、
+ *  图上写 58」——两个口径都是对的（池子收的是东财认定的涨停，快照是我们自己
+ *  按整数分判的，11-13 差 4 家），但并排出现在同一张卡上就是 bug。
+ *  末点一律对齐快照，其余照池子，并在 gap 里记下差多少。 */
+function sentiCurveStatic(day, touchNow) {
+  const B = SENTI_BASE;
+  if (!B || !Array.isArray(B.days)) return null;
+  const k = flatDay(day);
+  const i = B.days.findIndex((x) => flatDay(x) === k);
+  if (i < 0 || !Array.isArray(B.touch[i])) return null;
+  const row = B.touch[i];
+  const at = B.at.slice();
+  const base = curveBase(at, day);
+  if (!base) return null;
+  const today = row.slice();
+  const now = touchNow != null ? touchNow : today[today.length - 1];
+  const gap = now - today[today.length - 1];
+  today[today.length - 1] = now;
+  /* v15 用池值算，不用对齐后的末点：那 4 家是口径差，不是尾盘真的又封了 4 家，
+     拿它算增量会造出一个不存在的「尾盘偷袭」。 */
+  const n = row.length;
+  const v15 = n >= 2 ? row[n - 1] - row[n - 2] : null;
+  let v15med = null;
+  {
+    const ds = [];
+    for (let j = 0; j < B.days.length; j++) {
+      if (flatDay(B.days[j]) === k || !Array.isArray(B.touch[j])) continue;
+      ds.push(B.touch[j][n - 1] - B.touch[j][n - 2]);
+    }
+    ds.sort((a2, b2) => a2 - b2);
+    if (ds.length >= 5) v15med = ds[(ds.length - 1) >> 1];
+  }
+  return {
+    at, today, med: base.med, lo: base.lo, hi: base.hi, n: base.n,
+    now, v15, v15med, gap, src: 'hist',
+  };
+}
+
+/** 规则式状态判定。不用 0-100 加权分：各项的时间偏方向不一致（封板率 3 天
+ *  偏高 1 天偏低），一组固定权重不可能同时标定盘中与收盘。
+ *  按顺序匹配，第一条命中即生效，并把触发依据原样带出去——状态灯点开就能看到
+ *  「为什么是退潮」，而不是一个说不清来源的分数。
+ *  入参全是 0..1 比例；任何一项缺失就让判定降级，绝不拿 0 冒充。 */
+/** 近 20 个交易日的红盘率轨迹，给卡片底部那条迷你折线用。
+ *  单个数字只能回答「今天有多冷」，回答不了「冷到哪一步了」——连续 15 天
+ *  30% 和刚从 70% 掉到 30% 是完全不同的处境。序列只有 20 个数，忽略不计成本。
+ *  今天的点：历史表里已经有今天就不再补，否则（收盘后管线还没跑）追加一个。 */
+function sentiTrail(H, agg) {
+  if (!H || !H.d || !H.d.length) return null;
+  const n = Math.min(20, H.d.length);
+  const i0 = H.d.length - n;
+  const out = {
+    d: H.d.slice(i0),
+    red: H.red.slice(i0).map((x) => +(x / 10).toFixed(1)),
+    last: H.d[H.d.length - 1],
+  };
+  if (agg && agg.prem && agg.day && agg.day !== out.last) {
+    out.d = out.d.concat([agg.day]);
+    out.red = out.red.concat([+(agg.prem.red * 100).toFixed(1)]);
+  }
+  return out;
+}
+
+/** 历史分位：v 在近 250 天同类序列里的位置（0–100，越低越冷）。
+ *  绝对阈值（红盘 45%、大面 15%）是拍出来的，换一年中枢漂移就不一定合适；
+ *  分位回答的是「今天在历史上排第几冷」，这个不随中枢漂移。样本不足 60 天
+ *  或 v 缺失一律返回 null——宁可不显示，也不给一个假分位。 */
+function histPct(arr, v) {
+  if (!Array.isArray(arr) || arr.length < 60 || v == null || !(v === v)) return null;
+  let c = 0;
+  for (let i = 0; i < arr.length; i++) if (arr[i] <= v) c++;
+  return Math.round(c / arr.length * 100);
+}
+
+/** 三个 A/B 类指标的 250 天分位。prem 用 aggSenti 的口径（红盘/大面是 0–1 小数）。 */
+function histPcts(H, prem) {
+  if (!H || !H.d || !prem || !(prem.n > 0)) return null;
+  const reds = H.red.map((x) => x / 1000);
+  const bigs = H.big.map((x) => x / 1000);
+  /* 晋级率的分母是「昨日涨停池大小」。普涨日之后池子可能只剩两三只，
+     1/3 = 33% 这种数字会把分位分布整个拽歪，所以按样本 ≥10 只过滤。 */
+  const proms = [];
+  for (let i = 0; i < H.pn.length; i++) if (H.pn[i] >= 10) proms.push(H.promo[i] / H.pn[i]);
+  return {
+    red: histPct(reds, prem.red),
+    big: histPct(bigs, prem.big),
+    promo: histPct(proms, prem.promo / prem.n),
+    n: proms.length,
+  };
+}
+
+function sentiState(o) {
+  const why = [];
+  if (!o.prem) return { state: null, why: ['昨日涨停池样本不足，无法判定'] };
+  const red = o.prem.red, big = o.prem.big;
+  /* 昨日跌停池样本小于 10 只时不用它判档：5 只里 1 只继续跌停就是 20%，
+     噪声大到能左右状态灯。样本不足就当没有这个条件。 */
+  const still = (o.yprem && o.yprem.n >= 10) ? o.yprem.still : null;
+  const pc = (x) => Math.round(x * 100) + '%';
+
+  /* 跌停家数**不**作为独立触发条件。它是盘中系统性偏低的量（11-13 到 09:35
+     才 2 家、收盘 39 家），拿它一票否决会让收盘的常态（近 15 天有 4 天 > 20 家）
+     天天变成「冰点」。它只作为 why 里的一条补充证据，状态仍由 A 类定。 */
+  if (red < 0.30 && (big >= 0.30 || (still != null && still >= 0.60))) {
+    if (red < 0.30) why.push('昨涨停今日红盘 ' + pc(red) + ' < 30%');
+    if (big >= 0.30) why.push('大面 ' + pc(big) + ' ≥ 30%');
+    if (still != null && still >= 0.60) why.push('昨跌停仍跌停 ' + pc(still) + ' ≥ 60%');
+    if (o.dt >= 20) why.push('跌停 ' + o.dt + ' 家');
+    return { state: '冰点', why };
+  }
+  const mxBreak = o.yMx > 0 && o.ladder && o.ladder.mx < o.yMx;
+  if (red < 0.45 && (big >= 0.15 || mxBreak)) {
+    why.push('昨涨停今日红盘 ' + pc(red) + ' < 45%');
+    if (big >= 0.15) why.push('大面 ' + pc(big) + ' ≥ 15%');
+    if (mxBreak) why.push('最高板 ' + o.yMx + ' → ' + o.ladder.mx + '，断板');
+    if (o.dt >= 20) why.push('跌停 ' + o.dt + ' 家（偏多）');
+    return { state: '退潮', why };
+  }
+  if (red >= 0.65 && big < 0.05 && o.prem.promo >= o.yPromo) {
+    why.push('昨涨停今日红盘 ' + pc(red) + ' ≥ 65%');
+    why.push('大面 ' + pc(big) + ' < 5%');
+    why.push('晋级 ' + o.prem.promo + ' 家 ≥ 昨日 ' + o.yPromo + ' 家');
+    return { state: '发酵', why };
+  }
+  if (red >= 0.55 && big < 0.10) {
+    why.push('昨涨停今日红盘 ' + pc(red) + ' ≥ 55%');
+    why.push('大面 ' + pc(big) + ' < 10%');
+    return { state: '修复', why };
+  }
+  why.push('红盘 ' + pc(red) + '、大面 ' + pc(big) + '，不满足任何档位的阈值');
+  if (o.dt >= 20) why.push('跌停 ' + o.dt + ' 家（偏多，但涨跌停家数盘中不可比，不单独定档）');
+  return { state: '分歧', why };
+}
+
+/** 收盘态：全部读 250 天回算的最后一天，不碰上游。
+ *  梯队用 zpool 里的连板数重建——senti_hist 没单独存梯队，但它存了逐只 lbc。 */
+function sentiPackClose(H, note) {
+  const i = H.d.length - 1;
+  const zt = H.zt[i], touch = H.touch[i], dt = H.dt[i];
+  const pool = H.zpool[H.d[i]] || [];
+  /* 「昨日」必须取 d[i-1] 的池，不能拿 zpool[lastDay]——收盘态时 lastDay 就是
+     今天，用它当昨日会把今天的最高板拿去和今天的最高板比，断板永远不成立。 */
+  const yPool = H.zpool[H.d[i - 1]] || [];
+  let yMx = 0, yPromo = 0;
+  for (const it of yPool) {
+    const lb = it[1] || 1;
+    if (lb > yMx) yMx = lb;
+    if (lb >= 2) yPromo++;
+  }
+  const tiers = [0, 0, 0, 0, 0, 0, 0, 0];
+  let mx = 0;
+  for (const it of pool) {
+    const lb = it[1] || 1;
+    if (lb > mx) mx = lb;
+    tiers[lb >= 8 ? 7 : lb - 1]++;
+  }
+  const pn = H.pn[i] || 0, ydn = H.ydtN[i] || 0;
+  const out = {
+    ok: true, mode: 'close', d: H.d[i], histDay: H.lastDay, snapAt: '',
+    zt, touch, zb: Math.max(0, touch - zt), dt,
+    seal: touch > 0 ? +(zt / touch).toFixed(3) : null,
+    ladder: { t: tiers, mx },
+    /* form（一字/T字/换手）、zbHold（炸而未崩）、ind（涨停行业分布）只存在于
+       现算路径：senti_hist 是为 250 天回算写的紧凑格式，没存最低价和开盘价，
+       重建不出来。这里明确给 null 而不是给 0，前端据此隐藏那几格。 */
+    form: null, zbHold: null, ind: null, indTop3: null,
+    prem: pn ? {
+      n: pn,
+      red: +(H.red[i] / 10).toFixed(1),
+      big: +(H.big[i] / 10).toFixed(1),
+      mid: +(H.mid[i] / 100).toFixed(2),
+      promo: H.promo[i], touchN: H.touchN[i],
+      promoRate: pn ? +(H.promo[i] / pn * 100).toFixed(1) : null,
+      lb: null,
+    } : null,
+    yprem: ydn ? {
+      n: ydn,
+      red: +(H.ydtRed[i] / 10).toFixed(1),
+      still: +(H.ydtStill[i] / 10).toFixed(1),
+    } : null,
+    yMx, yPromo,
+    pct: pn ? histPcts(H, {
+      n: pn, red: H.red[i] / 1000, big: H.big[i] / 1000, promo: H.promo[i],
+    }) : null,
+    trail: sentiTrail(H, null),
+    /* 降级路径也尽量给曲线：基准表里就有那一天整条曾触板序列，不查上游。
+       缺了它卡片会少一半信息，而这份数据是静态的、不会失败。 */
+    curve: sentiCurveStatic(H.d[i], touch),
+    ref: null, src: 'hist',
+  };
+  // 收盘态没有同刻可对标的东西（它自己就是收盘），ref 一律 null
+  const st = sentiState({
+    prem: pn ? { red: H.red[i] / 1000, big: H.big[i] / 1000, promo: H.promo[i] } : null,
+    yprem: ydn ? { still: H.ydtStill[i] / 1000 } : null,
+    dt, ladder: out.ladder, yMx, yPromo,
+  });
+  out.state = st.state; out.why = st.why;
+  if (note) out.note = String(note).slice(0, 200);
+  return out;
+}
+
+/* ---------------------------------------------------------------- 情绪清单的板块
+   三张名单（涨停/炸板/跌停）在 worker 里是拿全 A 快照按涨幅判出来的，新浪那份
+   报价只有价格和成交，没有板块归属。所以：
+     行业 —— 走本地的 EM2016 三级映射（MKT_IND_OF），零请求、比东财池子自带的
+              hybk 更细（「专用计算机设备」而不是截断的「计算机设」）；
+     概念 —— 东财概念接口只能一只一只问，盘中 124 只必然超出子请求上限，所以
+              收盘后由 pipeline/gen_concept_map.mjs 批量算好落成 stk_concept.json
+              （最近 5 个交易日上过榜的票，约 300 只 / 10KB），这里只做 join。
+   表里没有的票（当天新上榜）现场补查，最多 30 只：全市场报价占 8 个子请求
+   （MKT_BATCH=700，5223 只分 8 批），免费版上限 50，剩 42 够用。实测冷启动
+   1 秒内补齐，命中边缘缓存后 6ms；58 只清单里首板票约 25 只，不补的话
+   「概念」一半是空的，一张表看着像坏了。
+   查失败一律留空数组，前端显示「—」，绝不猜。 */
+let _cmAt = 0, _cmVal = null;
+async function conceptMap(env) {
+  if (_cmVal && Date.now() - _cmAt < 600000) return _cmVal;
+  let v = { m: {}, d: '' };
+  try {
+    const a = await readAsset(env, 'stk_concept.json');
+    if (a) {
+      const j = JSON.parse(await a.text());
+      v = { m: (j && j.m) || {}, d: (j && j.d) || '' };
+    }
+  } catch (e) {
+    /* 取不到就退回上次的内存副本；一次都没成功过就返回空表，清单照出，只是没有概念 */
+    v = _cmVal || { m: {}, d: '' };
+  }
+  _cmVal = v;
+  _cmAt = Date.now();
+  return v;
+}
+
+const _cnMemo = new Map();          // code -> [概念]，isolate 内存，进程内有效
+async function fetchConceptLive(code) {
+  if (_cnMemo.has(code)) return _cnMemo.get(code);
+  const url = 'https://datacenter.eastmoney.com/securities/api/data/v1/get'
+    + '?reportName=RPT_F10_CORETHEME_BOARDTYPE'
+    + '&columns=SECURITY_CODE,BOARD_NAME,IS_PRECISE'
+    + '&filter=' + encodeURIComponent('(SECURITY_CODE="' + code + '")')
+    + '&pageNumber=1&pageSize=60&source=HSF10&client=PC';
+  /* 东财这个接口单只 40~200ms，12 个并发 280ms；偶尔会挑一两个返回非 200。
+     重试一次就够——连续两次都失败，说明是限流而不是抖动，留空下次再说。 */
+  for (let tryN = 0; tryN < 2; tryN++) {
+    try {
+      const r = await fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://emweb.securities.eastmoney.com/' },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!r.ok) continue;
+      const j = await r.json();
+      const out = [];
+      /* IS_PRECISE=1 才留：东财每只票挂 18~25 个板块，一半是「融资融券 / 沪股通 /
+         浙江板块 / 2026中报预增」，不剔就把真题材淹了。剔完按接口顺序取前 3。 */
+      for (const x of (j && j.result && j.result.data) || []) {
+        if (String(x.IS_PRECISE) !== '1') continue;
+        const nm = String(x.BOARD_NAME || '').trim();
+        if (nm && !out.includes(nm)) out.push(nm);
+        if (out.length >= 3) break;
+      }
+      /* 只有真拿到 200 才进缓存：把超时/限流的结果写进去，这只票在 isolate
+         生命周期内就永远是空的了，而 isolate 可能活很久。 */
+      _cnMemo.set(code, out);
+      return out;
+    } catch (e) { /* 下一轮 */ }
+  }
+  return [];
+}
+
+/** 给清单每行补 hy（行业）与 cn（概念）。只处理已经切片过的行，别对 5000 只跑。 */
+async function attachSectors(env, arr, limit) {
+  if (!arr || !arr.length) return arr;
+  const cm = await conceptMap(env);
+  const miss = [];
+  for (const x of arr) {
+    const ix = MKT_IND_OF[x.c];
+    x.hy = ix == null ? '' : (MKT_IND_NAMES[ix] || '');
+    const cn = cm.m[x.c];
+    if (cn && cn.length) x.cn = cn;
+    else if (miss.length < limit) miss.push(x);
+  }
+  /* 分批并发，每批 8 个：一次性打 20 个并发，东财会挑几个返回非 200，
+     实测 58 只清单里 6 只因此落空。三批串起来总耗时仍在 1 秒上下。 */
+  const want = miss.slice(0, limit);
+  for (let i = 0; i < want.length; i += 12) {
+    await Promise.all(want.slice(i, i + 12).map(async (x) => {
+      x.cn = (await fetchConceptLive(x.c)) || [];
+    }));
+  }
+  return arr;
+}
+
+async function serveSenti(env, ctx, url) {
+  const clock = mktClock();
+  const H = await sentiHist(env);
+  if (!H) return json({ ok: false, code: 'NO_SENTI', error: '情绪历史还没有生成' }, 60);
+
+  const listKind = (url && url.searchParams.get('list') || '').trim();
+  const histIdx = H.d.length - 1;
+
+  /* 「昨日」是哪一天，得分两种情形取，差一天就全错：
+       live（交易时段）   H.lastDay 就是上一交易日，直接用它
+       收盘 / 休市        今天的数据就是 H.d[histIdx]，昨日要往前挪一天
+     判据用 phase 与 lastDay 两个条件而不是只看 phase：15:05–20:00 这段
+     phase 还是 settle，但历史表可能已经跑到今天了。 */
+  const dataIsHist = clock.phase === 'closed' || H.lastDay === clock.day;
+  const yDay = dataIsHist ? H.d[histIdx - 1] : H.lastDay;
+  const yPool = H.zpool[yDay] || [];
+  let yMx = 0, yPromo = 0;
+  for (const it of yPool) {
+    const lb = it[1] || 1;
+    if (lb > yMx) yMx = lb;
+    if (lb >= 2) yPromo++;
+  }
+  const ydtPool = H.dpool[yDay] || [];
+
+  /* 收盘态也现算一次，不再直接读静态日档。
+     静态日档（sentiPackClose）只有家数、承接、梯队——一字板要最低价、开盘价，
+     行业分布和板数分层要逐只行业归属，senti_hist 那份 250 天的紧凑格式存不下
+     这些，于是收盘后和盘中看到的是两张信息量不同的卡片，同一块面板两套读法。
+     现算失败会自己掉回 sentiPackClose（下面 !agg 那条），所以「上游挂了也能
+     出数」这条没丢；120 秒边缘缓存兜住周末反复打开的成本。 */
+
+  const cache = await getCache();
+  // 收盘态的名单按「哪一天的名单」缓存，否则周末两天会互相覆盖
+  const cacheDay = dataIsHist ? H.lastDay : clock.day;
+  const key = new Request('https://etf-board.internal/senti/v1/'
+    + cacheDay + (listKind ? '/' + listKind : ''), { method: 'GET' });
+  /* fresh=1：绕过内部 Cache API 直连上游。缓存 key 是固定的内部 URL，跟请求的
+     query 无关，所以界面上「重算」加个时间戳是骗自己的——必须显式让开。 */
+  const fresh = !!(url && url.searchParams.get('fresh'));
+  if (cache && !fresh) {
+    try { const hit = await cache.match(key); if (hit) return hit; } catch (e) { /* 忽略 */ }
+  }
+
+  let agg = null, err = '';
+  try {
+    const got = await aAllMemo();
+    const pr = sentiProbe(got.rows, H);
+    /* 收盘态不做探针：探针比的是「池内票今天的昨收 vs 历史表最后一天的收盘」，
+       这个等式只在盘中成立。周六打开页面时，行情本身就是 11-13 收盘价、
+       昨收是 11-12，自然 0 命中——那不是历史过期，是问错了问题。
+       收盘态的「昨日池」已经按 d[N-2] 取好了，直接信它。 */
+    if (dataIsHist || pr.ok) {
+      agg = aggSenti(got.rows, new Map(yPool), new Set(ydtPool), !!listKind, !dataIsHist);
+    } else {
+      /* 历史表不是上一交易日 → 承接/梯队/晋级整块降级，但家数和封板率照出。
+         这一条宁可显示「—」也不能猜：拿两周前的池算今日承接，得到的是一个
+         看起来很正常的假数字。 */
+      agg = aggSenti(got.rows, null, null, !!listKind, !dataIsHist);
+      err = '历史表停在 ' + H.lastDay + '（探针命中 ' + pr.hit + '/' + pr.n
+        + '），承接指标已降级';
+    }
+    /* 数据归属允许两种：今天的实时行情，或历史表最后一天（收盘后再点名单）。
+       其余一律作废——否则周六点名单会拿周五的行情冒充今天。 */
+    if (agg && agg.day !== clock.day && agg.day !== H.lastDay) {
+      err = '数据归属 ' + agg.day + '，既不是今天也不是历史表最后一天';
+      agg = null;
+    } else if (agg && agg.n < 1500) {
+      err = '有效成交只有 ' + agg.n + ' 只（集合竞价？）';
+      agg = null;
+    }
+  } catch (e) {
+    err = String((e && e.message) || e);
+  }
+
+  if (!agg) {
+    // 上游不给：退回静态日档，note 说明原因。绝不返回 0。
+    return json(sentiPackClose(H, err), 20);
+  }
+
+  const isLive = agg.day === clock.day;
+  // 同刻基准只对「盘中此刻」有意义；收盘态它自己就是终点，没有可比的那一刻
+  const ref = isLive ? sentiRef(clock.mins) : null;
+  /* 曲线不在这里拉池。收盘态从基准表直接读（那一天的整条序列，零上游）；
+     盘中留给 /api/senti/curve 单独取——CF 出口到 push2ex 实测 3.5 秒，
+     内联会把卡片本身也拖慢 3.5 秒，而卡片先出、曲线后补是更好的顺序。 */
+  const curve = isLive ? null : sentiCurveStatic(agg.day, agg.touch);
+  const out = {
+    ok: true, mode: isLive ? 'live' : 'close', d: agg.day,
+    snapAt: isLive ? clock.hhmm : '', histDay: H.lastDay,
+    n: agg.n, halt: agg.halt,
+    zt: agg.zt, touch: agg.touch, zb: agg.zb, dt: agg.dt,
+    seal: agg.seal == null ? null : +agg.seal.toFixed(3),
+    ladder: agg.ladder,
+    form: agg.form, zbHold: agg.zbHold,
+    ind: agg.ind, indTop3: agg.indTop3,
+    prem: agg.prem && {
+      n: agg.prem.n,
+      red: +(agg.prem.red * 100).toFixed(1),
+      big: +(agg.prem.big * 100).toFixed(1),
+      mid: agg.prem.mid,
+      promo: agg.prem.promo, touchN: agg.prem.touchN,
+      promoRate: +(agg.prem.promo / agg.prem.n * 100).toFixed(1),
+      lb: agg.prem.lb && {
+        n1: agg.prem.lb.n1, mid1: agg.prem.lb.mid1,
+        red1: agg.prem.lb.red1 == null ? null : +(agg.prem.lb.red1 * 100).toFixed(1),
+        n2: agg.prem.lb.n2, mid2: agg.prem.lb.mid2,
+        red2: agg.prem.lb.red2 == null ? null : +(agg.prem.lb.red2 * 100).toFixed(1),
+      },
+    },
+    yprem: agg.yprem && {
+      n: agg.yprem.n,
+      red: +(agg.yprem.red * 100).toFixed(1),
+      still: +(agg.yprem.still * 100).toFixed(1),
+    },
+    yMx, yPromo, ref, src: 'sina',
+    /* 三个 A/B 类指标在 250 天里的分位。注意它用的是「今天」对比「过去 250 天
+       收盘」，盘中拿收盘分布比盘中值本身有偏（盘中红盘率天然偏高，因为没走完），
+       所以前端只把它当参照，不当档位判据——档位仍由 sentiState 的绝对阈值定。 */
+    pct: histPcts(H, agg.prem),
+    trail: sentiTrail(H, agg),
+    curve,
+  };
+  if (err) out.note = err;
+
+  const st = sentiState({
+    prem: agg.prem,
+    yprem: agg.yprem,
+    dt: agg.dt, ladder: agg.ladder, yMx, yPromo,
+  });
+  out.state = st.state; out.why = st.why;
+
+  if (listKind && agg.list) {
+    const arr = (agg.list[listKind] || []).slice();
+    /* 涨停先按连板高度降序，同高度再按封单额降序：梯队是主线，封单只决定同梯队
+       里谁更硬。上一版只按封单排，一字板（封单大）会把 5 板的换手龙压到下面去。 */
+    if (listKind === 'zt') arr.sort((p, q) => (q.lb || 0) - (p.lb || 0) || q.seal - p.seal);
+    else arr.sort((p, q) => q.a - p.a);
+    /* 先切片再补板块：只会渲染前 200 行，没必要给后面的票查概念 */
+    const items = arr.slice(0, 200);
+    await attachSectors(env, items, 30);
+    out.list = { kind: listKind, items };
+    out.cd = (await conceptMap(env)).d || '';
+  }
+
+  const res = json(out, clock.phase === 'live' ? 30 : 120);
+  if (cache && !fresh && ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(cache.put(key, res.clone()).catch(() => {}));
+  }
+  return res;
+}
+
+/** 当日曲线单独一条链。跟 /api/senti 分开的理由只有一个：它要打两次 push2ex，
+ *  而 CF 出口到那里的实测延迟是 3.5 秒。内联进主接口就等于让卡片本身也等 3.5 秒，
+ *  而卡片上那些数字（涨停家数、封板率、承接）根本不需要池子。
+ *
+ *  缓存按 2 分钟分档：曲线每 15 分钟才多一档（AT 是 15 分钟粒度），唯一会变的是
+ *  末尾那个「此刻」点和 v15。2 分钟足够新鲜，又能挡住同一个人反复点重算。
+ *  touch= 由主接口带过来：池子回算的收盘值与快照判定的曾触板可能差几家
+ *  （11-13 实测 58 vs 62，北交所和 ST 的口径差），末点必须与卡片对齐，
+ *  否则图上一个 58、上面写 62，看起来像两个数据源打架。 */
+async function serveSentiCurve(env, ctx, url) {
+  const clock = mktClock();
+  const H = await sentiHist(env);
+  if (!H) return json({ ok: false, code: 'NO_SENTI', error: '情绪历史还没有生成' }, 60);
+
+  const dataIsHist = clock.phase === 'closed' || H.lastDay === clock.day;
+  const day = dataIsHist ? H.lastDay : clock.day;
+  const touchQ = +url.searchParams.get('touch');
+  const touch = touchQ > 0 ? touchQ : null;
+
+  const cache = await getCache();
+  const slot = Math.floor(clock.mins / 2) * 2;
+  const key = new Request('https://etf-board.internal/senti/curve/v2/'
+    + flatDay(day) + '/' + slot + '/' + (touch || 0), { method: 'GET' });
+  if (cache) { try { const hit = await cache.match(key); if (hit) return hit; } catch (e) { /* 忽略 */ } }
+
+  let curve = null, err = '';
+  try {
+    curve = await sentiCurve(day, touch, clock.mins, !dataIsHist);
+  } catch (e) {
+    err = String((e && e.message) || e);
+    curve = sentiCurveStatic(day, touch);
+  }
+  if (!curve) return json({ ok: false, d: day, error: err || '曲线拿不到' }, 30);
+
+  const res = json({ ok: true, d: day, curve }, clock.phase === 'live' ? 120 : 600);
+  if (cache && ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(cache.put(key, res.clone()).catch(() => {}));
+  }
+  return res;
+}
+
+/** 盘中这条链唯一的诊断口。上线后先打 ?t=raw：它会顺带跑一遍聚合并计时， *  一次就能回答三个问题——CF 出口能不能连 push2delay、pz=6000 是否被接受、
+ *  5200 只的聚合吃多少 CPU。 */
+async function serveMktProbe(url, env) {
+  const t = url.searchParams.get('t') || 'raw';
+  const clock = mktClock();
+
+  if (t === 'kv') {
+    let snap = null;
+    try {
+      if (env && env.WATCH) snap = JSON.parse((await env.WATCH.get(MKT_LIVE_KEY)) || 'null');
+    } catch (e) { /* 忽略 */ }
+    return json({ ok: true, t, clock, snap });
+  }
+
+  /* 摸清 clist 到底能一次要多少：线上两个域都回 502，得知道是 pz 太大还是
+     这个 fs（全市场四段）本身被拒。单板块 + 递增 pz 是最小成本的切分。 */
+  if (t === 'matrix') {
+    const one = async (host, fs, pz) => {
+      const t0 = Date.now();
+      try {
+        const a = await mktClist(host, fs, pz);
+        return { host, fs: fs.length > 20 ? 'ALL' : fs, pz, rows: a.rows.length,
+          total: a.total, ms: Date.now() - t0 };
+      } catch (e) {
+        return { host, fs: fs.length > 20 ? 'ALL' : fs, pz, error: String((e && e.message) || e).slice(0, 60),
+          ms: Date.now() - t0 };
+      }
+    };
+    const out = [];
+    for (const pz of [100, 500, 1000, 3000, 6000]) out.push(await one('push2delay', 'm:1+t:2', pz));
+    out.push(await one('push2delay', MKT_FS_ALL, 100));
+    out.push(await one('push2', 'm:1+t:2', 1000));
+    return json({ ok: true, t, clock, list: out });
+  }
+
+  /* clist 的 pz 被硬卡在 100（matrix 实测 pz=6000 也只回 100，而且直接 502）。
+     5564 只按 100 翻页要 56 个子请求，免费版 50 就爆了。ulist 一次能带一批
+     secid，代码表本来就在 MKT_IND_OF 里——看一批能塞多少只。 */
+  if (t === 'ulist') {
+    const n = +(url.searchParams.get('n') || 500);
+    const codes = Object.keys(MKT_IND_OF).slice(0, n);
+    const secids = codes.map((c) => (c[0] === '6' ? '1.' : '0.') + c);
+    const t0 = Date.now();
+    try {
+      const rows = await emUlist(secids, 'f12,f3,f6,f124', 9000);
+      const t1 = Date.now();
+      const agg = aggLive(rows);
+      return json({ ok: true, t, n, got: rows.length, ms: t1 - t0,
+        urlLen: secids.join(',').length, dayMatch: !!(agg && agg.day === clock.day),
+        agg: agg && { day: agg.day, c: +agg.c.toFixed(2), b: +agg.b.toFixed(2),
+          n: agg.n, amt: agg.amt, top3: agg.top3 } });
+    } catch (e) {
+      return json({ ok: false, t, n, error: String((e && e.message) || e).slice(0, 120),
+        ms: Date.now() - t0 });
+    }
+  }
+
+  /* 只打 push2delay、不重试、单次计时：上面那次 500 只要 11.6 秒，
+     得知道是上游本身慢，还是 emUlist 先试 push2 白等了两轮 8 秒超时。 */
+  if (t === 'ulist2') {
+    const out = [];
+    for (const n of [300, 500, 600, 800]) {
+      const codes = Object.keys(MKT_IND_OF).slice(0, n);
+      const q = codes.map((c) => (c[0] === '6' ? '1.' : '0.') + c).join(',');
+      const t0 = Date.now();
+      try {
+        const r = await fetch('https://push2delay.eastmoney.com/api/qt/ulist.np/get'
+          + '?fltt=2&invt=2&fields=f12,f3,f6,f124&secids=' + q, {
+          headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+          signal: AbortSignal.timeout(9000),
+        });
+        const j = await r.json();
+        const d = (j && j.data && j.data.diff) || [];
+        const arr = Array.isArray(d) ? d : Object.values(d);
+        out.push({ n, urlLen: q.length, status: r.status, got: arr.length, ms: Date.now() - t0 });
+      } catch (e) {
+        out.push({ n, urlLen: q.length, error: String((e && e.message) || e).slice(0, 60), ms: Date.now() - t0 });
+      }
+    }
+    return json({ ok: true, t, clock, list: out });
+  }
+
+  /* 把 serveMkt 的前半段拆开逐步计时：线上 /api/mkt 一直落 close，
+     而 raw 探针同样的 fetchAAll 是通的，差别只在前面多读了一次 mktBase。 */
+  if (t === 'live') {
+    const out = {};
+    const t0 = Date.now();
+    const base = await mktBase(env);
+    out.baseMs = Date.now() - t0;
+    out.baseDay = base && base.d.length ? base.d[base.d.length - 1] : '';
+    const t1 = Date.now();
+    try {
+      const got = await fetchAAll();
+      out.fetchMs = Date.now() - t1;
+      out.rows = got.rows.length;
+      const agg = aggLive(got.rows);
+      out.agg = agg && { day: agg.day, c: +agg.c.toFixed(2), b: +agg.b.toFixed(2),
+        n: agg.n, amt: agg.amt };
+      out.dayMatch = !!(agg && agg.day === clock.day);
+      out.live = !!(agg && agg.day === clock.day && agg.n >= 1500);
+    } catch (e) {
+      out.fetchMs = Date.now() - t1;
+      out.error = String((e && e.message) || e);
+      out.tried = e.tried || null;
+    }
+    return json({ ok: true, t, clock, ...out });
+  }
+
+  /* 东财 ulist 连打会被限流（第 1 组三次全 502）。新浪 hq 批量是老接口，
+     一次能带七八百只、返回纯文本，全网行情软件都在用，限流宽得多。
+     只需 昨收/现价/成交额/日期 四个位置，中文名乱码无所谓（GBK 双字节
+     不会落在 0x2C 逗号和 0x22 引号上，分隔符安全）。 */
+  if (t === 'sina') {
+    const n = +(url.searchParams.get('n') || 700);
+    const codes = Object.keys(MKT_IND_OF).slice(0, n);
+    const q = codes.map((c) => (c[0] === '6' ? 'sh' : 'sz') + c).join(',');
+    const t0 = Date.now();
+    try {
+      const r = await fetch('https://hq.sinajs.cn/list=' + q, {
+        headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn' },
+        signal: AbortSignal.timeout(8000),
+      });
+      const buf = await r.arrayBuffer();
+      const t1 = Date.now();
+      const txt = new TextDecoder('utf-8').decode(buf);
+      let cnt = 0, amt = 0, first = '';
+      const re = /hq_str_(?:sh|sz)(\d{6})="([^"]*)"/g;
+      let m;
+      while ((m = re.exec(txt))) {
+        const f = m[2].split(',');
+        if (f.length < 32) continue;
+        if (!first && /^\d{4}-\d{2}-\d{2}$/.test(f[30])) first = f[30];
+        cnt++;
+        amt += +f[9] || 0;
+      }
+      return json({ ok: true, t, n, urlLen: ('https://hq.sinajs.cn/list=' + q).length,
+        status: r.status, bytes: buf.byteLength, lines: cnt, day: first,
+        amt: Math.round(amt / 1e8), fetchMs: t1 - t0, parseMs: Date.now() - t1 });
+    } catch (e) {
+      return json({ ok: false, t, n, error: String((e && e.message) || e).slice(0, 100),
+        ms: Date.now() - t0 });
+    }
+  }
+
+  if (t === 'clist') {
+    const fs = url.searchParams.get('fs') || MKT_FS_ALL;
+    const pz = +(url.searchParams.get('pz') || 6000);
+    const host = url.searchParams.get('host') || 'push2delay';
+    const t0 = Date.now();
+    try {
+      const a = await mktClist(host, fs, pz);
+      const t1 = Date.now();
+      const agg = aggLive(a.rows);
+      return json({ ok: true, t, host, fs, pz, rows: a.rows.length, total: a.total,
+        fetchMs: t1 - t0, aggMs: Date.now() - t1,
+        dayMatch: !!(agg && agg.day === clock.day),
+        agg: agg && { day: agg.day, c: +agg.c.toFixed(2), b: +agg.b.toFixed(2),
+          n: agg.n, amt: agg.amt, top3: agg.top3 } });
+    } catch (e) {
+      return json({ ok: false, t, host, fs, pz, error: String((e && e.message) || e).slice(0, 120),
+        ms: Date.now() - t0 });
+    }
+  }
+
+  if (t === 'agg') {
+    const now = Math.floor(Date.now() / 1000);
+    const fixture = [
+      { f12: '600519', f3: 1.2, f6: 8.0e9, f124: now },
+      { f12: '300750', f3: -2.5, f6: 4.0e9, f124: now },
+      { f12: '000001', f3: 0, f6: 1.0e9, f124: now },
+      { f12: '601318', f3: '-', f6: 0, f124: now - 86400 * 30 },   // 停牌样本
+      { f12: '999999', f3: 3.0, f6: 2.0e9, f124: now },            // 映射里没有的代码
+    ];
+    const agg = aggLive(fixture);
+    return json({ ok: true, t, clock, fixture: fixture.length, agg });
+  }
+
+  /* 情绪判定的离线单测：7 只固定样本，把「哪种情形该判涨停」钉死。
+     这几条是最容易错的地方——主板 ST 是 5% 而创业板 ST 仍是 20%、5% 涨幅的
+     普通票不是涨停、停牌股不能算跌停、炸板不算涨停但要算曾触板。
+     改 sentiRate 或判定顺序时先看这里有没有变红。 */
+  if (t === 'senti') {
+    const now = Math.floor(Date.now() / 1000);
+    const mk = (code, prev, last, high, pct, st, extra) => ({
+      f12: code, f2: last, f18: prev, f15: high, f3: pct, f6: 1e8,
+      f124: now, b1: last, b1v: 1e6, a1: 0, st: st ? 1 : 0, ...extra,
+    });
+    const fixture = [
+      mk('600000', 10.00, 11.00, 11.00, 10.0, 0),                       // 10cm 涨停
+      mk('300001', 10.00, 12.00, 12.00, 20.0, 0),                       // 20cm 涨停
+      mk('600001', 10.00, 10.50, 10.50, 5.0, 1),                        // 主板 ST 5% 涨停
+      mk('600002', 10.00, 10.50, 10.60, 5.0, 0, { a1: 10.51, b1: 10.49 }), // 5% 坑股：不该判涨停
+      mk('600003', 10.00, 10.30, 11.00, 3.0, 0, { a1: 10.29, b1: 10.28 }), // 炸板：触板未封
+      mk('600004', 10.00, 0, 0, 0, 0, { f6: 0, f2: 0, a1: 0, b1: 0 }),   // 停牌：不能算跌停
+      mk('300002', 10.00, 10.50, 10.60, 5.0, 1, { a1: 10.51, b1: 10.49 }), // 创业 ST 仍 20%，+5% 不涨停
+    ];
+    const yzt = new Map([['600000', 1], ['600002', 2]]);
+    const agg = aggSenti(fixture, yzt, new Set(), true, true);
+    const want = { zt: 3, zb: 1, dt: 0, n: 6, halt: 1, diag: 0 };
+    const bad = Object.keys(want).filter((k) => agg[k] !== want[k])
+      .map((k) => k + ': ' + agg[k] + ' ≠ ' + want[k]);
+    if (agg.prem && agg.prem.n !== 2) bad.push('prem.n: ' + agg.prem.n + ' ≠ 2');
+    return json({ ok: !bad.length, t, clock, want, got: {
+      zt: agg.zt, zb: agg.zb, dt: agg.dt, n: agg.n, halt: agg.halt, diag: agg.diag,
+      seal: agg.seal, ladder: agg.ladder, prem: agg.prem,
+    }, bad });
+  }
+
+  /* 真实数据的情绪聚合：与 /api/senti 同一路径，但不吃缓存、不走 memo，
+     用来量 aggSenti 到底吃多少 CPU（免费版 10ms，超过 3ms 就要拆请求）。 */
+  if (t === 'sentiraw') {
+    const H = await sentiHist(env);
+    if (!H) return json({ ok: false, t, error: '情绪历史还没有生成' });
+    const yPool = H.zpool[H.lastDay] || [];
+    const ydtPool = H.dpool[H.lastDay] || [];
+    const t1 = Date.now();
+    try {
+      const got = await aAllMemo();
+      const t2 = Date.now();
+      const pr = sentiProbe(got.rows, H);
+      const agg = aggSenti(got.rows, pr.ok ? new Map(yPool) : null,
+        pr.ok ? new Set(ydtPool) : null, true,
+        !(clock.phase === 'closed' || clock.day === H.lastDay));
+      return json({ ok: true, t, clock, histDay: H.lastDay,
+        probe: pr, rows: got.rows.length, fetchMs: t2 - t1,
+        aggMs: Date.now() - t2, ref: sentiRef(clock.mins),
+        agg: agg && { day: agg.day, n: agg.n, halt: agg.halt, zt: agg.zt,
+          touch: agg.touch, zb: agg.zb, dt: agg.dt, diag: agg.diag,
+          seal: agg.seal, ladder: agg.ladder, prem: agg.prem, yprem: agg.yprem },
+      });
+    } catch (e) {
+      return json({ ok: false, t, clock, error: String((e && e.message) || e),
+        tried: e.tried || null, ms: Date.now() - t1 });
+    }
+  }
+
+  /* 东财两个池从 CF 出口是否可达、盘中是否实时，只有真打一次才知道：
+     push2ex 与 push2 是两个域名，前者在 worker 里一直没被调用过。 */
+  if (t === 'pool') {
+    const day = url.searchParams.get('day') || '';
+    const H = await sentiHist(env);
+    const d = day || (H && H.lastDay) || '';
+    const t0 = Date.now();
+    try {
+      const [zt, zb] = await Promise.all([sentiPool('ZT', d), sentiPool('ZB', d)]);
+      const t1 = Date.now();
+      const fbts = zt.concat(zb).map((x) => +x.fbt).filter((x) => x > 0).sort((a, b) => a - b);
+      const cum = (x) => { let c = 0; while (c < fbts.length && fbts[c] <= x) c++; return c; };
+      /* mins= 用来在非交易时段演练盘中分支：at 会被截断到那个时刻并追加
+         「此刻」点，这是收盘状态下唯一能验到 live 路径的办法。 */
+      const mq = +url.searchParams.get('mins') || 0;
+      const isLive = mq > 0 || (clock.phase === 'live' && d === clock.day);
+      let cv = null;
+      try { cv = await sentiCurve(d, null, mq || clock.mins, isLive); } catch (e) {
+        cv = { error: String((e && e.message) || e) };
+      }
+      return json({ ok: true, t, clock, day: d, fetchMs: t1 - t0,
+        ztN: zt.length, zbN: zb.length, sample: zt[0] || null, sampleZb: zb[0] || null,
+        cum: { a935: cum(93500), b1000: cum(100000), c1130: cum(113000), d1500: cum(150000) },
+        curve: cv && (cv.error ? cv : { at: cv.at, today: cv.today, med: cv.med,
+          n: cv.n, now: cv.now, v15: cv.v15, v15med: cv.v15med, src: cv.src }),
+      });
+    } catch (e) {
+      return json({ ok: false, t, day: d, error: String((e && e.message) || e),
+        ms: Date.now() - t0 });
+    }
+  }
+
+  const t0 = Date.now();
+  try {
+    const got = await fetchAAll();
+    const t1 = Date.now();
+    const agg = aggLive(got.rows);
+    return json({ ok: true, t, clock, ver: MKT_CVER, rows: got.rows.length, tried: got.tried,
+      fetchMs: t1 - t0, aggMs: Date.now() - t1,
+      dayMatch: !!(agg && agg.day === clock.day),
+      agg: agg && { day: agg.day, c: +agg.c.toFixed(2), b: +agg.b.toFixed(2),
+        n: agg.n, amt: agg.amt, top3: agg.top3 } });
+  } catch (e) {
+    return json({ ok: false, t, clock, ver: MKT_CVER, error: String((e && e.message) || e),
+      tried: e.tried || null, ms: Date.now() - t0 });
+  }
+}
+
+async function serveEvents(env, ctx) {
+  if (!histSource(env)) {
+    return json({ ok: false, code: 'NO_SOURCE', error: '未配置历史数据源' });
+  }
+  // 走 getCache() 而不是直接取 caches.default：Node/容器里根本没有 caches 这个全局，
+  // 硬引用会让整个接口 500（沙箱版实测踩过）。没有缓存层时退化为每次读源文件。
+  const cache = await getCache();
+  const key = new Request('https://etf-board.internal/events/v1', { method: 'GET' });
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return hit;
+    } catch (e) { /* 缓存读失败不影响主流程 */ }
+  }
+
+  try {
+    const a = await readAsset(env, 'hist/events.json');
+    if (!a) return json({ ok: false, code: 'NOT_FOUND', error: '还没有异动快照' });
+    const txt = await a.text();
+    const res = new Response(txt, {
+      headers: {
+        ...CORS,
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'public, max-age=1800',
+      },
+    });
+    if (cache && ctx && typeof ctx.waitUntil === 'function') {
+      try { ctx.waitUntil(cache.put(key, res.clone())); } catch (e) { /* 忽略 */ }
+    }
+    return res;
+  } catch (e) {
+    return json({ ok: false, code: 'FETCH_ERR', error: String(e.message || e) });
+  }
+}
+
+// ---------------------------------------------------------------- 日内分时
+/**
+ * 分时走新浪 minline：一次一天，含价格 / 均价 / 分钟量，约 14KB。
+ *
+ * 为什么不用东财 trends2（更「正宗」的行情接口）：实测裸域名
+ * push2his.eastmoney.com、push2.eastmoney.com 都在 TLS 握手完成后直接空回复，
+ * 沙箱和 Worker 两侧表现一致；分片域名 1./60.push2his 时好时坏，几十秒内
+ * 打几次就整体失灵。新浪这条与全量快照同源（probe 里 1718 只稳定返回），
+ * 链路风险最低——分时是高频调用的接口，不能压在一个会抽的源上。
+ *
+ * 返回紧凑数组：[时刻, 价, 均价, 分钟量]。240 个点用数组比对象数组省一半字节。
+ */
+/* 指数与期货：一张表同时管日线的 secid、分时的时区、以及前端用哪套交易时段。
+   mkt 决定前端横轴按几个格、几条休息带：'a' 240 格、'hk' 330、'us' 390、'ft' 不等距。
+   时区必须逐个写：东财 trends2 一律用北京时间打标签（美股 22:30 起、日经 08:00 起），
+   而三张图统一按**市场本地时间**画，所以每类标的需要知道自己该换算到哪个时区。 */
+const IDX_META = {
+  ix_ndx: { sid: '100.NDX100', tz: 'America/New_York', mkt: 'us' },
+  ix_spx: { sid: '100.SPX', tz: 'America/New_York', mkt: 'us' },
+  ix_dji: { sid: '100.DJIA', tz: 'America/New_York', mkt: 'us' },
+  ix_sox: { sid: '251.SOX', tz: 'America/New_York', mkt: 'us' },
+  ix_sh: { sid: '1.000001', tz: 'Asia/Shanghai', mkt: 'a' },
+  ix_kc50: { sid: '1.000688', tz: 'Asia/Shanghai', mkt: 'a' },
+  ix_cyb: { sid: '0.399006', tz: 'Asia/Shanghai', mkt: 'a' },
+  ix_hstech: { sid: '124.HSTECH', tz: 'Asia/Hong_Kong', mkt: 'hk' },
+  ix_n225: { sid: '100.N225', tz: 'Asia/Tokyo', mkt: 'jp' },
+  ix_ks11: { sid: '100.KS11', tz: 'Asia/Seoul', mkt: 'kr' },
+  ft_nq: { sid: '103.NQ00Y', tz: 'America/New_York', mkt: 'ft' },
+  ft_cn: { sid: '104.CN00Y', tz: 'Asia/Singapore', mkt: 'ft' },
+  ft_gc: { sid: '101.GC00Y', tz: 'America/New_York', mkt: 'ft' },
+  ft_cl: { sid: '102.CL00Y', tz: 'America/New_York', mkt: 'ft' },
+};
+
+/* 北京时间的 'YYYY-MM-DD HH:MM' → 目标时区的 'HH:MM'。
+   走 Intl 而不是固定偏移：美东夏令时那几个月差一小时，写死 -13 会整整错一小时，
+   而且错得很隐蔽——图上形状全对，只是每个刻度都偏一小时。 */
+const tzFmtCache = new Map();
+function bjToLocal(s, tz) {
+  const iso = String(s).replace(' ', 'T') + ':00+08:00';
+  const d = new Date(iso);
+  if (!(d instanceof Date) || !isFinite(d.getTime())) return '';
+  let f = tzFmtCache.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat('en-GB', {
+      timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: false,
+    });
+    tzFmtCache.set(tz, f);
+  }
+  const parts = f.formatToParts(d);
+  let hh = '', mm = '';
+  for (const p of parts) {
+    if (p.type === 'hour') hh = p.value;
+    else if (p.type === 'minute') mm = p.value;
+  }
+  if (hh === '24') hh = '00';
+  return (hh && mm) ? hh + ':' + mm : '';
+}
+
+/* 东财 trends2：时刻(北京), 价格, 累计量, 均价。
+   和腾讯那两份的差别是**这里自带均价**（f58），不用自己拿累计额除累计量——
+   美股指数和期货那份腾讯根本没有，所以只能走这条。 */
+async function fetchMinIdx(code) {
+  const meta = IDX_META[code];
+  const qs = new URLSearchParams({
+    secid: meta.sid,
+    ut: 'fa5fd1943c7b386f172d6893dbfba10b',
+    fields1: 'f1,f2,f3,f4,f5,f6,f7,f8',
+    fields2: 'f51,f53,f56,f58',
+    iscr: '0', ndays: '1',
+  });
+  const r = await fetch('https://push2delay.eastmoney.com/api/qt/stock/trends2/get?' + qs, {
+    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!r.ok) throw new Error('EM HTTP ' + r.status);
+  const j = await r.json();
+  const d = j && j.data;
+  const arr = d && Array.isArray(d.trends) ? d.trends : null;
+  if (!arr || !arr.length) throw new Error('MIN empty');
+
+  const pts = [];
+  let cumV = 0;
+  for (const s of arr) {
+    const a = String(s).split(',');
+    if (a.length < 2) continue;
+    const t = bjToLocal(a[0], meta.tz);
+    const p = +a[1];
+    if (!t || !isFinite(p) || p <= 0) continue;
+    const v = +a[2], avg = +a[3];
+    const dv = isFinite(v) && v > cumV ? v - cumV : 0;
+    if (isFinite(v) && v > cumV) cumV = v;
+    /* 均价那列个别标的（纳指期货、日经）是 0，前端对 avg<=0 不画线，不会掉到 0 轴 */
+    pts.push([t, p, (isFinite(avg) && avg > 0) ? avg : 0, dv]);
+  }
+  if (!pts.length) throw new Error('MIN empty');
+  /* 尾部零量的重复价：半日市收盘后上游会把收盘价一路铺满整个时段 */
+  while (pts.length > 1) {
+    const last = pts[pts.length - 1], prev = pts[pts.length - 2];
+    if (last[3] > 0 || last[1] !== prev[1]) break;
+    pts.pop();
+  }
+  /* preClose 一并带出去：指数/期货没有 /api/sq 那条快照（东财 ulist 对
+     secid 的支持不如 trends2 全），而涨跌幅基准必须有数，缺了整条线会被
+     读成「从开盘算」。趋势接口本来就返回它，白拿。 */
+  const pre = +(d.preClose || 0);
+  return { pts, pre: isFinite(pre) && pre > 0 ? pre : 0 };
+}
+
+async function fetchMin(code) {
+  if (IDX_META[code]) return fetchMinIdx(code);
+  /* 港股/美股走腾讯 minute：新浪那两条 minline 只认 A 股（hk/us 前缀直接
+     "Service not found"）。港股的 minute/query 与美股的 usMinute/query 是两个
+     路径，返回都是「时刻 价 累计量 [累计额]」，量要自己做差分。 */
+  if (/^(?:hk\d{5}|gb_)/.test(code)) return fetchMinOversea(code);
+  /* 北交所必须带 bj 前缀：不加会被下面这条规则当成深市，拼出 sz920045，
+     新浪对这个代码回的是空数组（实测 bj920045 有数据、sz920045 为空）。 */
+  const sym = /^(sh|sz|bj)\d{6}$/.test(code) ? code
+    : (code[0] === '5' || code[0] === '6' ? 'sh' : 'sz') + code;
+  const url = 'https://quotes.sina.cn/cn/api/openapi.php/CN_MinlineService.getMinlineData'
+    + '?symbol=' + sym + '&kind=min';
+  const r = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
+    signal: AbortSignal.timeout(7000),
+  });
+  if (!r.ok) throw new Error('SINA HTTP ' + r.status);
+  const j = await r.json();
+  const arr = j && j.result && Array.isArray(j.result.data) ? j.result.data : null;
+  if (!arr || !arr.length) throw new Error('MIN empty');
+  const pts = [];
+  for (const x of arr) {
+    const t = String(x.m || '').slice(0, 5);
+    const p = +x.p;
+    if (t.length !== 5 || !isFinite(p) || p <= 0) continue;
+    // 09:25 是集合竞价撮合价，横轴上没有它的位置（09:30 那根已经含开盘）
+    if (t < '09:30') continue;
+    const avg = +x.avg_p;
+    const v = +x.v;
+    pts.push([t, p, isFinite(avg) && avg > 0 ? avg : 0, isFinite(v) && v > 0 ? v : 0]);
+  }
+  if (!pts.length) throw new Error('MIN empty');
+  return pts;
+}
+
+/**
+ * 港股/美股分时。腾讯 `minute/query`（港）与 `usMinute/query`（美）返回
+ * 「HHMM 价 累计量 [累计额]」，时间是**当地交易时段**（港股 09:30–16:00，
+ * 美股 09:30–16:00 美东），所以前端横轴要按市场换一套槽位（A 股 240 格，
+ * 港股 330 格、美股 390 格）。
+ *
+ * 累计量必须差分：直接拿累计值画柱状图会画出一条单调上升的斜坡，而且每根
+ * 柱子都比前一根高——看起来像"量能放大"，其实是口径错了。
+ */
+async function fetchMinOversea(code) {
+  const isHk = code.startsWith('hk');
+  const tc = isHk ? code : 'us' + code.slice(3).toUpperCase();
+  const url = 'https://ifzq.gtimg.cn/appstock/app/' + (isHk ? 'minute' : 'usMinute')
+    + '/query?code=' + tc;
+  const r = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
+    signal: AbortSignal.timeout(7000),
+  });
+  if (!r.ok) throw new Error('TX HTTP ' + r.status);
+  const j = await r.json();
+  const node = j && j.data && j.data[tc];
+  const arr = node && node.data && node.data.data;
+  if (!Array.isArray(arr) || !arr.length) throw new Error('MIN empty');
+  /* 这条响应里还夹着一行行情（qt），第 4 位就是昨收。带上它，前端不必再为
+     「涨跌幅基准」单独打一次 /api/sq——指数那份也是随分时一起给的，两边口径一致。 */
+  const ql = node && node.qt && node.qt[tc];
+  const preTx = Array.isArray(ql) && +ql[4] > 0 ? +ql[4] : 0;
+
+  const pts = [];
+  let cumV = 0, cumA = 0;
+  for (const s of arr) {
+    const a = String(s).trim().split(/\s+/);
+    if (a.length < 3) continue;
+    const hh = a[0];
+    if (!/^\d{4}$/.test(hh)) continue;
+    const t = hh.slice(0, 2) + ':' + hh.slice(2);
+    const p = +a[1];
+    if (!isFinite(p) || p <= 0) continue;
+    const v = +a[2], amt = +a[3];
+    const dv = isFinite(v) && v > cumV ? v - cumV : 0;
+    if (isFinite(v) && v > cumV) cumV = v;
+    if (isFinite(amt) && amt > cumA) cumA = amt;
+    /* 均价线：港股那份带累计成交额，直接算 VWAP；美股没有这一列，
+       置 0 让前端跳过（前端对 avg<=0 的点是不画线的，不会掉到 0 轴）。 */
+    const avg = (cumA > 0 && cumV > 0) ? cumA / cumV : 0;
+    pts.push([t, p, avg, dv]);
+  }
+  if (!pts.length) throw new Error('MIN empty');
+  /* 半日市（美股感恩节后、圣诞前夜都是 13:00 收）上游会把收盘价一路铺到
+     16:00，那些点成交量是 0。留着会画出一条横到收盘的平线，看着像"下午
+     三小时横盘不动"，其实是根本没有交易。只砍尾部，盘中的零量分钟照留。 */
+  while (pts.length > 1) {
+    const last = pts[pts.length - 1], prev = pts[pts.length - 2];
+    if (last[3] > 0 || last[1] !== prev[1]) break;
+    pts.pop();
+  }
+  return { pts, pre: preTx };
+}
+
+/** sym → 东财 secid。美股要挨个试三个市场号（纳斯达克/纽交所/美交所）。 */
+function secidOf(sym, mk) {
+  if (mk) return mk + '.' + (sym.startsWith('gb_') ? sym.slice(3).toUpperCase() : sym.slice(2));
+  if (/^sh\d{6}$/.test(sym)) return '1.' + sym.slice(2);
+  if (/^(sz|bj)\d{6}$/.test(sym)) return '0.' + sym.slice(2);
+  if (/^hk\d{5}$/.test(sym)) return '116.' + sym.slice(2);
+  if (/^gb_/.test(sym)) return '105.' + sym.slice(3).toUpperCase();
+  return '';
+}
+
+/**
+ * 单只行情（港股/美股）。A 股走 /api/quote 的批量快照就够，港美那边 fetchQuote
+ * 只会拼 0./1. 前缀，硬塞进去会查成不存在的代码——所以单独开一个入口。
+ *
+ * 用 ulist.np/get 而不是 stock/get：后者从本机 curl 和 Worker 两侧都回空包
+ * （HTTP 200 + 空 body，不是 4xx，最难查的那种），而 ulist 这条与全量快照
+ * 同源，港美都稳定。
+ *
+ * 字段：f2 现价、f18 昨收、f6 成交额、f3 涨跌幅（%）、f14 名称。美股要挨个
+ * 试三个市场号（105 纳斯达克 / 106 纽交所 / 107 美交所），空包一次就退避重试。
+ */
+async function fetchQuoteOne(sym) {
+  const mks = sym.startsWith('gb_') ? ['105', '106', '107'] : [''];
+  for (let round = 0; round < 2; round++) {
+    for (const mk of mks) {
+      const qs = new URLSearchParams({
+        secids: secidOf(sym, mk),
+        ut: 'bd1d9ddb04089700cf9c27f6f7426281',
+        fltt: '2', invt: '2',
+        fields: 'f2,f3,f6,f12,f14,f15,f16,f17,f18',
+      });
+      let d = null;
+      try {
+        const r = await fetch('https://push2delay.eastmoney.com/api/qt/ulist.np/get?' + qs, {
+          headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (r.ok) {
+          const j = await r.json();
+          const diff = j && j.data && j.data.diff;
+          d = Array.isArray(diff) ? diff[0] : (diff && Object.values(diff)[0]);
+        }
+      } catch (e) { /* 下一轮 */ }
+      if (d && d.f2 > 0) {
+        return {
+          px: +d.f2, pre: +d.f18, amt: +d.f6, chg: +d.f3, name: d.f14 || '',
+          hi: +d.f15 || 0, lo: +d.f16 || 0, op: +d.f17 || 0,
+        };
+      }
+      await new Promise((res) => setTimeout(res, 200));
+    }
+  }
+  /* 东财那条今晚连着空包过几次（并发一高就抽），腾讯兜底至少把现价/涨跌/昨收
+     拿回来——成交额和今日高低这四项腾讯这条串没有，置 0，前端会退化成
+     「不接今日那根、成交额显示 -」，比整块头部空着好。 */
+  try {
+    const hq = await fetchHqRetry([sym]);
+    const x = parseHq(sym, hq[sym]);
+    if (x) return { px: x.p, pre: x.prev, amt: 0, chg: x.chg, name: '', hi: 0, lo: 0, op: 0 };
+  } catch (e) { /* 两条都不行才算失败 */ }
+  throw new Error('quote empty');
+}
+
+async function serveMin(ctx, code) {
+  // 30 秒一桶：盘中够用，且同一桶内多人访问只打一次上游
+  const bucket = Math.floor(Date.now() / 30000);
+  const key = new Request('https://etf-board.internal/min/v2/' + code + '/' + bucket, { method: 'GET' });
+  const cache = await getCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return hit;
+    } catch (e) { /* 缓存读失败不影响主流程 */ }
+  }
+  try {
+    const out = await fetchMin(code);
+    const pts = Array.isArray(out) ? out : out.pts;
+    const pre = Array.isArray(out) ? 0 : (out.pre || 0);
+    const res = json({ ok: true, code, n: pts.length, pts, pre, src: 'sina' }, 30);
+    if (cache && ctx && typeof ctx.waitUntil === 'function') {
+      try { ctx.waitUntil(cache.put(key, res.clone())); } catch (e) { /* 忽略 */ }
+    }
+    return res;
+  } catch (e) {
+    return json({ ok: false, code, error: String(e.message || e) });
+  }
+}
+
+/* ---------------------------------------------------------------- ETF 成分股穿透
+   「ETF 涨了 1%，是哪几只权重股拉的？」——只看 ETF 自己的涨跌幅回答不了。
+
+   数据分两段，来源不同、更新频率也差很远，必须分开缓存：
+
+   1) 成分与权重：天天基金「基金档案 → 股票投资明细」，季报口径。宽基通常给到
+      前 40 大、行业 ETF 前 20 上下、跨境前 10。**不是全部持仓**——季报只强制
+      披露前十大，更全的要等半年报/年报或交易所每日 PCF 清单（PCF 是 XML，
+      按日更新，解析成本高，暂时没接）。所以界面上必须写清「前 N 大 · 合计 x%」，
+      否则用户会以为剩下的仓位不存在，把「前十大贡献 0.3%，ETF 涨 1%」当成算错。
+      季报三个月才变一次，KV 存 3 天没有意义损失。
+
+   2) 实时涨跌幅：hq.sinajs.cn 一次批量，A 股 / 港股 / 美股同一套接口。返回是
+      GBK，要靠 TextDecoder('gbk') 解（Cloudflare 和 Node 都支持完整编码表）。
+      一次请求带几十只标的，所以这批不吃 Cloudflare 的「每请求 50 个子请求」
+      配额——那条限制是**子请求数**，不是标的数。
+
+   权重合计与「其余部分」的贡献是这一栏的重点：前 N 大能解释多少、剩下多少是
+   别的原因（其他持仓、折现溢价、现金），一眼分开看，比一个笼统的涨跌幅有用。
+*/
+const HOLD_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+  + '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const HOLD_MAX = 60;          // 单次最多拉多少只成分股行情（一只一个代码，不是子请求）
+const HOLD_KV_TTL = 3 * 86400;
+
+async function fetchHoldHtml(code) {
+  const url = 'https://fundf10.eastmoney.com/FundArchivesDatas.aspx?type=jjcc&code='
+    + code + '&topline=' + HOLD_MAX;
+  const r = await fetch(url, {
+    headers: { 'User-Agent': HOLD_UA, Referer: 'https://fundf10.eastmoney.com/' },
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!r.ok) throw new Error('HOLD HTTP ' + r.status);
+  return r.text();
+}
+
+/**
+ * 解析持仓表。页面里是多期表格纵向排列（本期 + 前几期），只取第一张——
+ * 混着取会把同一只票算三四遍，权重瞬间超过 100%。
+ *
+ * 每行的 secid 藏在行情链接里（/unify/r/0.300308、/unify/r/116.09999），
+ * 直接拿来当行情参数，省得自己判断沪/深/港/美。
+ */
+function parseHoldHtml(html) {
+  const i = html.indexOf('<tbody>');
+  if (i < 0) return null;
+  const j = html.indexOf('</tbody>', i);
+  const seg = html.slice(i + 7, j < 0 ? html.length : j);
+
+  const nm = (/<h4[^>]*>[\s\S]*?title='([^']*)'/.exec(html) || [])[1] || '';
+  const asof = (/截止至：[^>]*>([\d-]+)</.exec(html) || [])[1] || '';
+
+  const items = [], seen = {};
+  const re = /<tr>([\s\S]*?)<\/tr>/g;
+  let m;
+  while ((m = re.exec(seg))) {
+    const tr = m[1];
+    const sec = /\/unify\/r\/(\d+)\.([A-Za-z0-9.]+)/.exec(tr);
+    const wm = />\s*([\d.]+)%\s*</.exec(tr);
+    if (!sec || !wm) continue;
+    // 占比四舍五入到 0.00% 的条目直接丢：它们贡献恒为 0，只会占行高，
+    // 还会把「权重合计」的口径和行数搞乱
+    if (!(+wm[1] > 0)) continue;
+    const c = sec[2].toUpperCase();
+    if (seen[c]) continue;
+    seen[c] = 1;
+    // 第一个 <a> 是代码、第二个是名称，后面还有「股吧 / 行情」两个链接
+    const as = [];
+    const ar = /<a[^>]*>([^<]*)<\/a>/g;
+    let a;
+    while ((a = ar.exec(tr))) as.push(a[1].replace(/&nbsp;/g, ' ').trim());
+    const name = as.filter((x) => x && x.toUpperCase() !== c && !/^(股吧|行情|资讯)$/.test(x))[0] || '';
+    items.push({ s: sec[1] + '.' + sec[2], c, n: name, w: +wm[1] });
+  }
+  if (!items.length) return null;
+  return { name: nm, asof, items };
+}
+
+/** 东财 secid → 新浪代码。前缀：0 深、1 沪、116 港股、105/106/107 美股 */
+function sinaSymOf(secid) {
+  const k = String(secid).split('.');
+  if (k.length !== 2) return null;
+  const mk = k[0], c = k[1];
+  if (mk === '0') return 'sz' + c;
+  if (mk === '1') return 'sh' + c;
+  if (mk === '116') return 'hk' + c;
+  if (mk === '105' || mk === '106' || mk === '107') return 'gb_' + c.toLowerCase();
+  return null;                 // 90/128 是 B 股，203 是回购，这类不画
+}
+
+/**
+ * 单只行情字段是按市场分的，不能用一套下标套三个市场：
+ *   A 股  sh600519  → 0 名称 1 今开 2 昨收 3 现价 …
+ *   港股  hk00700   → 0 英文名 1 中文名 2 今开 3 昨收 4 高 5 低 6 现价 7 涨跌额 8 涨跌幅%
+ *   美股  gb_aapl   → 0 名称 1 现价 2 涨跌幅%
+ * 涨跌幅口径也不统一：A 股自己用现价/昨收算，港股美股直接取字段。
+ *
+ * prev（昨收）是给 PCF 算权重用的：权重 = 股数 × 昨收，和净值同口径。
+ * 用现价算也行，但那样权重会跟着当日涨跌漂，同一只票上午和收盘的权重不一样。
+ */
+function parseHq(sym, raw) {
+  if (!raw) return null;
+  /* 腾讯用 ~ 分隔、新浪用 , 分隔。同一份代码里两个源都留着（腾讯主、新浪备），
+     解析按分隔符自动分派，调用方不用关心这条行情是谁给的。 */
+  if (raw.indexOf('~') >= 0) return parseHqTx(raw);
+  const f = raw.split(',');
+  if (!f.length) return null;
+  if (sym.slice(0, 3) === 'gb_') {
+    const p = +f[1], chg = +f[2];
+    if (!(p > 0) || !isFinite(chg)) return null;
+    // 新浪美股不给昨收，从涨跌幅倒推：p / (1 + chg/100)。chg=-100 时无解，交给下面判
+    const prev = p / (1 + chg / 100);
+    return { p, chg, prev: prev > 0 ? prev : 0 };
+  }
+  if (sym.slice(0, 2) === 'hk') {
+    const p = +f[6], chg = +f[8], prev = +f[3];
+    if (!(p > 0) || !isFinite(chg)) return null;
+    return { p, chg, prev: prev > 0 ? prev : 0 };
+  }
+  const p = +f[3], prev = +f[2];
+  if (!(p > 0) || !(prev > 0)) return null;
+  return { p, chg: (p / prev - 1) * 100, prev };
+}
+
+/**
+ * 腾讯行情串 → 和 parseHq 同一套结构。
+ *
+ * 字段（v_sz000001="51~平安银行~000001~11.60~11.64~11.62~…~-0.04~-0.34~…"）：
+ *   1 名称  3 现价  4 昨收  32 涨跌幅%
+ * A 股 / 港股 / 美股**下标完全一致**——这比新浪省事得多（新浪是三套下标：
+ * A 股现价在 3、港股在 6、美股在 1，还各有一套涨跌幅口径）。所以腾讯这条
+ * 只按一套下标取，不再分市场。
+ */
+function parseHqTx(raw) {
+  const f = raw.split('~');
+  const p = +f[3], prev = +f[4];
+  if (!(p > 0) || !(prev > 0)) return null;
+  const c = +f[32];
+  const chg = isFinite(c) ? c : (p / prev - 1) * 100;
+  return { p, chg, prev };
+}
+
+/** 内部代码（sh/sz/hk/gb_）→ 腾讯代码（美股是 us 前缀 + 纯大写） */
+function toTxSym(sym) {
+  return sym.slice(0, 3) === 'gb_' ? 'us' + sym.slice(3).toUpperCase() : sym;
+}
+
+/** 内部代码（sh/sz/hk/gb_）→ 新浪代码 */
+function toSinaSym(sym) {
+  return sym.slice(0, 2) === 'us' ? 'gb_' + sym.slice(2).toLowerCase() : sym;
+}
+
+/**
+ * 腾讯批量行情。返回 { 内部代码: 原始串 }。
+ *
+ * 为什么拿它当主源：hq.sinajs.cn 对云端出口 IP 有随机风控，实测同一批代码
+ * 连测 6 次，403 出现 2~3 次，且**与批量大小无关**（30 只和 279 只一样会 403）。
+ * 也就是说失败不是「请求太大」，重试一次只有 4 成概率撞回来；一只 300 成分的
+ * 宽基 ETF 只要这一批失手，整张成分表就变成「有持仓、零行情」。
+ * qt.gtimg.cn 同样的代码连测 24 次（60/120/200/279 只各 6 次）零失败。
+ */
+async function fetchHqTx(syms) {
+  if (!syms.length) return {};
+  const r = await fetch('https://qt.gtimg.cn/q=' + syms.map(toTxSym).join(','), {
+    headers: { 'User-Agent': HOLD_UA, Referer: 'https://gu.qq.com/' },
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!r.ok) throw new Error('HQ(tx) HTTP ' + r.status);
+  const text = new TextDecoder('gbk').decode(await r.arrayBuffer());
+  const out = {};
+  const re = /v_([A-Za-z0-9_]+)="([^"]*)"/g;
+  let m;
+  while ((m = re.exec(text))) {
+    // 键换回内部代码，下游一律按 sym 取值，不关心上游是谁
+    const sym = toSinaSym(m[1]);
+    if (m[2]) out[sym] = m[2];
+  }
+  if (!Object.keys(out).length) throw new Error('HQ(tx) empty');
+  return out;
+}
+
+/** 新浪批量行情（备用源）。腾讯那条挂了才走这里。 */
+async function fetchHqSina(syms) {
+  if (!syms.length) return {};
+  const r = await fetch('https://hq.sinajs.cn/list=' + syms.join(','), {
+    headers: { 'User-Agent': HOLD_UA, Referer: 'https://finance.sina.com.cn/' },
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!r.ok) throw new Error('HQ HTTP ' + r.status);
+  const text = new TextDecoder('gbk').decode(await r.arrayBuffer());
+  const out = {};
+  const re = /var hq_str_(\S+?)="([^"]*)"/g;
+  let m;
+  while ((m = re.exec(text))) out[m[1]] = m[2];
+  /* 新浪这条链路会偶发「HTTP 200 但正文是 Forbidden / 空」——只解出 0 条却
+     不报错，前端就拿不到任何涨跌幅。这里当失败抛出，交给上层重试。 */
+  if (!Object.keys(out).length) throw new Error('HQ empty');
+  return out;
+}
+
+/**
+ * 一次批量行情：腾讯 3 次（退避）→ 新浪 2 次兜底。
+ *
+ * 重试次数为什么从 1 提到 3：新浪 403 是随机风控，不是请求有问题，多打两次
+ * 就回来了；而这一批失手的代价是整张成分表没有涨跌幅，比多一次子请求贵得多。
+ */
+async function fetchHqRetry(syms) {
+  let last = null;
+  for (let a = 0; a < 3; a++) {
+    try { return await fetchHqTx(syms); } catch (e) {
+      last = e;
+      await new Promise((r) => setTimeout(r, 180 + a * 320 + Math.random() * 160));
+    }
+  }
+  for (let a = 0; a < 2; a++) {
+    try { return await fetchHqSina(syms); } catch (e) {
+      last = e;
+      await new Promise((r) => setTimeout(r, 250 + a * 350));
+    }
+  }
+  throw last || new Error('HQ 失败');
+}
+
+/* ---------------------------------------------------- 交易所每日 PCF（申购赎回清单）
+
+   季报口径的前 N 大有个硬伤：只强制披露前十大，宽基 ETF 只能解释 26% 的仓位，
+   剩下 74% 全塞进「其余」。交易所 PCF 不一样——它是**当日**申购赎回用的完整
+   组合：沪深300ETF 给到 301 只、中证500ETF 给到 500 只，每只都带真实股数，
+   每天开盘前换一次。用它算出来的权重是持仓权重，不是前十大。
+
+   两家格式完全不兼容，只能分开写：
+
+   上交所 query.sse.com.cn 返回 JSON：
+     INSTRUMENT_ID 代码、INSTRUMENT_NAME 名称、QUANTITY 股数、
+     UNDERLYION_SECURITY_ID 市场（101 沪 / 102 深 / 103 港 / 9999 其他）
+
+   深交所是一个固定宽度的 GBK 文本（ETF{code}{yyyymmdd}.txt），列靠空格对齐，
+   中文占双字节——不能按字符位置切，只能用「代码 + 名称 + 股数 + 现金替代标志」
+   这种语义正则抓，再用行尾的「深圳市场/上海市场」判沪深。
+
+   权重不取交易所给的百分比（PCF 里没有），而是 **股数 × 昨收 归一化到 100%**。
+   两个好处：省掉一次取净值的请求；汇率自动约掉（跨境 ETF 的分子分母同乘外币
+   汇率），纳指 ETF 的美股成分也能算对。停牌股拿不到昨收就从分母剔掉，不会把
+   剩下的权重算歪。
+
+   已知偏差：PCF 组合 + 现金差额才等于申赎单位净值，所以股票部分归一化到 100%
+   会把权重整体放大约百分之零点几。相比季报「只覆盖 26%」，这点偏差无所谓。
+*/
+
+const PCF_KV = 'pcf-v3/';
+const PCF_TTL = 43200;            // 12 小时：PCF 每天开盘前换一次，盘中不会变
+const PCF_MAX_Q = 520;            // 中证500 有 500 只，留点余量
+
+/** 北京时间第 off 天前的 YYYYMMDD（Worker 跑在 UTC，必须自己加 8 小时） */
+function cstDay(off) {
+  const t = new Date(Date.now() + 8 * 3600e3 - (off || 0) * 86400e3);
+  return t.toISOString().slice(0, 10).replace(/-/g, '');
+}
+
+/* ---------------- KV 写保险丝 ----------------
+   免费额度 1000 写/天，而且是**账户级**的：超了不是某次 put 返回 429，而是接下来
+   24 小时所有 KV 操作一起挂——自选存不上、预热停摆、/api/all 读不到兜底快照，
+   页面退回现场拉上游，慢到看起来像「清单空了」。2026-11-09 凌晨就是这么被 block 的。
+
+   病根是 cron 每分钟一轮预热、每轮写 1 次进度 + 3~4 个分片，一天一千多次。
+   频率已经按 5 分钟一轮重算过（约 540 次/天），这里再压一道闸：常量哪天被改错，
+   宁可少写几次缓存，也别让整个账户被 block。只挡缓存类写入，自选那种用户数据不挡。 */
+const KV_WRITE_CAP = 700;
+let kvw = { day: '', n: 0 };
+function kvWriteAllowed(tag) {
+  const d = cstDay();
+  if (kvw.day !== d) kvw = { day: d, n: 0 };
+  if (kvw.n >= KV_WRITE_CAP) {
+    if (kvw.n === KV_WRITE_CAP) console.log('[kvcap] 今日写次数到顶，跳过 ' + tag);
+    return false;
+  }
+  kvw.n++;
+  return true;
+}
+
+/**
+ * 上交所市场码 → 新浪代码。
+ *
+ * 港股要补前导零：交易所给的 INSTRUMENT_ID 是**去掉前导零**的（石药集团给
+ * 「1093」，不是「01093」），直接拼成 hk1093 新浪认不出来，整只 ETF 的成分
+ * 就全变成「无行情」。实测 513120 港股创新药 41 只全是四位码。
+ */
+function symOfSse(mkt, c) {
+  if (mkt === '101') return 'sh' + c;
+  if (mkt === '102') return 'sz' + c;
+  if (mkt === '103') return 'hk' + c.padStart(5, '0');
+  /* 9999 是「其他」：美股用纯字母代码，但货币 ETF 的现金替代码 SSXJ 也长这样，
+     不排掉的话它会被当成一只美股 gb_ssxj 去查行情，查不到，整只 ETF 就变成
+     「有持仓、零行情」的空表。 */
+  if (mkt === '9999') {
+    if (c === 'SSXJ' || c === 'CASH') return null;
+    return /^[A-Z]{1,6}$/.test(c) ? 'gb_' + c.toLowerCase() : null;
+  }
+  return null;                    // 90/128 B 股、203 回购，不画
+}
+
+async function fetchPcfSse(code) {
+  const u = 'https://query.sse.com.cn/commonQuery.do?isPagination=false&FUNDID2=' + code
+    + '&sqlId=COMMON_SSE_CP_JJLB_ETFJJGK_GGSGSHQD_COMPONENT_C';
+  const r = await fetch(u, {
+    headers: {
+      'User-Agent': HOLD_UA, Accept: '*/*',
+      Referer: 'https://www.sse.com.cn/disclosure/fund/etflist/detail.shtml?fundid=' + code,
+    },
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!r.ok) throw new Error('PCF HTTP ' + r.status);
+  const j = await r.json();
+  const list = (j && j.result) || [];
+  if (!list.length) throw new Error('PCF 空表');
+  const items = [];
+  for (const x of list) {
+    const c = String(x.INSTRUMENT_ID || '').trim().toUpperCase();
+    const q = +String(x.QUANTITY || '0').replace(/,/g, '');
+    if (!c || !(q > 0)) continue;
+    const sym = symOfSse(String(x.UNDERLYION_SECURITY_ID || '').trim(), c);
+    if (!sym) continue;
+    items.push({ c, n: (x.INSTRUMENT_NAME || c).trim(), q, sym });
+  }
+  if (!items.length) throw new Error('PCF 无可交易成分');
+  return { ex: 'sse', day: cstDay(), items };
+}
+
+/** 解析深交所固定宽度文本里的组合信息段 */
+function parsePcfSzseTxt(txt) {
+  const items = [];
+  // 一行长这样（列间是多空格）：
+  // 000001   平安银行   1,600   允许   34.00%   0.00%   0.0000   0.0000   深圳市场
+  /* 代码位数按市场分：沪深 6 位、港股 4~6 位、美股是纯字母。
+     港股这一列**位数不固定**：同一个交易所的文件，有的写 00700、有的写 100、
+     1211、1698（去掉前导零）。之前只写了 (\d{6}|[A-Z]{1,6})，于是 159792 互联网、
+     159740 恒生科技、159303 HS医疗这一整类深市港股通 ETF 一行都匹配不上——
+     文件明明下下来了（9~23KB），解析出来却是 0 只，界面报「清单里没有可取成分」，
+     看起来像交易所没发布。 */
+  const re = /^[ \t]*(\d{4,6}|[A-Z]{1,6})[ \t]+(.+?)[ \t]+([\d,]+)[ \t]+(?:允许|必须|禁止)/gm;
+  let m;
+  while ((m = re.exec(txt))) {
+    const c = m[1];
+    const q = +m[3].replace(/,/g, '');
+    // 159900 是跨市场 ETF 的虚拟券，代表「所有沪市成分的现金替代合计」，不是持仓
+    if (!(q > 0) || c === '159900') continue;
+    const eol = txt.indexOf('\n', m.index);
+    const line = txt.slice(m.index, eol < 0 ? txt.length : eol);
+    let sym = null;
+    // 用行尾的挂牌市场判沪深：看代码首位靠不住（688/605 是沪、300/301 是深）
+    if (line.indexOf('上海市场') >= 0) sym = 'sh' + c;
+    else if (line.indexOf('深圳市场') >= 0) sym = 'sz' + c;
+    // 港股同样要补前导零（清单里是 00700 这种 5 位，补到 5 位不变）
+    else if (line.indexOf('香港市场') >= 0) sym = 'hk' + c.padStart(5, '0');
+    else if (/^[A-Z]/.test(c)) sym = 'gb_' + c.toLowerCase();
+    if (!sym) continue;
+    items.push({ c, n: m[2].trim(), q, sym });
+  }
+  return items.length ? items : null;
+}
+
+/** 深交所清单文件头里的「目标指数代码：399006」——这是唯一一处能白拿到的
+ *  跟踪指数（上交所的清单里没有，只能靠基金全称推）。 */
+function pcfSzseIndex(txt) {
+  const m = String(txt || '').match(/目标指数代码[：:]\s*([0-9A-Za-z]{4,10})/);
+  return m ? m[1] : '';
+}
+
+async function fetchPcfSzse(code, days) {
+  /* 文件按日命名，取不到就往回找 8 天：盘前文件还没生成、周末、长假都取不到。
+     每一次尝试是一个子请求，所以上限压到 8——真遇到长假，回退季报也不算错。
+
+     预热时传 days=2：那时候只可能用到「今天」这一份，找不到就说明还没发布，
+     回头再试就行，没必要为了长尾的一只把子请求烧掉 8 次。 */
+  const maxOff = days > 0 ? days : 8;
+  for (let off = 0; off < maxOff; off++) {
+    const day = cstDay(off);
+    const u = 'https://reportdocs.static.szse.cn/files/text/etf/ETF' + code + day + '.txt';
+    let txt = null;
+    /* 403 要和 404 分开看：404 是「这一天没有这份文件」，403 是「现在不给」。
+       实测同一天同一只，单发 200、五路并发 403（静态文件服务器的并发保护），
+       隔一会儿再请求就正常。所以 403/429 在同一天内重试一次，别急着翻页——
+       翻到前一天等于把一份昨天的清单当成今天的用。
+
+       重试只在「现场拉」时做（days 省略）：预热一轮 20 只，每只多两次尝试就是
+       四十个子请求，直接顶穿 Cloudflare 的五十上限，整轮报废。预热的容错交给
+       后面轮次和盘中现场拉。 */
+    for (let a = 0; a < 2; a++) {
+      let st = 0;
+      try {
+        const r = await fetch(u, {
+          headers: { 'User-Agent': HOLD_UA, Referer: 'https://www.szse.cn/', Accept: '*/*' },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (r.ok) { txt = new TextDecoder('gbk').decode(await r.arrayBuffer()); break; }
+        st = r.status;
+      } catch (e) { /* 网络抖动，也算一次 */ }
+      if ((st !== 403 && st !== 429) || days > 0) break;
+      await new Promise((r2) => setTimeout(r2, 400));
+    }
+    if (!txt) continue;
+    const items = parsePcfSzseTxt(txt);
+    if (items) return { ex: 'szse', day, items, idx: pcfSzseIndex(txt) };
+  }
+  throw new Error('深交所 PCF 取不到（今天可能还没发布）');
+}
+
+/**
+ * 取一只 ETF 的当日 PCF。三级：单片 KV → 分片 KV（每日预热）→ 现场抓。
+ * key 里带日期，跨天第一次访问自然失效，不依赖 TTL 的边界。
+ */
+async function getPcf(code, env) {
+  const day = cstDay();
+  const KVK = PCF_KV + code + '/' + day;
+  try {
+    if (env && env.WATCH) {
+      const hit = await env.WATCH.get(KVK, 'json');
+      if (hit && hit.items && hit.items.length) return hit;
+    }
+  } catch (e) { /* KV 读失败就走下一级 */ }
+
+  // 每日预热写的是分片（见下面「PCF 预热」），命中就省掉一次现场拉
+  try {
+    if (env && env.WATCH) {
+      const txt = await env.WATCH.get(shardKey(day, code));
+      if (txt) {
+        const p = pickFromShard(txt, code);
+        if (p && p.items && p.items.length) return p;
+      }
+    }
+  } catch (e) { /* 分片读失败当没预热过 */ }
+
+  /* 5 开头是上交所、1 开头（159/158）是深交所。
+
+     上交所这条要重试：并发抓六七只时实测会有一两只「TLS 完成后空回复」，
+     单发从来没有过。一次失败就让那只退回季报不值得，重试两次就够了
+     （PCF 是幂等 GET，重试没有副作用）。深交所本身就是按日期回溯，自带重试。 */
+  let pcf = null;
+  if (code.charAt(0) === '5') {
+    let lastErr = null;
+    for (let a = 0; a < 3; a++) {
+      try { pcf = await fetchPcfSse(code); break; } catch (e) {
+        lastErr = e;
+        await new Promise((r) => setTimeout(r, 200 + a * 250));
+      }
+    }
+    if (!pcf) throw lastErr || new Error('PCF 失败');
+  } else {
+    pcf = await fetchPcfSzse(code);
+  }
+  try {
+    if (env && env.WATCH) {
+      await env.WATCH.put(KVK, JSON.stringify(pcf), { expirationTtl: PCF_TTL });
+    }
+  } catch (e) { /* 写不进 KV 不影响本次响应 */ }
+  return pcf;
+}
+
+/**
+ * 一次批量取行情，返回 { sym: {p, prev, chg} }。
+ *
+ * 分块 + **补抓缺失**：一次 150 只，某块整块失手（上游风控）时只丢这 150 只，
+ * 第二轮把这批「没回来的」单独再打一次。这一层很关键——原来的写法是
+ * Promise.all 里 catch(() => ({})) 静默吞掉，失败那一块的成分股直接不进
+ * rowsFromPcf 的分母，界面照样显示「权重合计 100%」，但其实是把 300 只的
+ * 盘子缩成了 150 只、权重全体放大一倍。宁可补抓，也不要这种看起来正常的错表。
+ *
+ * 剩下的零星缺失（退市、停牌无昨收、美股换代码）属于真没有，不算失败。
+ */
+async function priceMap(syms) {
+  const seen = {}, uniq = [];
+  for (const s of syms) if (s && !seen[s]) { seen[s] = 1; uniq.push(s); }
+
+  const slice = (arr, n) => {
+    const r = [];
+    for (let k = 0; k < arr.length; k += n) r.push(arr.slice(k, k + n));
+    return r;
+  };
+
+  const q = {};
+  const got = await Promise.all(slice(uniq, 150).map((c) => fetchHqRetry(c).catch(() => ({}))));
+  for (const g of got) Object.assign(q, g);
+
+  const miss = uniq.filter((s) => !q[s]);
+  if (miss.length) {
+    for (const c of slice(miss, 100)) {
+      try { Object.assign(q, await fetchHqRetry(c)); } catch (e) { /* 认了，下面按命中率兜 */ }
+    }
+  }
+
+  const res = {};
+  for (const s of uniq) {
+    const o = parseHq(s, q[s]);
+    if (o) res[s] = o;
+  }
+
+  /* 命中率低于四成：不是「个别没有」，是行情源这一轮整体不可用。此时返回
+     那点残渣会让界面把权重归一化到极少数股票上，涨跌幅看着合理其实全错。
+     抛出去让上层明说「行情源暂时不可用」，比给一张假表强。 */
+  const n = Object.keys(res).length;
+  if (n && n < uniq.length * 0.4) throw new Error('行情源命中率过低 ' + n + '/' + uniq.length);
+  return res;
+}
+
+/** PCF 成分 + 行情 → 带权重和贡献的明细行 */
+function rowsFromPcf(pcf, q) {
+  const base = [];
+  let sumMv = 0, hit = 0;
+  for (const it of pcf.items) {
+    const o = q[it.sym];
+    // 没有昨收就没法算市值，直接不进分母：宁可少算一只，也不能把权重摊歪
+    if (!o || !(o.prev > 0)) continue;
+    const mv = it.q * o.prev;
+    sumMv += mv;
+    base.push([it, o, mv]);
+    hit++;
+  }
+  if (!sumMv) return { rows: [], wsum: 0, hit: 0, ctr: 0 };
+  let ctr = 0;
+  const rows = base.map(([it, o, mv]) => {
+    const w = (mv / sumMv) * 100;
+    const c = (w / 100) * o.chg;
+    ctr += c;
+    return {
+      c: it.c, n: it.n, w: +w.toFixed(2),
+      p: +o.p.toFixed(3), chg: +o.chg.toFixed(2), ctr: +c.toFixed(3),
+      // 行情键原样带出去，前端点这一行要靠它去取分时/日K（sh600519/hk00700/gb_aapl）
+      sym: it.sym || null,
+    };
+  });
+  return { rows, wsum: 100, hit, ctr: +ctr.toFixed(3) };
+}
+
+/**
+ * 成分穿透入口。**PCF 优先，季报兜底**：
+ *
+ *   PCF  = 当日交易所公布的完整组合，权重是真实持仓比例，合计 100%，
+ *          「前 N 大能解释多少」这个问题不再成立（全都解释了）；
+ *   季报 = 交易所取不到时的退路（新上市、长假期间文件未生成、跨境品种等），
+ *          只有前十大，权重合计二十几个点，界面必须标明口径，否则用户会
+ *          把「前十大贡献 0.3%，ETF 涨 1%」当成算错。
+ *
+ * 两条路的响应都带 src / day 两个字段，前端据此决定表头和脚注怎么写。
+ */
+async function serveHold(ctx, code, env) {
+  let pcf = null, pcfErr = '';
+  try {
+    pcf = await getPcf(code, env);
+  } catch (e) {
+    pcfErr = String(e.message || e);
+  }
+  if (pcf && pcf.items && pcf.items.length) {
+    return serveHoldPcf(ctx, code, pcf);
+  }
+  return serveHoldReport(ctx, code, env, pcfErr);
+}
+
+async function serveHoldPcf(ctx, code, pcf) {
+  // 行情按 30 秒分桶：和涨速榜同口径，同一桶内多人打开只打一次上游
+  const stamp = fpOf(code + '|pcf|' + pcf.ex + pcf.day + '|' + pcf.items.length);
+  const bucket = Math.floor(Date.now() / 30000);
+  const ck = new Request('https://etf-board.internal/hold2/' + code + '/' + stamp + '/' + bucket, { method: 'GET' });
+  const cache = await getCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(ck);
+      if (hit) return hit;
+    } catch (e) { /* 忽略 */ }
+  }
+
+  let q = {};
+  try {
+    q = await priceMap(pcf.items.map((x) => x.sym));
+  } catch (e) {
+    /* 清单拿到了、行情没拿到——这两件事必须分开说。原来一律报「清单里没有
+       可取成分」，于是华泰柏瑞 510300 这种 300 只全 A 股的宽基也会显示
+       「黄金/债券/货币类常见，穿透不适用」，把人往错误方向带。 */
+    return json({
+      ok: false, code, src: 'pcf', day: pcf.day, total: pcf.items.length,
+      error: '成分清单已取到（' + pcf.items.length + ' 只），但这一轮成分行情没响应：'
+        + String(e.message || e) + '。稍等几秒再点一次。',
+    }, 0);
+  }
+  const r = rowsFromPcf(pcf, q);
+
+  /* 清单有成分、却一条行情都对不上：多半是商品/货币类（清单里只有黄金合约或
+     现金替代，代码不在股票行情范围），也可能是上游全挂。别回一张空表让人以为
+     是加载中。 */
+  if (!r.rows.length) {
+    return json({
+      ok: false, code, src: 'pcf', day: pcf.day, total: pcf.items.length,
+      error: '这只 ETF 的申购赎回清单里没有可取的股票成分（商品 / 境外指数 / 债券类常见），穿透不适用',
+    });
+  }
+
+  const body = json({
+    ok: true, code, src: 'pcf', ex: pcf.ex, day: pcf.day,
+    name: '', asof: pcf.day,
+    n: r.rows.length, total: pcf.items.length,
+    miss: Math.max(0, pcf.items.length - r.rows.length),
+    wsum: +r.wsum.toFixed(2), hit: r.hit,
+    rows: r.rows, ms: 0,
+  }, r.hit > 0 ? 30 : 0);
+  if (r.hit > 0 && cache && ctx && typeof ctx.waitUntil === 'function') {
+    try { ctx.waitUntil(cache.put(ck, body.clone())); } catch (e) { /* 忽略 */ }
+  }
+  return body;
+}
+
+async function serveHoldReport(ctx, code, env, pcfErr) {
+  const KVK = 'hold-v2/' + code;
+  let hold = null;
+  try {
+    if (env && env.WATCH) hold = await env.WATCH.get(KVK, 'json');
+  } catch (e) { /* KV 读失败就走现场抓 */ }
+
+  if (!hold || !hold.items || !hold.items.length) {
+    try {
+      hold = parseHoldHtml(await fetchHoldHtml(code));
+    } catch (e) {
+      return json({ ok: false, code, error: '持仓读取失败：' + String(e.message || e) });
+    }
+    if (!hold) {
+      return json({ ok: false, code, error: '这只没有股票持仓明细（指数/债券/商品 ETF 常见）' });
+    }
+    try {
+      if (env && env.WATCH) {
+        await env.WATCH.put(KVK, JSON.stringify(hold), { expirationTtl: HOLD_KV_TTL });
+      }
+    } catch (e) { /* 写不进 KV 不影响本次响应 */ }
+  }
+
+  const stamp = fpOf(code + '|' + hold.items.length + '|' + hold.asof);
+  const bucket = Math.floor(Date.now() / 30000);
+  const ck = new Request('https://etf-board.internal/hold/' + code + '/' + stamp + '/' + bucket, { method: 'GET' });
+  const cache = await getCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(ck);
+      if (hit) return hit;
+    } catch (e) { /* 忽略 */ }
+  }
+
+  const list = hold.items.slice(0, HOLD_MAX);
+  const syms = [], pair = [];
+  for (const it of list) {
+    const sym = sinaSymOf(it.s);
+    if (!sym) continue;
+    syms.push(sym);
+    pair.push([it, sym]);
+  }
+
+  /* 走和 PCF 同一条行情链路：腾讯主源 + 新浪兜底 + 缺失补抓。原来这里自己
+     分 50 只一批、失败静默吞掉，季报这条路会「有前十大、没有涨跌幅」。 */
+  let q = {}, qErr = '';
+  try { q = await priceMap(syms); } catch (e) { qErr = String(e.message || e); }
+
+  let wsum = 0, ctr = 0, hit = 0;
+  const rows = pair.map(([it, sym]) => {
+    const o = q[sym] || null;
+    const w = it.w;
+    wsum += w;
+    // 贡献：权重 × 涨跌幅（百分点）。ETF 涨跌幅 ≈ 各成分贡献之和 + 折溢价
+    const c = o ? (w / 100) * o.chg : null;
+    if (c != null) { ctr += c; hit++; }
+    return { c: it.c, n: it.n || it.c, w: +w.toFixed(2),
+      p: o ? +o.p.toFixed(3) : null, chg: o ? +o.chg.toFixed(2) : null,
+      ctr: c == null ? null : +c.toFixed(3), sym };
+  });
+
+  /* 行情一只都没拿到时不给缓存：新浪这条链路偶发一次空响应（实测港股那一批
+     第一次全空），如果照样缓存 30 秒，用户接下来半分钟看到的都是「权重有、
+     涨跌幅没有」，刷新也没用。宁可不缓存，下一次请求重新打上游。 */
+  const res = json({
+    ok: true, code, src: 'report', name: hold.name || '', asof: hold.asof || '',
+    n: rows.length, wsum: +wsum.toFixed(2), hit,
+    rows, ms: 0,
+    pcfErr: pcfErr ? pcfErr.slice(0, 120) : undefined,
+    qErr: qErr ? qErr.slice(0, 160) : undefined,
+  }, hit > 0 ? 30 : 0);
+  if (hit > 0 && cache && ctx && typeof ctx.waitUntil === 'function') {
+    try { ctx.waitUntil(cache.put(ck, res.clone())); } catch (e) { /* 忽略 */ }
+  }
+  return res;
+}
+
+/* ---------------------------------------------------------------- 自选「主要贡献」
+
+   自选表一行一只 ETF，看得到「涨了 0.8%」，看不到「是谁拉的」。这一栏补上：
+   每只 ETF 给贡献最大的 3 只成分股。
+
+   为什么按 |贡献| 排而不是按正贡献排：跌的时候想知道的是「谁在砸」，把三只
+   涨的票列出来对下跌的 ETF 毫无用处。取绝对值，涨跌两种行情都有信息。
+
+   成本控制：一次最多 10 只 ETF。每只的 PCF 走 KV（当日只抓一次），成分行情
+   合并去重后统一批量拉。10 只宽基全量约 5000 条成分，去重后 1000 出头，
+   分 4 批就能拉完；PCF 冷启动时 10 只各 1~3 个子请求，加上行情批次仍远低于
+   Cloudflare 免费版的 50 上限。
+*/
+const TOP3_MAX = 10;
+const TOP3_K = 3;
+
+async function serveTop3(ctx, codes, env) {
+  const pcfs = await Promise.all(codes.map(async (c) => {
+    try {
+      return [c, await getPcf(c, env)];
+    } catch (e) {
+      return [c, null];
+    }
+  }));
+
+  // 先把所有成分代码收齐再统一拉行情：宽基之间重叠极高，分开拉等于打十遍
+  const syms = [];
+  for (const [, p] of pcfs) {
+    if (p) for (const it of p.items) syms.push(it.sym);
+  }
+
+  const stamp = fpOf(codes.join(',') + '|' + syms.length);
+  const bucket = Math.floor(Date.now() / 60000);   // 1 分钟一桶：这一栏不需要 30 秒精度
+  const ck = new Request('https://etf-board.internal/top3/' + stamp + '/' + bucket, { method: 'GET' });
+  const cache = await getCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(ck);
+      if (hit) return hit;
+    } catch (e) { /* 忽略 */ }
+  }
+
+  const q = await priceMap(syms);
+  const rows = {};
+  let any = false;
+  for (const [c, p] of pcfs) {
+    if (!p) { rows[c] = { ok: false }; continue; }
+    const r = rowsFromPcf(p, q);
+    if (!r.rows.length) { rows[c] = { ok: false }; continue; }
+    const items = r.rows.slice()
+      .sort((a, b) => Math.abs(b.ctr) - Math.abs(a.ctr))
+      .slice(0, TOP3_K)
+      .map((x) => ({ n: x.n, c: x.c, w: x.w, chg: x.chg, ctr: x.ctr }));
+    rows[c] = { ok: true, day: p.day, n: r.rows.length, ctr: r.ctr, items };
+    any = true;
+  }
+
+  const body = json({ ok: any, rows }, any ? 60 : 0);
+  if (any && cache && ctx && typeof ctx.waitUntil === 'function') {
+    try { ctx.waitUntil(cache.put(ck, body.clone())); } catch (e) { /* 忽略 */ }
+  }
+  return body;
+}
+
+/* ---------------------------------------------------------------- PCF 预热
+
+   PCF 每天开盘前换一次、盘中不变——所以盘中每打开一只 ETF 都去交易所现场
+   拉一遍是纯浪费：慢（300~900ms）、会失败（上交所并发时偶发空回复），还占
+   掉单次请求的子请求预算。改成每天早上按成交额从大到小把当天的清单全量抓一遍
+   存进 KV，盘中只读 KV。
+
+   **为什么不是「一只一个 key」**：全市场一千七百多只，而 KV 免费版每天只有
+   1000 次写。一只一键 = 1718 次写，第一天就超额，之后就再也写不进去（读没
+   问题，但每只都要现场拉，等于白做）。改成「分片」——同族的几十只打进一个
+   value，写次数从 1718 降到 247：
+
+       沪市 5xxxxx → 取前 4 位   510300 / 510310 → "5103"
+       深市 159xxx → 取前 5 位   159915 / 159919 → "15991"
+
+   深市要更细一位：159xxx 一共 771 只，按 4 位切只有 10 片、每片七八十只，
+   一次 cron 要发七八十个子请求，必然撞 50 的上限。
+
+   分片键里带日期，跨天自然失效；读的时候先按单片查（1 次 KV 读），命中就
+   在文本里把这一只的 JSON 抠出来——不 JSON.parse 整个分片，免得为一只是 7 只
+   的分片付几十毫秒 CPU。
+
+   节奏：Cron 每分钟一轮，每轮处理「尽可能多的完整分片」（约 20~25 只）。
+   按跟踪指数归并后约一千只，四十来轮；07:00 开跑，08:00 前铺满一遍，09:30
+   开盘时全市场都在 KV 里（归并规则见 groupKeyOf 上面那段，被并掉的非龙头
+   走 getPcf 的现场拉）。
+
+   08:35 开跑，跟着交易所的公布时间走：上交所「ETF公告申购赎回清单」栏目交易日
+   08:30 统一更新，深交所的静态文件实测每天 08:11–08:12 生成（HTTP Last-Modified）。
+   这时候抓到的就是今天的清单，一遍就够。
+
+   万一到点还没换（探 510300 的 TRADING_DAY 还是上一交易日）就先等着不抓——抓了
+   也要归零重抓一遍，白烧一倍请求。09:05 还没等到就按昨天的来：交易所 08:30 就该
+   换好，超过半小时属于异常，宁可先用旧的也别让盯市空手。
+*/
+const PCFS_KV = 'pcfsh-v1/';
+const PCFW_KV = 'pcfwarm-v1/';
+const PCFP_KV = 'pcfpool-v4/';
+const PCFS_TTL = 3 * 86400;       // 分片留 3 天：周末回来还能给周五的清单兜个底
+const WARM_PER_RUN = 24;          // 每轮至少这么多只（按整片取，允许超出）
+const WARM_PROBE = '510300';      // 沪深300ETF：盘前清单发布的风向标
+
+/** 分片键：沪市看前 4 位，深市看前 5 位（见上面为什么） */
+function shardOf(code) {
+  return code.charAt(0) === '5' ? code.slice(0, 4) : code.slice(0, 5);
+}
+function shardKey(day, code) {
+  return PCFS_KV + day + '/' + shardOf(code);
+}
+
+/** 从分片文本里抠出一只的 JSON：定位 → 括号配对（字符串里的括号要跳过） */
+function pickFromShard(txt, code) {
+  const tag = '"' + code + '":';
+  const at = txt.indexOf(tag);
+  if (at < 0) return null;
+  /* 值必须紧跟着一个对象。中间只要隔了别的东西（null、字符串、数字），说明这
+     个 key 不是我们想的那条，返回 null 让调用方去现场拉。
+     以前直接 indexOf('{') 往右找：碰上 `"510300":null` 这种，会一路滑到
+     **下一只**的对象开头，把它的括号配对成正主返回——于是 510300（沪深300ETF）
+     拿到了 159915（创业板ETF）的成分权重，贡献列画出 中际旭创+0.33 这种
+     沪深300 里不可能存在的数（9% 权重），而且看起来完全正常。 */
+  let s = at + tag.length;
+  while (s < txt.length) {
+    const ch = txt[s];
+    if (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t') { s++; continue; }
+    break;
+  }
+  if (txt[s] !== '{') return null;
+  let depth = 0, inStr = false;
+  for (let j = s; j < txt.length; j++) {
+    const c = txt.charCodeAt(j);
+    if (inStr) {
+      if (c === 92) j++;                    // 转义
+      else if (c === 34) inStr = false;
+      continue;
+    }
+    if (c === 34) inStr = true;
+    else if (c === 123) depth++;
+    else if (c === 125) {
+      depth--;
+      if (!depth) {
+        try { return JSON.parse(txt.slice(s, j + 1)); } catch (e) { return null; }
+      }
+    }
+  }
+  return null;
+}
+
+/** 上交所某只 ETF 今日的清单交易日；没发布时返回上一个交易日 */
+async function pcfTradingDay(code) {
+  const u = 'https://query.sse.com.cn/commonQuery.do?isPagination=false&FUNDID2=' + code
+    + '&sqlId=COMMON_SSE_CP_JJLB_ETFJJGK_GGSGSHQD_JBXX_C';
+  const r = await fetch(u, {
+    headers: {
+      'User-Agent': HOLD_UA, Accept: '*/*',
+      Referer: 'https://www.sse.com.cn/disclosure/fund/etflist/detail.shtml?fundid=' + code,
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!r.ok) throw new Error('JBXX HTTP ' + r.status);
+  const j = await r.json();
+  const x = (j && j.result && j.result[0]) || null;
+  return (x && String(x.TRADING_DAY || '').trim()) || '';
+}
+
+/* 一只指数常有一打 ETF 跟踪：沪深300 有 29 只、中证A500 有 40 只、中证500 有 29 只。
+   它们穿透出来的成分几乎一样，全抓一遍等于把同一个答案抄二十遍，一天白烧一千多
+   个子请求。所以预热只取每个指数里成交额最大的那只，其余等真被点开时再现场拉
+   （getPcf 的三级读取里，「现场拉」那一级本来就是给这种长尾准备的）。
+
+   分组用的是**界面「同指数去重」那份映射**（idx_data.js，天天基金基金档案的
+   「跟踪标的」字段，247 组 / 1449 只），不另建一套。理由很直接：预热的目的就是
+   让「界面上看得到的那些」点开就有成分，所以「哪个代码属于哪个指数」必须和界面
+   是同一个答案。之前去上交所扒 ETF_FULLNAME、去深交所 PCF 文件头攒指数代码，
+   等于把同一件事再做一遍，两份映射一旦不一致就会出现「界面显示 A、预热的却是 B」，
+   A 点开照样等五秒——这比不预热更糟，因为它看起来像缓存失效。 */
+const IX_OF = (() => {
+  const m = Object.create(null);
+  for (const k in IDX_GROUPS) for (const c of IDX_GROUPS[k]) m[c] = k;
+  return m;
+})();
+
+/* 映射指纹：计划表当天只建一次，可映射自己会更新（新基金上市、改名、并组）。
+   不带指纹的话，早八点建的 plan 会一直用到收盘，中途补进来的映射等于没生效——
+   表现就是「界面已经并到一组、预热却还按老分组各留一只」，或者反过来。
+   指纹只算一次，1686 条拼起来的 FNV，开销可以忽略。 */
+const IX_SIG = (() => {
+  const s = Object.keys(IDX_GROUPS).sort()
+    .map((k) => k + ':' + IDX_GROUPS[k].join(',')).join('|');
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = ((h ^ s.charCodeAt(i)) * 16777619) >>> 0;
+  return h.toString(36);
+})();
+
+/* 计划表的配方版本：除了映射，过滤/分组规则改了也得重建。映射指纹盯不到代码
+   变更——今天改成按价格剔货币基金，指纹没动，旧表就会带着那 5 只跑一整天。
+   改这些规则时手动 +1。 */
+const PLAN_REV = 2;
+
+/** 预热分组键：映射里有就按指数分，没有的（新上市、货币/债券漏网）各算一组。
+ *  不退回简称猜——猜错了会把不同指数并成一个，代价是其中一只永远不预热。 */
+function groupKeyOf(code) {
+  const ix = IX_OF[code];
+  return ix ? 'i:' + ix : '#' + code;
+}
+
+/** 当天的预热顺序：每指数一只 → 成交额降序 → 按分片聚拢（片间按片内最大成交额排） */
+async function buildWarmPlan(day, env) {
+  const got = [];
+  const pages = Array.from({ length: 20 }, (_, i) => i + 1);
+  const parts = await mapLimit(pages, 4, async (pg) => {
+    const u = 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/'
+      + 'Market_Center.getHQNodeData?page=' + pg + '&num=100&sort=amount&asc=0'
+      + '&node=etf_hq_fund&symbol=&_s_r_a=page';
+    const r = await fetch(u, {
+      headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!r.ok) throw new Error('SINA HTTP ' + r.status);
+    const t = (await r.text()).trim();
+    if (!t || t === 'null' || t === '[]') return [];
+    return JSON.parse(t);
+  });
+  for (const arr of parts) {
+    for (const x of arr || []) {
+      const c = String(x.code || '').trim();
+      if (!/^\d{6}$/.test(c)) continue;
+      /* 债券 / 货币 ETF 的申购赎回清单里没有股票成分（只有现金替代和债券），
+         抓了也是白抓——实测成交额前十里有一半是这类，一轮二十只就废掉七八个
+         子请求。名字里带这些字的一律跳过；真要看它们的成分也没意义，
+         穿透算的是「哪只票在拉」，债券基金没有这个答案。
+
+         「自由现金流」「自由现金」是因子策略，名字里的「现金」不是现金管理，
+         被误伤过一次——界面上它们明明在，点开却要等五秒现场拉。 */
+      const nm = String(x.name || '');
+      if (/债|货币|短融|添益|日利|保证金|理财/.test(nm)) continue;
+      if (nm.indexOf('现金') >= 0 && !/自由现金|现金流/.test(nm)) continue;
+      /* 商品和境外指数也没有股票成分：黄金（518880 那批）、日经 / 东证 / 巴西、
+         豆粕、能源化工。实测 400 只成交额榜里这类有 21 只，每只预热要烧 1~3 个
+         子请求还必然失败，一轮二十只的预算直接被吃掉一小半。
+         注意别按「有色」筛：159980 有色ETF 是商品期货，但 159881 有色50 是股票
+         指数，同一个词两种品种，宁可留一只漏网的也不误伤。 */
+      if (/黄金|金ETF|上海金|日经|东证|巴西|豆粕|能源化工/.test(nm)) continue;
+      /* 场内货币 / 理财 ETF 兜底：价格恒在 100 元（面值 100，收益按日摊进净值），
+         而股票 ETF 最贵的也就十几块。名字过滤漏了 5 只——招商财富宝、鹏华添利、
+         华安日日鑫、招商快线、快钱汇添富，全都不带「货币」「理财」二字。它们的
+         PCF 只有现金替代和债券，抓一次必然白烧一两个子请求。补关键词是补不完的
+         （新货币基金起名几乎不用「货币」，用的是「快线」「添利」「财富宝」），
+         按价格一刀切反而稳。 */
+      if (+x.trade > 50) continue;
+      got.push({ c, a: +x.amount || 0, m: String(x.name || '') });
+    }
+  }
+  if (!got.length) throw new Error('取不到 ETF 列表');
+
+  /* 同指数只留成交额最大的一只。用 Map 边遍历边比，天然保留最大者，
+     顺便记下被并掉的只数，好在 /api/pcfwarm 里对账。 */
+  const byCore = new Map();
+  let exact = 0;      // 走指数映射分到组的只数（剩下的是映射里没有、各算一组的）
+  for (const x of got) {
+    const k = groupKeyOf(x.c);
+    if (k.charCodeAt(0) === 105) exact++;   // 'i:' 有指数映射、'#' 独立成组
+    const cur = byCore.get(k);
+    if (!cur || x.a > cur.a) byCore.set(k, x);
+  }
+  const leaders = [...byCore.values()];
+  const dropped = got.length - leaders.length;
+
+  /* 自选无条件进清单：用户天天看的那几十只，不该因为是「同指数里的非龙头」
+     而在盘中第一次点开时等一次现场拉。自选取不到不影响主流程。
+
+     撞指数时**自选顶掉代表**，不是代表顶掉自选：159919 和 510300 都跟沪深300，
+     穿透出来的成分是同一批股票，一份就够；留谁取决于谁更可能被点开。自选是用户
+     自己钉在那里的（每天第一眼看的就是它），代表只是当天成交额排第一的那只，
+     明天就可能换人。所以让自选占位，被顶掉的那只点开时走三级现场拉——它本来就是
+     「明天不一定在名单里」的角色。
+     一个组只让给第一个自选：同一指数自选了两只时，第二个计进 selfDup 并掉，
+     否则两只互相顶，最终留下谁取决于遍历顺序，那种不确定性最难查。 */
+  const amt = new Map(got.map((x) => [x.c, x.a]));
+  const keep = new Map(leaders.map((x) => [x.c, x]));
+  const grpTaken = new Map();          // 指数组 -> 占位的 code
+  const grpSelf = new Set();           // 该组的占位是否来自自选（自选之间不再互顶）
+  for (const x of leaders) grpTaken.set(groupKeyOf(x.c), x.c);
+  let selfAdd = 0;                     // 自选开了个新组（映射里没有它的指数）
+  let selfSwap = 0;                    // 自选顶掉了同组的代表
+  let selfDup = 0;                     // 同组已有自选，这只并掉
+  try {
+    if (env && env.WATCH) {
+      const raw = await env.WATCH.get(WATCH_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(arr)) {
+        for (const c of arr) {
+          const code = String(c);
+          if (!/^\d{6}$/.test(code) || keep.has(code)) continue;
+          const gk = groupKeyOf(code);
+          if (grpTaken.has(gk)) {
+            if (grpSelf.has(gk)) { selfDup++; continue; }
+            keep.delete(grpTaken.get(gk));
+            grpSelf.add(gk);
+            selfSwap++;
+          } else {
+            grpSelf.add(gk);
+            selfAdd++;
+          }
+          grpTaken.set(gk, code);
+          keep.set(code, { c: code, a: amt.get(code) || 0, m: '' });
+        }
+      }
+    }
+  } catch (e) { /* 自选读失败：这轮就只预热龙头 */ }
+
+  const picked = [...keep.values()];
+  const byShard = new Map();
+  for (const x of picked) {
+    const k = shardOf(x.c);
+    if (!byShard.has(k)) byShard.set(k, []);
+    byShard.get(k).push(x);
+  }
+  const groups = [...byShard.values()];
+  for (const g of groups) g.sort((a, b) => b.a - a.a);
+  groups.sort((a, b) => b[0].a - a[0].a);
+  const codes = [];
+  for (const g of groups) for (const x of g) codes.push(x.c);
+  /* 不变量：codes 里每个指数组最多出现一次（grpTaken 保证），所以
+     n === grp + selfAdd，自选被并掉的只数单独记在 selfDup 里。
+     之前是 n 比 grp 多 1、又查不出多的那只是谁——就是 159919 与 510300 撞组。 */
+  return { day, n: codes.length, codes, grp: byCore.size, dropped,
+           selfAdd, selfSwap, selfDup, all: got.length, exact, sig: IX_SIG + '.' + PLAN_REV };
+}
+
+/** 预热阶段抓一只：上交所重试 2 次，深交所只认今天的文件 */
+async function pcfForWarm(code) {
+  if (code.charAt(0) !== '5') return fetchPcfSzse(code, 2);
+  let last = null;
+  for (let a = 0; a < 3; a++) {
+    try { return await fetchPcfSse(code); } catch (e) {
+      last = e;
+      await new Promise((r) => setTimeout(r, 150 + a * 200));
+    }
+  }
+  throw last || new Error('PCF 失败');
+}
+
+/**
+ * 跑一轮预热。返回进度：{ day, i, n, got, wrote, done, wait }
+ * 设计成「一轮 = 若干完整分片」，所以每片只写一次，不做 read-modify-write。
+ */
+async function warmRound(env) {
+  if (!env || !env.WATCH) return { ok: false, error: '没有 KV 绑定，预热无从谈起' };
+  const day = cstDay();
+  // 今日写额度见顶就整轮别跑：跑了也写不进去，只会重复抓同一批、白烧上游请求
+  if (kvw.day === day && kvw.n >= KV_WRITE_CAP) return { ok: true, budget: true, day };
+
+  let plan = null;
+  try { plan = await env.WATCH.get(PCFP_KV + day, 'json'); } catch (e) { /* 重建 */ }
+  let built = false;
+  /* 映射当天有更新就重建：计划表是「哪个指数留哪只」的快照，快照比映射旧，
+     会出现同一指数里两只都被预热（新并入的那只还在按旧分组独立成组），
+     或者该留的没留。重建一次 = 20 页列表，一天至多几次。 */
+  if (!plan || !plan.codes || !plan.codes.length || plan.sig !== IX_SIG + '.' + PLAN_REV) {
+    plan = await buildWarmPlan(day, env);
+    built = true;
+    try {
+      await env.WATCH.put(PCFP_KV + day, JSON.stringify(plan), { expirationTtl: PCFS_TTL });
+    } catch (e) { /* 写不进就下一轮重建，代价是又拉一次列表 */ }
+  }
+
+  let st = null;
+  try { st = await env.WATCH.get(PCFW_KV + day, 'json'); } catch (e) { /* 从头开始 */ }
+  if (!st || typeof st.i !== 'number' || st.n !== plan.n) {
+    st = { i: 0, n: plan.n, ok: 0, fail: 0, t: 0, pday: '', probeAt: 0, refresh: 0 };
+  }
+
+  // 建计划这一轮不抓清单：20 页列表已经吃掉不少子请求，再抓二十几只容易撞上限
+  if (built) {
+    /* 重建了计划就得把游标归零：codes 内容换了，接着旧 i 往下抓会漏掉新进来的
+       那几只，而它们恰恰是这次重建的原因。 */
+    try {
+      await env.WATCH.put(PCFW_KV + day,
+        JSON.stringify({ i: 0, n: plan.n, ok: 0, fail: 0, t: 0, pday: '', probeAt: 0, refresh: 0 }),
+        { expirationTtl: PCFS_TTL });
+    } catch (e) { /* 写不进就等下一轮 st 的 n 判断兜住 */ }
+    return { ok: true, built: true, day, i: 0, n: plan.n, grp: plan.grp, dropped: plan.dropped, selfAdd: plan.selfAdd, selfSwap: plan.selfSwap, selfDup: plan.selfDup, all: plan.all, exact: plan.exact };
+  }
+
+  /* 清单日期探测：两个用途——还没开抓时判断要不要等，抓过之后判断要不要归零重抓。
+
+     上交所的成分接口不带日期、深交所的文件按日命名，所以"这份是不是今天的"只能
+     问 510300 的基本信息（TRADING_DAY）。8:35 开跑时它应该已经是今天；如果还是
+     昨天，说明交易所没换，先等（抓手一轮就白抓一轮）。抓过之后再探到日期变了，
+     说明遇上了延迟发布，把游标按回 0 重抓一遍，成交额大的先换成新组合；重抓是
+     原地覆盖分片，不会出现半张空表。
+
+     这个诊断接口自己会抽风（实测一半请求回 System Error），所以 5 分钟内只探一次，
+     结果连同 probeAt 一起存在状态里跨轮复用。 */
+  if (!st.probeAt || Date.now() - st.probeAt > 5 * 60e3) {
+    let tday = '';
+    for (let a = 0; a < 3; a++) {
+      try { tday = await pcfTradingDay(WARM_PROBE); } catch (e) { tday = ''; }
+      if (tday === day) break;
+      await new Promise((r) => setTimeout(r, 150 + a * 250));
+    }
+    st.probeAt = Date.now();
+    if (tday) {
+      if (!st.pday) st.pday = tday;
+      else if (tday !== st.pday) {
+        st.pday = tday;
+        if (st.i > 0) { st.i = 0; st.refresh = (st.refresh || 0) + 1; }
+      }
+    }
+
+    /* 一只都还没抓、又明确看到交易所还挂着上一交易日的清单：等，别抓。
+       8:30 是上交所公布的固定时点，9:05 还没等到就按昨天的来（交易所延迟属于
+       异常，这时候让盯市空手比用旧清单更糟）。 */
+    const cst = new Date(Date.now() + 8 * 3600e3);
+    const hm = cst.getUTCHours() * 100 + cst.getUTCMinutes();
+    if (st.i === 0 && st.pday && st.pday !== day && hm < 905) {
+      try { await env.WATCH.put(PCFW_KV + day, JSON.stringify(st), { expirationTtl: PCFS_TTL }); } catch (e) { /* 忽略 */ }
+      return { ok: true, wait: true, day, sse: st.pday, i: 0, n: plan.n, grp: plan.grp, dropped: plan.dropped, selfAdd: plan.selfAdd, selfSwap: plan.selfSwap, selfDup: plan.selfDup, exact: plan.exact };
+    }
+  }
+
+  if (st.i >= plan.n) {
+    /* 收工之后再每个 cron 都写一次进度，纯粹是白烧额度：一天 96 次写，只为记一句
+       「还是做完了」。只在第一次完成时落一个标记，之后读到的 st 自己就带 done。 */
+    if (!st.done) {
+      st.done = 1;
+      try { await env.WATCH.put(PCFW_KV + day, JSON.stringify(st), { expirationTtl: PCFS_TTL }); } catch (e) { /* 忽略 */ }
+    }
+    return { ok: true, done: true, day, i: st.i, n: st.n, pday: st.pday, refresh: st.refresh, grp: plan.grp, dropped: plan.dropped, selfAdd: plan.selfAdd, selfSwap: plan.selfSwap, selfDup: plan.selfDup, exact: plan.exact };
+  }
+
+  // 从游标开始，按整片累加到 WARM_PER_RUN 只以上（片不切，保证每片只写一次）
+  const from = st.i;
+  let to = from;
+  while (to < plan.n) {
+    const sh = shardOf(plan.codes[to]);
+    let end = to;
+    while (end + 1 < plan.n && shardOf(plan.codes[end + 1]) === sh) end++;
+    to = end + 1;
+    if (to - from >= WARM_PER_RUN) break;
+  }
+  const batch = plan.codes.slice(from, to);
+
+  const res = {};
+  let ok = 0, fail = 0;
+  await mapLimit(batch, 3, async (code) => {
+    try {
+      const p = await pcfForWarm(code);
+      if (p && p.items && p.items.length) { res[code] = p; ok++; } else fail++;
+    } catch (e) { fail++; }
+  });
+
+  const shards = {};
+  for (const code of Object.keys(res)) {
+    const k = shardOf(code);
+    (shards[k] = shards[k] || {})[code] = res[code];
+  }
+  let wrote = 0;
+  for (const k of Object.keys(shards)) {
+    if (!kvWriteAllowed('pcf-shard')) break;   // 额度见顶就停手，剩下的走现场拉
+    try {
+      await env.WATCH.put(PCFS_KV + day + '/' + k, JSON.stringify(shards[k]), { expirationTtl: PCFS_TTL });
+      wrote++;
+    } catch (e) { /* 单片写失败，下一轮不会补（游标已过），盘中退回现场拉 */ }
+  }
+
+  st = { ...st, i: to, n: plan.n, ok: st.ok + ok, fail: st.fail + fail, t: Date.now() };
+  try { await env.WATCH.put(PCFW_KV + day, JSON.stringify(st), { expirationTtl: PCFS_TTL }); } catch (e) { /* 忽略 */ }
+  return {
+    ok: true, day, i: st.i, n: st.n, got: ok, fail, wrote, done: st.i >= st.n,
+    pday: st.pday, refresh: st.refresh, grp: plan.grp, dropped: plan.dropped, selfAdd: plan.selfAdd, selfSwap: plan.selfSwap, selfDup: plan.selfDup, all: plan.all, exact: plan.exact,
+  };
+}
+
+/* ---------------------------------------------------------------- 涨速榜
+   一分钟点只有「价格 + 这一分钟的量」，没有涨速字段（东财的 f22 在这台机器
+   上 TLS 层就不通，见 README）。所以 3/5 分钟涨速只能自己从分时里回溯算。
+
+   两个口径上的坑，都是收盘数据一眼能看出来的：
+
+   1) 横轴不是等距的。11:30 之后直接跳 13:00，午后第一分钟回溯 3 格会落到
+      上午 11:28——那不是「3 分钟涨速」，是把午休的跳空算进来了。所以用
+      slot（9:30 起算的交易分钟序号，午休折叠）而不是数组下标来回溯。
+
+   2) 15:00 那一根不是一分钟。14:57–14:59 没有连续竞价数据，收盘集合竞价
+      的成交全部记在 15:00 名下，量常是平时一根的 4~10 倍。按 1 分钟算量比
+      会凭空多出 10 倍放量，所以它的权重记 4 分钟。 */
+function slotOf(t) {
+  const h = +t.slice(0, 2), m = +t.slice(3, 5);
+  const x = h * 60 + m;
+  return x <= 690 ? x - 570 : x - 780 + 120;
+}
+function weightOf(t) { return t === '15:00' ? 4 : 1; }
+
+/**
+ * 当日 09:30 至今的走势，降采样到最多 48 点，**每个点是以今开为基准的涨跌幅（%）**。
+ *
+ * 给前端画迷你线用——「+0.31%」这个数字看不出是一路缓涨还是最后两笔拉起来，
+ * 形状才看得出。原先只取最近 20 分钟，只能看到「刚才这一下」，上午冲高、午后
+ * 回落这种全天节奏全被截掉了；改成全天之后，「现在这个位置是从哪儿走过来的」
+ * 直接能从线的形状读出来。
+ *
+ * 为什么传百分比而不是价格：ETF 的价格最小变动单位是 0.001，512000 那种 0.48
+ * 元的低价品种，一整天在 0.483–0.486 之间走，只有三个台阶——画在 24 像素高的
+ * 框里就是一段阶梯，看不出形状。换成相对今开的百分比，同样的行情能落到 0.01%
+ * 的刻度上，而 0.62% 的振幅也就能画出六十多级。顺带还统一了纵向语义：中线永远
+ * 是今开，不用每行自己去猜基准价。
+ *
+ * 采样按点数均分，正好等于按交易分钟均分：分时数据本身就是一分钟一个点、
+ * 午休没有点，所以 11:30 到 13:00 之间不会凭空多出一段平线。
+ *
+ * 只传百分比不传量，40 只 × 48 点约 9KB（gzip 后三成）。
+ */
+function trailOf(pts) {
+  if (!pts.length) return [];
+  const base = pts[0][1];
+  if (!(base > 0)) return [];
+  const pct = (v) => +(((v / base) - 1) * 100).toFixed(2);
+  if (pts.length <= 48) return pts.map((x) => pct(x[1]));
+  const out = [];
+  for (let k = 0; k < 48; k++) out.push(pct(pts[Math.round((k * (pts.length - 1)) / 47)][1]));
+  return out;
+}
+
+/**
+ * @param {Array} pts [[时刻, 价, 均价, 量], ...]（已按时间升序）
+ * @param {number} wmin 回看窗口（分钟）
+ * @returns {{r:number, q:number, p:number, t:string, sp:number}|null}
+ *   r = 区间涨幅%，q = 量比（最近窗口的每分钟量 ÷ 此前 30 分钟的每分钟量），
+ *   sp = 实际跨度（分钟）。sp 明显大于 wmin 说明基准点被数据缺口推远了。
+ */
+function calcSpeed(pts, wmin) {
+  const n = pts.length;
+  if (n < 4) return null;
+  const last = pts[n - 1];
+  const sl = slotOf(last[0]);
+  let j = -1;
+  for (let k = n - 1; k >= 0; k--) {
+    if (slotOf(pts[k][0]) <= sl - wmin) { j = k; break; }
+  }
+  if (j < 0) return null;
+  /* 基准点落在上午、终点落在下午 = 这个窗口跨了午休。数值上算得出来（
+     11:27 → 13:00 的价差是真实的），但它不是「盘中 3 分钟拉起来」，而是
+     把 93 分钟的跳空塞进 3 分钟，还会顺带把午休后的第一波量算成十几倍
+     放量（实测 512880 在 13:00 那个点 q=14.9）。比少几行数据糟得多。
+
+     判据必须用原始时刻字符串、不能用 slot：11:30 和 13:00 的 slot 都是
+     120（午休折叠），只看 slot 的话 11:27 到 11:30 这段正常窗口会被一起误杀。
+
+     但也不能整段返回 null：那样 13:00 一过整个榜单会空掉三四分钟。折中办
+     法是退到午后第一根做基准（等于「午后开盘以来」的涨速），此时 sp 会
+     小于窗口，前端按 sp 标 ~ 说明窗口不足。13:00 这个点本身没有可比基准
+     （前一根是 11:30），只能空着。 */
+  const tj = pts[j][0], tl = last[0];
+  if (tj <= '11:30' && tl >= '13:00') {
+    j = n - 2;
+    if (j < 0 || pts[j][0] <= '11:30') return null;
+  }
+  const base = pts[j][1];
+  if (!(base > 0)) return null;
+  const r = (last[1] / base - 1) * 100;
+
+  let num = 0, numW = 0;
+  for (let k = j + 1; k < n; k++) { num += pts[k][3]; numW += weightOf(pts[k][0]); }
+  const floor = slotOf(pts[j][0]) - 30;
+  let den = 0, denW = 0;
+  for (let k = j; k >= 0; k--) {
+    if (slotOf(pts[k][0]) < floor) break;
+    den += pts[k][3]; denW += weightOf(pts[k][0]);
+  }
+  const q = (numW > 0 && denW > 0 && den > 0) ? (num / numW) / (den / denW) : 0;
+
+  return { r, q, p: last[1], t: last[0], sp: sl - slotOf(pts[j][0]) };
+}
+
+/** 稳定的字符串指纹：进缓存 key 用，避免把 40 个代码原样拼进 URL */
+function fpOf(s) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = (h * 0x01000193) >>> 0;
+  }
+  return h.toString(36) + '_' + s.length;
+}
+
+/**
+ * 一次算一批标的的 3/5 分钟涨速。
+ *
+ * 池子由前端挑好再传进来，不在服务端自己筛：服务端要筛就得先把全市场快照
+ * 解析一遍，629KB JSON 在免费版 10ms CPU 里根本放不下（现有 /api/all 用
+ * 字符串拼接绕开 JSON.parse 就是同一个原因）。前端手里本来就有这份快照。
+ *
+ * 代码数量硬上限 48：Cloudflare 免费计划每个请求最多 50 个子请求，
+ * 留 2 个余量给缓存读写和兜底。沙箱版不受这个限制，但不放宽——
+ * 一处代码两个运行时，口径必须一样。
+ */
+const SPEED_MAX = 48;
+async function serveSpeed(ctx, codes) {
+  const list = codes.slice(0, SPEED_MAX);
+  const stamp = fpOf(list.join(','));
+  const bucket = Math.floor(Date.now() / 30000);
+  /* v2：pv 从「价格数组」改成了「相对今开的百分比数组」，键里必须带上版本，
+     否则部署后最先点开的几个人会撞上 30 秒内的旧缓存，前端按百分比画价格，
+     整条线会飞出框外。 */
+  const key = new Request('https://etf-board.internal/speed/v2/' + stamp + '/' + bucket, { method: 'GET' });
+  const cache = await getCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return hit;
+    } catch (e) { /* 缓存读失败不影响主流程 */ }
+  }
+
+  const t0 = Date.now();
+  // 并发 16：实测 40 只并发 40 也就 64ms，但新浪对突发连接敏感（全量快照
+  // 20 页并发 20 会被限速），这里保守一档，换来的是不会抖。
+  const parts = await mapLimit(list, 16, async (c) => {
+    try {
+      const pts = await fetchMin(c);
+      const a = calcSpeed(pts, 3);
+      const b = calcSpeed(pts, 5);
+      if (!a) return null;
+      return { c, p: a.p, r3: +a.r.toFixed(3), r5: b ? +b.r.toFixed(3) : null,
+        q3: +a.q.toFixed(2), q5: b ? +b.q.toFixed(2) : null,
+        t: a.t, sp: a.sp, pv: trailOf(pts) };
+    } catch (e) { return null; }
+  });
+  const rows = parts.filter(Boolean);
+  const res = json({
+    ok: true, n: rows.length, ask: list.length,
+    ms: Date.now() - t0, rows,
+  }, 30);
+  if (cache && ctx && typeof ctx.waitUntil === 'function') {
+    try { ctx.waitUntil(cache.put(key, res.clone())); } catch (e) { /* 忽略 */ }
+  }
+  return res;
+}
+
+/* 盯市提醒的日线基线：250 日高低、MA20、布林、20 日均额，一只一组数字。
+   为什么不在页面里逐只拉 /api/hist：池子里 200 多只，一只是 28KB 二进制，
+   全拉一遍 6MB、200 多次请求——提醒是后台持续跑的，这个成本不能接受。
+   这里一份 15KB、一次请求，盘中 10 分钟缓存够用（基线一天只变一次）。 */
+async function serveEtfBase(env) {
+  if (!histSource(env)) {
+    return json({ ok: false, code: 'NO_SOURCE', error: '未配置历史数据源' });
+  }
+  try {
+    const a = await readAsset(env, 'etf_base.json');
+    if (!a) return json({ ok: false, code: 'NOT_FOUND', error: 'data 分支还没有 etf_base.json' });
+    const txt = await a.text();
+    return new Response(txt, {
+      headers: {
+        ...CORS,
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'public, max-age=600',
+      },
+    });
+  } catch (e) {
+    return json({ ok: false, code: 'FETCH_ERR', error: String(e.message || e) });
+  }
+}
+
+/**
+ * 指数估值分位：汇总表 + 单指数 PE 曲线
+ * =====================================
+ * 不带 code 时发汇总表（483 个指数，含「无 PE 口径」的那 159 个，约 110KB，
+ * 里面还带一张 ETF→指数的反查表，前端在弹窗里只有 ETF 代码）。
+ * 带 code 时发该指数的 PE 曲线，纯文本「交易日\tPE」一行一条，原样透传——
+ * 324 条曲线合起来 5MB，而用户一次只看一条，按需取才对。
+ *
+ * 曲线用 Cache-Control 6 小时：PE 一天只变一次，没必要每次回源。
+ * 汇总表给 30 分钟：它跟着每日流水线变，但也只在打开估值 tab 时请求一次。
+ */
+async function serveIdxPe(env, url) {
+  if (!histSource(env)) {
+    return json({ ok: false, code: 'NO_SOURCE', error: '未配置历史数据源' });
+  }
+  const code = (url.searchParams.get('code') || '').trim();
+  try {
+    if (code) {
+      if (!/^[0-9A-Za-z]{4,10}$/.test(code)) return json({ ok: false, error: 'code 格式不对' });
+      const a = await readAsset(env, 'idxpe/' + code + '.txt');
+      if (!a) return json({ ok: false, code: 'NOT_FOUND', error: '该指数没有 PE 曲线' });
+      return new Response(a.body, {
+        headers: {
+          ...CORS,
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'public, max-age=21600',
+        },
+      });
+    }
+    const a = await readAsset(env, 'idx_pe.json');
+    if (!a) return json({ ok: false, code: 'NOT_FOUND', error: 'data 分支还没有 idx_pe.json' });
+    const txt = await a.text();
+    return new Response(txt, {
+      headers: {
+        ...CORS,
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'public, max-age=1800',
+      },
+    });
+  } catch (e) {
+    return json({ ok: false, code: 'FETCH_ERR', error: String(e.message || e) });
+  }
+}
+
+async function serveResearch(env) {
+  if (!histSource(env)) {
+    return json({ ok: false, code: 'NO_SOURCE', error: '未配置历史数据源' });
+  }
+  try {
+    const a = await readAsset(env, 'research.json');
+    if (!a) return json({ ok: false, code: 'NOT_FOUND', error: 'data 分支还没有 research.json' });
+    const txt = await a.text();
+    return new Response(txt, {
+      headers: {
+        ...CORS,
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'public, max-age=1800',
+      },
+    });
+  } catch (e) {
+    return json({ ok: false, code: 'FETCH_ERR', error: String(e.message || e) });
+  }
+}
+
+// ---------------------------------------------------------------- 部署自检
+/**
+ * 部署完第一件事就是访问 /api/status：它把「R2 绑没绑、KV 绑没绑、
+ * 历史数据是哪天的」一次说清，省得去翻日志猜。
+ */
+/* 构建指纹：部署流水线拿它证明线上跑的就是这次构建。
+ *
+ * 两条来源，因为线上那份代码不是 dist/worker.js：
+ *   INLINE_BUILD  部署前由 CI 直接 sed 进源码（也由 build.mjs 换成「时间 + sha」
+ *                 给粘贴部署用）。写进代码里的东西，Dashboard 上的旧变量盖不住。
+ *   env.BUILD     部署命令 `--var BUILD:<sha>` 注进来，给不经过 CI 的部署兜底。
+ *
+ * 为什么改成代码优先：2026-11-20 那次 `--var BUILD:a75a339` 命令行确认收到了
+ * （wrangler 打印 `- BUILD: "(hidden)"`），版本也挂到 100% 了，但 /api/status
+ * 返回的还是上一版的 sha。同名的 var 在 Cloudflare 上被更早设置过之后就再也
+ * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
+ * 把 sha 写进源码，让它是「代码」而不是「配置」。
+ */
+const INLINE_BUILD = '2026-12-03T08:56:46Z 84f1a457-dirty';
+function buildOf(env) {
+  if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
+  const v = env && env.BUILD;
+  return (v && String(v)) || INLINE_BUILD;
+}
+
+async function serveStatus(env) {
+  const src = histSource(env);
+  const out = {
+    ok: true,
+    build: buildOf(env),
+    bindings: { r2: src === 'r2', kv: !!(env && env.WATCH), gh: src === 'gh' },
+    hist: null,
+    watch_n: null,
+    quote: null,
+  };
+  if (src) {
+    try {
+      const m = await readAsset(env, 'manifest.json');
+      if (m) {
+        const j = JSON.parse(await m.text());
+        out.hist = {
+          source: src,
+          last_trade_date: j.last_trade_date,
+          codes: j.codes,
+          format: j.hist && j.hist.format,
+          cols: j.hist && j.hist.cols ? j.hist.cols.length : null,
+          bytes: j.hist && j.hist.bytes,
+        };
+      } else {
+        out.hist = {
+          error: src === 'r2'
+            ? 'R2 里没有 manifest.json，Actions 还没跑过？'
+            : 'data 分支里没有 manifest.json，Actions 还没跑过？',
+        };
+      }
+    } catch (e) {
+      out.hist = { error: String(e.message || e) };
+    }
+  }
+  if (env && env.WATCH) {
+    try {
+      const v = await env.WATCH.get(WATCH_KEY, 'json');
+      out.watch_n = Array.isArray(v) ? v.length : 0;
+    } catch (e) { out.watch_n = -1; }
+  }
+  return json(out);
+}
+
+// ---------------------------------------------------------------- 访问门禁
+// 为什么做在 Worker 里而不是 Cloudflare Access：
+// Access 只能挂在「自定义域名 / 路由」上，对 *.workers.dev 这个默认域名
+// 一律不生效——也就是说开了 Access 也照样谁都能打开 workers.dev 地址。
+// 想用 Access 就得先有域名并绑上去。没有域名时，唯一可靠的做法是自己守住门口。
+//
+// 机制：口令存 env.ACCESS_PASS（wrangler secret / Dashboard 变量），
+// 绝不写进代码——仓库是 public 的，写进去等于没锁。
+// 校验通过后种一个 HttpOnly Cookie，值是 HMAC(口令)，无法伪造；
+// 服务端不存会话，所以不需要 KV，也不必担心重启丢失。
+// 没登录的人拿不到 HTML，也拿不到任何 /api/* 数据。
+
+const CK = 'etfb';
+const CK_SALT = 'etf-board::gate::v1';
+const CK_AGE = 60 * 60 * 24 * 365;
+
+const TEE = new TextEncoder();
+
+function b64url(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let s = '';
+  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// Cookie 值由口令单向推导：口令换了，所有人的旧 Cookie 立刻失效。
+async function gateToken(pass) {
+  const key = await crypto.subtle.importKey(
+    'raw', TEE.encode(pass), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, TEE.encode(CK_SALT));
+  return b64url(sig).slice(0, 43);
+}
+
+// 定长比较，避免按字符提前返回造成的时序侧信道
+function safeEq(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+
+function readCookie(header, name) {
+  if (!header) return '';
+  for (const raw of header.split(';')) {
+    const s = raw.trim();
+    const i = s.indexOf('=');
+    if (i > 0 && s.slice(0, i) === name) return s.slice(i + 1);
+  }
+  return '';
+}
+
+// 只接受站内相对路径，挡住 /__auth?next=https://evil.com 这类开放重定向
+function safeNext(n) {
+  if (!n || typeof n !== 'string' || n[0] !== '/' || n[1] === '/') return '/';
+  if (n.startsWith('/__')) return '/';
+  return n.slice(0, 200);
+}
+
+// 单 isolate 内的失败计数：挡脚本爆破，够用且零成本。
+// isolate 之间不共享，但爆破请求会落到多个 isolate 上，同样会被各拦一道。
+const _fail = new Map();
+const FAIL_MAX = 6;
+const FAIL_WIN = 10 * 60 * 1000;
+const FAIL_LOCK = 10 * 60 * 1000;
+
+function ipOf(request) {
+  // Cloudflare 一定带 CF-Connecting-IP；沙箱/容器版走反向代理，只有 X-Forwarded-For。
+  // 少了这个兜底，Node 下所有请求都会算成同一个 'anon'，失败锁定会互相牵连。
+  return request.headers.get('CF-Connecting-IP')
+    || (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim()
+    || 'anon';
+}
+
+function gateLocked(ip) {
+  const rec = _fail.get(ip);
+  if (!rec) return 0;
+  const now = Date.now();
+  if (rec.until && rec.until > now) return Math.ceil((rec.until - now) / 1000);
+  if (now - rec.t > FAIL_WIN) { _fail.delete(ip); return 0; }
+  return 0;
+}
+
+function gateFail(ip) {
+  if (_fail.size > 5000) _fail.clear();
+  const now = Date.now();
+  const rec = _fail.get(ip) || { n: 0, t: now, until: 0 };
+  if (now - rec.t > FAIL_WIN) { rec.n = 0; rec.t = now; }
+  rec.n++;
+  if (rec.n >= FAIL_MAX) { rec.until = now + FAIL_LOCK; rec.n = 0; }
+  _fail.set(ip, rec);
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
+}
+
+function gatePage(next, err) {
+  const e = err === 'bad' ? '口令不对，再试一次' : err === 'lock' ? '尝试次数过多，请 10 分钟后再来' : '';
+  return `<!doctype html><html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive">
+<meta name="color-scheme" content="dark">
+<title>需要口令</title>
+<style>
+:root{--bg:#0f1115;--bg2:#161a21;--line:#262c37;--txt:#e6e9ef;--txt2:#9aa4b2;--txt3:#5f6b7d;--acc:#3b82f6}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:radial-gradient(1000px 600px at 50% -10%,#182030 0%,var(--bg) 55%);
+color:var(--txt);display:flex;align-items:center;justify-content:center;padding:20px;
+font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+-webkit-font-smoothing:antialiased}
+.box{width:100%;max-width:340px;background:var(--bg2);border:1px solid var(--line);
+border-radius:14px;padding:28px 24px 22px;box-shadow:0 20px 50px -20px #000}
+.brand{font-size:15px;font-weight:600;letter-spacing:.5px;margin-bottom:6px}
+.brand i{font-style:normal;color:var(--acc)}
+.sub{color:var(--txt2);font-size:12.5px;margin-bottom:20px}
+input{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;
+padding:11px 13px;color:var(--txt);font-size:14px;outline:none;transition:.15s}
+input:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgb(59 130 246 / 15%)}
+button{width:100%;margin-top:12px;background:var(--acc);border:0;border-radius:8px;
+padding:11px;color:#fff;font-size:13.5px;font-weight:500;cursor:pointer;transition:.15s}
+button:hover{background:#2f74e0}
+button:active{transform:translateY(1px)}
+.err{color:#f87171;font-size:12px;margin-top:10px;min-height:16px}
+.tip{color:var(--txt3);font-size:11px;margin-top:14px;line-height:1.5}
+</style></head><body>
+<form class="box" method="POST" action="/__auth">
+  <div class="brand">ETF<i> · BOARD</i></div>
+  <div class="sub">私有面板，请输入访问口令</div>
+  <input name="p" type="password" autocomplete="current-password" placeholder="访问口令"
+         autofocus required ${err === 'lock' ? 'disabled' : ''}>
+  <input type="hidden" name="next" value="${esc(next)}">
+  <button type="submit" ${err === 'lock' ? 'disabled' : ''}>进入</button>
+  <div class="err">${esc(e)}</div>
+  <div class="tip">通过后这台浏览器会记住一年，不必每次输入。</div>
+</form></body></html>`;
+}
+
+// 口令没配置时既不能放行（等于没锁），也不能只丢一个 500（用户不知道该干嘛）。
+// 给一张说明页：不泄露任何行情数据，只告诉你下一步怎么做。
+const NO_PASS_PAGE = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>未配置口令</title>
+<style>body{background:#0f1115;color:#e6e9ef;font:14px/1.8 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+display:flex;align-items:center;justify-content:center;height:100vh;margin:0;padding:24px}
+.b{max-width:460px;background:#161a21;border:1px solid #262c37;border-radius:12px;padding:26px 26px 20px}
+h1{font-size:15px;margin:0 0 10px}p{color:#9aa4b2;font-size:13px;margin:0 0 10px}
+code{background:#0f1115;border:1px solid #262c37;border-radius:5px;padding:2px 6px;color:#7dd3fc;font-size:12.5px}
+</style></head><body><div class="b">
+<h1>站点已上锁，但还没设口令</h1>
+<p>为防止公开访问，Worker 在没有 <code>ACCESS_PASS</code> 时会拒绝一切请求——包括你自己。</p>
+<p>去 Cloudflare Dashboard → Workers → <b>etf-board</b> → Settings → Variables，
+新增变量 <code>ACCESS_PASS</code>，值填一串只有你知道的口令，保存后再刷新本页。</p>
+<p>命令行等价操作：<code>npx wrangler secret put ACCESS_PASS</code></p>
+</div></body></html>`;
+
+const htmlNoStore = {
+  'Content-Type': 'text/html; charset=utf-8',
+  'Cache-Control': 'no-store, must-revalidate',
+  'X-Robots-Tag': 'noindex, nofollow, noarchive',
+};
+
+async function gateCheck(request, env, url) {
+  const p = url.pathname;
+
+  // 静态噪音直接吞掉，不必过门禁
+  if (p === '/favicon.ico' || p === '/robots.txt') {
+    return new Response(null, { status: 204, headers: { 'X-Robots-Tag': 'noindex' } });
+  }
+
+  const pass = (env && env.ACCESS_PASS) || '';
+
+  // 退出登录：清 Cookie 回门口
+  if (p === '/__out') {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: '/',
+        'Set-Cookie': `${CK}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,
+      },
+    });
+  }
+
+  if (p === '/__auth') {
+    if (!pass) return new Response(NO_PASS_PAGE, { status: 503, headers: htmlNoStore });
+    const ip = ipOf(request);
+    const left = gateLocked(ip);
+    if (left) return new Response(gatePage('/', 'lock'), { status: 429, headers: htmlNoStore });
+
+    let form;
+    try {
+      form = new URLSearchParams(await request.text());
+    } catch (e) {
+      form = new URLSearchParams();
+    }
+    const next = safeNext(form.get('next') || '/');
+
+    if (safeEq(form.get('p') || '', pass)) {
+      _fail.delete(ip);
+      const tok = await gateToken(pass);
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: next,
+          'Set-Cookie': `${CK}=${tok}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${CK_AGE}`,
+        },
+      });
+    }
+    gateFail(ip);
+    // 失败故意慢半拍，把撞库速度压下来（sleep 只耗墙钟，不耗 10ms CPU 预算）
+    await new Promise((r) => setTimeout(r, 600));
+    return new Response(gatePage(next, 'bad'), { status: 401, headers: htmlNoStore });
+  }
+
+  if (!pass) {
+    const h = { ...CORS, 'Cache-Control': 'no-store' };
+    return p.startsWith('/api/')
+      ? new Response(JSON.stringify({ ok: false, error: 'access_pass_not_configured' }), { status: 503, headers: h })
+      : new Response(NO_PASS_PAGE, { status: 503, headers: htmlNoStore });
+  }
+
+  const ck = readCookie(request.headers.get('Cookie') || '', CK);
+  if (ck && safeEq(ck, await gateToken(pass))) return null;   // 放行
+
+  // 未登录：接口给 JSON，页面给登录框
+  if (p.startsWith('/api/')) {
+    const h = { ...CORS, 'Cache-Control': 'no-store' };
+    // 状态探针留一个不含数据的存活回执，方便外部监控判断「服务活着但在锁着」。
+    // 顺带带上 build：部署流水线没口令，只能走这条路确认线上是不是刚推的那版；
+    // 它只是「构建时间 + commit」，不含任何行情或用户数据。
+    if (p === '/api/status') {
+      return new Response(JSON.stringify({ ok: true, locked: true, build: buildOf(env) }), { status: 200, headers: h });
+    }
+    return new Response(JSON.stringify({ ok: false, error: 'unauthorized', locked: true }),
+      { status: 401, headers: h });
+  }
+  return new Response(gatePage(url.pathname + url.search, ''), { status: 401, headers: htmlNoStore });
+}
+
+// ---------------------------------------------------------------- 期指探针
+/**
+ * 中金所只吃 http 明文（https 实测无响应），而 Worker 跑在 Cloudflare 出口上。
+ * 沙箱里 curl 得通，不代表线上 Worker 也得通——这两件事之间隔着一层出口策略。
+ * 所以先只上这一个端点：逐个打一遍，把状态码 / 耗时 / 字节数 / 首行原样吐出来。
+ * 它通了，后面的解析和计算才值得写；它不通，整个实时链路降级成「收盘日档」。
+ *
+ * 只给人工排障用，不做缓存（每次都是真打上游），也不进前端。
+ */
+const CFFEX_QUOTE = ['IF', 'IC', 'IH', 'IM', 'IO', 'MO', 'HO'];
+
+function shDate(offsetDay = 0) {
+  // 北京时间；cffex 的日行情目录用 YYYYMM/DD 两级
+  const t = new Date(Date.now() + 8 * 3600e3 + offsetDay * 86400e3);
+  return t.toISOString().slice(0, 10).replace(/-/g, '');
+}
+
+async function probeOne(name, u) {
+  const t0 = Date.now();
+  try {
+    const r = await fetch(u, {
+      headers: { 'User-Agent': UA, Referer: 'http://www.cffex.com.cn/' },
+      signal: AbortSignal.timeout(6000),
+    });
+    // 只解前 400 字节：日行情 index.xml 有 500 多 KB，为了看一行字把整份
+    // 文本 decode 一遍不值，先量字节数再切一小片解码
+    const ab = await r.arrayBuffer();
+    const head = new TextDecoder('utf-8').decode(ab.slice(0, 400)).replace(/\s+/g, ' ').trim();
+    return { n: name, u, s: r.status, ms: Date.now() - t0, bytes: ab.byteLength, head };
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    return { n: name, u, s: 0, ms: Date.now() - t0, bytes: 0, err: msg.slice(0, 120) };
+  }
+}
+
+async function serveFutProbe(url) {
+  // ?d=20261109 指定日行情日期；缺省用今天（非交易日会 404，属正常，看 quote_*.txt 就行）
+  const d = (url.searchParams.get('d') || shDate()).replace(/\D/g, '');
+  if (!/^\d{8}$/.test(d)) return json({ ok: false, error: 'd 需为 YYYYMMDD' });
+  const ymd = d.slice(0, 6) + '/' + d.slice(6, 8);
+
+  const jobs = CFFEX_QUOTE.map((p) => [p, 'http://www.cffex.com.cn/quote_' + p + '.txt']);
+  jobs.push(['daily', 'http://www.cffex.com.cn/sj/hqsj/rtj/' + ymd + '/index.xml']);
+  jobs.push(['ccpm_IF', 'http://www.cffex.com.cn/sj/ccpm/' + ymd + '/IF.xml']);
+  jobs.push(['https_IF', 'https://www.cffex.com.cn/quote_IF.txt']);           // 顺带确认 https 是否真的不通
+  jobs.push(['spot', 'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2'
+    + '&secids=1.000300,1.000905,1.000016,1.000852&fields=f2,f3,f12,f14']);  // 对照组：已知能通的源
+
+  const list = await Promise.all(jobs.map(([n, u]) => probeOne(n, u)));
+  const ok = list.filter((x) => x.s === 200 && x.bytes > 0).length;
+  return json({
+    ok: true, d, at: Date.now(), pass: ok, total: list.length,
+    // 首行是不是 CSV 表头，肉眼一看就知道有没有被运营商的拦截页替换掉
+    hint: ok >= 9 ? 'cffex 可达，实时链路成立' : 'cffex 有源不可达，实时链路需降级',
+    list,
+  });
+}
+
+// ---------------------------------------------------------------- 股指期货 / 期权
+/**
+ * 口径（写死在这里，前端只负责显示，不重算）：
+ *   basis = F − S            点数，负数=贴水
+ *   bp    = basis / S × 100   %
+ *   ann   = bp × 365 / dte    自然日；dte < 3 不给，不然只剩一天时年化能到几千 %
+ * F 用实时 lastprice，S 用东财现货指数。两个源不同、报价时点也差几十毫秒，
+ * 所以基差天然带 ±0.02% 的噪音——判断贴水深浅时别把这个当信号。
+ *
+ * 期权合成期货 syn = K + C − P（忽略利率，一个月内误差 <0.1%）：
+ * 取 ATM 附近 |K/S−1| ≤ 3% 的最多 5 档、至少 3 档，取中位数。
+ * 用中位数不是均值：某一条腿挂单稀薄时报个离谱价，均值会被它拽跑。
+ */
+const FUT_PRODS = ['IF', 'IC', 'IH', 'IM'];
+const OPT_PRODS = ['IO', 'MO', 'HO'];
+const FUT_SPOT_ID = '1.000300,1.000905,1.000016,1.000852';
+const FUT_SPOT_NAME = { '000300': '沪深300', '000905': '中证500', '000016': '上证50', '000852': '中证1000' };
+const FUT_MAP = { IF: '000300', IH: '000016', IC: '000905', IM: '000852' };
+const OPT_MAP = { IO: 'IF', HO: 'IH', MO: 'IM' };     // 期权品种 → 同标的期货品种
+const FUT_TTL = 55;
+let FUT_L1 = { ts: 0, body: null };
+
+/** 中金所股指期货/期权都在「到期月第三个周五」交割。遇到法定假日交易所会顺延，
+ *  这里不查节假日表——它只用来算剩余天数和年化，差一天对 bp 的影响在 1/11 以内，
+ *  真要紧的是别把「剩 1 天」当成「剩 30 天」，那一步差不了。 */
+function thirdFriday(ym) {
+  const y = 2000 + parseInt(ym.slice(0, 2), 10);
+  const m = parseInt(ym.slice(2, 4), 10);
+  const wd = new Date(Date.UTC(y, m - 1, 1)).getUTCDay();   // 0=周日
+  const day = 1 + ((5 - wd + 7) % 7) + 14;
+  return Date.UTC(y, m - 1, day);
+}
+
+function shTodayStr() {
+  const s = shDate();
+  return s.slice(0, 4) + '-' + s.slice(4, 6) + '-' + s.slice(6, 8);
+}
+
+/** 实时 quote 文件里那份数据到底是哪个交易日的。
+ *
+ *  CFFEX 的 quote_*.txt 不带时间戳，收盘后就一直停着：09:15 开盘前、整个周末，
+ *  文件里还是上一交易日的收盘值。这时候如果把 td 当成今天，卡片会写
+ *  「收盘 11-10」而数字其实是 11-09 的——每天早八点和周末都会错一天。
+ *  既然能确定「此刻不可能有新数据」，就直接用日档的交易日当 td；
+ *  没有日档就退回今天（宁可不显示日期，也不要假装知道）。
+ */
+function futDataDate(last) {
+  const today = shTodayStr();
+  if (!last || !last.td || last.td >= today) return today;
+  const d = new Date(Date.now() + 8 * 3600e3);
+  const wd = d.getUTCDay();
+  const preOpen = d.getUTCHours() * 60 + d.getUTCMinutes() < 9 * 60 + 15;
+  if (preOpen || wd === 0 || wd === 6) return last.td;
+  return today;
+}
+
+function dteOf(ym) {
+  const t = shDate();
+  const today = Date.UTC(+t.slice(0, 4), +t.slice(4, 6) - 1, +t.slice(6, 8));
+  return Math.round((thirdFriday(ym) - today) / 86400e3);
+}
+
+function expOf(ym) {
+  const d = new Date(thirdFriday(ym));
+  return d.toISOString().slice(0, 10);
+}
+
+/** 中金所实时文件：http 明文、没有 key、每 3 秒刷一次。单文件 400B~16KB。
+ *  不重试：它偶尔会限流，重试反而把一个 700ms 的失败拖成 1.5 秒。 */
+/** 中金所只有 http 明文源。超时给到 8 秒、失败重试一次：从 Cloudflare 出口
+ *  打国内 http 站点时快时慢，4.5 秒卡掉一个 quote 文件就是整个品种消失
+ *  （2026-11-10 线上就出现 16 个合约只剩 12 个，缺的正是某一个品种）。 */
+async function fetchCffex(path) {
+  const u = 'http://www.cffex.com.cn/' + path;
+  let lastErr = null;
+  for (let k = 0; k < 2; k++) {
+    try {
+      const r = await fetch(u, {
+        headers: { 'User-Agent': UA, Referer: 'http://www.cffex.com.cn/' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return await r.text();
+    } catch (e) {
+      lastErr = e;
+      if (k === 0) await new Promise((res) => setTimeout(res, 700));
+    }
+  }
+  throw lastErr;
+}
+
+/* 中金所那七个 quote_*.txt 有个脾气：**并发打就挂**。
+   2026-11-12 实测，futprobe 串行跑 IO/MO/HO 全 200（各 55~62ms），
+   而 serveFut 里 4 个期货 + 3 个期权一起 Promise.all 发出去，三个期权全超时，
+   页面就只剩「期权链没读到」。所以在这里排一条队：一次只发一个，间隔 90ms。
+   七个文件串起来约 1 秒，相对 55 秒的缓存不算什么。 */
+let _cffexChain = Promise.resolve();
+function fetchCffexQueued(path) {
+  const run = () => fetchCffex(path);
+  const p = _cffexChain.then(run, run);
+  _cffexChain = p.catch(() => {}).then(() => new Promise((r) => setTimeout(r, 90)));
+  return p;
+}
+
+/** 新浪股指期货报价：秒级快照，一次请求拿全部合约。
+ *
+ *  为什么要它当地主源：中金所的 quote_*.txt 是分钟级才刷一次的。
+ *  2026-11-10 盘中实测 —— 14:35:40 之后四个品种的 Last-Modified 一起停住，
+ *  到 14:39 都没再动；而同一时刻新浪的 IF2611 已经走到 4055.60、成交量比
+ *  中金所文件里的多 1000 多手。期货价停着、现货价（东财）一直在动，两者相减
+ *  出来的基差率就会「自己漂」——看着像贴水在修复，其实只是沪深 300 在走，
+ *  期货那半截根本没跟上。Δ基差率要能读，这一头必须是秒级的。
+ *
+ *  字段（nf_ 前缀，GBK 编码，但我们只用 ASCII 数字）按 0 基取：
+ *    3 最新价 · 4 成交量 · 6 持仓量 · 13 昨收盘 · 14 昨结算
+ *  涨跌基准取昨结算，和中金所 CSV 里 updown 的口径一致，换源前后「涨跌」
+ *  这一列可直接对比。校验办法：涨停价 ÷ 1.1 = 昨结算
+ *  （IF2612 4432.6 / 1.1 = 4029.8，正好是 a[14]；a[13] 的 4023.6 是昨收盘）。
+ *
+ *  持仓量同为中金所原值（双边合计），所以四象限的阈值不用改。
+ */
+async function fetchSinaFut(codes) {
+  if (!codes || !codes.length) return {};
+  const r = await fetch('https://hq.sinajs.cn/list=' + codes.map((x) => 'nf_' + x).join(','), {
+    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!r.ok) throw new Error('sina HTTP ' + r.status);
+  const text = new TextDecoder('gbk').decode(await r.arrayBuffer());
+  const out = {};
+  const re = /var hq_str_nf_([A-Z]{2}\d{4})="([^"]*)"/g;
+  let m;
+  while ((m = re.exec(text))) {
+    const a = m[2].split(',');
+    if (a.length < 16) continue;                      // 空串 = 该合约没在交易
+    const px = +a[3];
+    if (!(px > 0)) continue;
+    const pc = +a[14];                                // 昨结算
+    out[m[1]] = {
+      px,
+      chg: pc > 0 ? +((px - pc) / pc * 100).toFixed(2) : 0,
+      vol: +a[4] || 0,
+      oi: +a[6] || 0,
+      t: a[37] || '',                                 // 报价时间 HH:MM:SS
+    };
+  }
+  return out;
+}
+
+/** 东财 ulist.np 批量报价。主域偶发 502（2026-11-10 线上撞了两次，一次把指数
+ *  现货整批打空、期指四张表的基差全成 null），所以主域/延迟子域各试两次再放弃。 */
+async function emUlist(secids, fields, toMs) {
+  const qs = secids.join(',');
+  const ms = toMs || 8000;
+  const hosts = ['push2.eastmoney.com', 'push2delay.eastmoney.com'];
+  let lastErr = null;
+  for (const h of hosts) {
+    const u = 'https://' + h + '/api/qt/ulist.np/get?fltt=2&invt=2&secids=' + qs
+      + '&fields=' + fields;
+    for (let k = 0; k < 2; k++) {
+      try {
+        const r = await fetch(u, {
+          headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+          signal: AbortSignal.timeout(ms),
+        });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const j = await r.json();
+        const diff = (j && j.data && j.data.diff) || [];
+        const arr = Array.isArray(diff) ? diff : Object.values(diff);
+        if (arr.length) return arr;
+        throw new Error('空数据');
+      } catch (e) {
+        lastErr = e;
+        if (k === 0) await new Promise((res) => setTimeout(res, 350));
+      }
+    }
+  }
+  throw new Error(String((lastErr && lastErr.message) || lastErr) + '（两个域名都试过）');
+}
+
+/** 四个现货指数（沪深300/中证500/上证50/中证1000）。
+ *
+ *  东财 ulist 作主源，但它对同一出口的短时连打会整批断连（实测两个域名都
+ *  fetch failed，重试无效）。基差是「期货 − 现货」，现货整批缺失就等于四张
+ *  期指表的基差、基差率、年化同时变 null，而期货价照常显示——看着像算不出来。
+ *  所以换厂商兜两级：腾讯 qt.gtimg 与新浪 s_ 简版，两者都不依赖东财。
+ *  涨跌幅一律「现价 ÷ 昨收」自算，不赌上游字段下标。 */
+async function fetchSpotIdx() {
+  const out = {};
+  const take = (code, p, chg) => {
+    if (code && p > 0 && !out[code]) out[code] = { p, chg: +(+chg || 0).toFixed(2) };
+  };
+
+  /* 东财这一档只给 2.8 秒总预算：它内部是「两域名 × 两次重试」，遇 502 挂起时
+     全跑完要十几秒，而备源才是能出数的那一档。超时就走腾讯，不等它。 */
+  try {
+    const emP = emUlist(FUT_SPOT_ID.split(','), 'f2,f3,f12,f14', 2200).catch(() => null);
+    const arr = await Promise.race([
+      emP,
+      new Promise((res) => setTimeout(() => res(null), 2800)),
+    ]);
+    if (arr) for (const x of arr) take(String(x.f12 || ''), +x.f2, +x.f3);
+  } catch (e) { /* 换厂商 */ }
+  if (Object.keys(out).length >= 4) return out;
+
+  const codes = FUT_SPOT_ID.split(',').map((s) => s.split('.')[1]).filter(Boolean);
+
+  // 腾讯：88 字段版本，f[3] 现价、f[4] 昨收
+  try {
+    const r = await fetch('https://qt.gtimg.cn/q=' + codes.map((c) => 'sh' + c).join(','), {
+      headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (r.ok) {
+      const txt = new TextDecoder('gbk').decode(await r.arrayBuffer());
+      for (const line of txt.split('\n')) {
+        const m = /v_sh(\d{6})="([^"]*)"/.exec(line.trim());
+        if (!m) continue;
+        const f = m[2].split('~');
+        const p = +f[3], pc = +f[4];
+        if (p > 0 && pc > 0) take(m[1], p, (p / pc - 1) * 100);
+      }
+    }
+  } catch (e) { /* 再换新浪 */ }
+  if (Object.keys(out).length >= 4) return out;
+
+  // 新浪简版：名称,现价,涨跌额,涨跌幅,成交量,成交额
+  try {
+    const r = await fetch('https://hq.sinajs.cn/list=' + codes.map((c) => 's_sh' + c).join(','), {
+      headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (r.ok) {
+      const txt = new TextDecoder('gbk').decode(await r.arrayBuffer());
+      for (const line of txt.split('\n')) {
+        const m = /hq_str_s_sh(\d{6})="([^"]*)"/.exec(line.trim());
+        if (!m) continue;
+        const a = m[2].split(',');
+        if (a.length < 4) continue;
+        take(m[1], +a[1], +a[3]);
+      }
+    }
+  } catch (e) { /* 三档都挂，交给调用方退日档 */ }
+
+  return out;
+}
+
+function parseFutCsv(txt, prod) {
+  const out = [];
+  const lines = String(txt).split('\n');
+  for (let i = 1; i < lines.length; i++) {
+    const s = lines[i].trim();
+    if (!s || s.slice(0, 2) !== prod) continue;
+    const a = s.split(',');
+    if (a[0].slice(0, 2) !== prod) continue;
+    const px = +a[4];
+    if (!(px > 0)) continue;
+    const ud = +a[5] || 0;
+    const pc = px - ud;
+    out.push({
+      c: a[0], ym: a[0].slice(2, 6), px,
+      chg: pc > 0 ? +(ud / pc * 100).toFixed(2) : 0,
+      vol: +a[10] || 0, oi: +a[11] || 0,
+    });
+  }
+  return out;
+}
+
+function parseOptCsv(txt, prod) {
+  const out = [];
+  const lines = String(txt).split('\n');
+  for (let i = 1; i < lines.length; i++) {
+    const s = lines[i].trim();
+    if (!s || s.slice(0, 2) !== prod) continue;
+    const a = s.split(',');
+    const m = a[0].match(/^[A-Z]+(\d{4})-([CP])-(\d+(?:\.\d+)?)$/);
+    if (!m) continue;
+    let px = +a[3];
+    // 深度虚值那几条尾巴常年没成交，lastprice 是 0；用买卖中间价补，
+    // 不然整档被丢掉，ATM 窗口就少一档
+    if (!(px > 0)) {
+      const b = +a[5], sp = +a[7];
+      if (b > 0 && sp > 0) px = (b + sp) / 2;
+    }
+    if (!(px > 0)) continue;
+    out.push({ ym: m[1], cp: m[2], k: +m[3], px, vol: +a[2] || 0, oi: +a[1] || 0 });
+  }
+  return out;
+}
+
+function median(arr) {
+  const s = arr.slice().sort((a, b) => a - b);
+  const n = s.length;
+  if (!n) return null;
+  return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
+}
+
+/** ATM 附近的配对标的一撮。行权价间距各品种不同：IF 系 50 点一档、
+ *  科创 50ETF 是 0.05 一档（占价格 3.8%），固定 ±3% 会只剩一档。
+ *  所以窗口逐级放宽，够 3 档就停；实在凑不到就取最近的 2~3 档。
+ *
+ *  最后那一步要设天花板（2026-11-25 补）：上游把平值那几档判掉之后，这里会
+ *  老实取「离现价最近的幸存档」——八只 ETF 里有七只因此退到比现价高
+ *  27%~74% 的深度实值档，510500 更只剩一档（K=10.31，现货 5.92）。
+ *  那已经不叫平值窗口了，算出来的「合成基差」是编的。超过 20% 就当这月没有。 */
+function atmWindow(pairs, S) {
+  const byDist = pairs.slice().sort((a, b) => Math.abs(a.k - S) - Math.abs(b.k - S));
+  for (const w of [0.03, 0.05, 0.08, 0.12]) {
+    const near = byDist.filter((x) => Math.abs(x.k / S - 1) <= w).slice(0, 5);
+    if (near.length >= 3) return near;
+  }
+  const sane = byDist.filter((x) => Math.abs(x.k / S - 1) <= 0.20);
+  if (!sane.length) return [];
+  return sane.slice(0, Math.min(3, sane.length));
+}
+
+/** 一个期权品种 → 每个月一条合成期货基差 */
+function calcOptMonths(rows, S, futPx, prod) {
+  const byYm = new Map();
+  for (const r of rows) {
+    let g = byYm.get(r.ym);
+    if (!g) { g = { c: [], p: [] }; byYm.set(r.ym, g); }
+    (r.cp === 'C' ? g.c : g.p).push(r);
+  }
+  const res = [];
+  for (const [ym, g] of byYm) {
+    const pm = new Map();
+    for (const x of g.p) pm.set(x.k, x);
+    const pairs = [];
+    for (const x of g.c) {
+      const p = pm.get(x.k);
+      if (p) pairs.push({ k: x.k, c: x.px, p: p.px });
+    }
+    if (!pairs.length) continue;
+    const near = atmWindow(pairs, S);
+    if (!near.length) continue;
+
+    const syn = median(near.map((x) => x.k + x.c - x.p));
+    const volC = g.c.reduce((s, x) => s + x.vol, 0);
+    const volP = g.p.reduce((s, x) => s + x.vol, 0);
+    const dte = dteOf(ym);
+    const basis = syn - S;
+    const bp = basis / S * 100;
+    const f = futPx[ym];
+    res.push({
+      m: ym, dte, exp: expOf(ym),
+      syn: +syn.toFixed(2), basis: +basis.toFixed(2), bp: +bp.toFixed(3),
+      ann: dte >= 3 ? +(bp * 365 / dte).toFixed(2) : null,
+      atm: near[0].k, n: near.length,
+      pcr: volC > 0 ? +(volP / volC).toFixed(2) : null,
+      futC: f != null ? prod + ym : null,
+      fb: f != null ? +(syn - f).toFixed(2) : null,
+    });
+  }
+  res.sort((a, b) => (a.m < b.m ? -1 : 1));
+  return res;
+}
+
+/** 30 天恒定到期基差率：在两个相邻合约之间线性插值。
+ *  历史分位必须用它——主力合约每月换月，换月那天 bp 会跳 0.3%，直接拿主力
+ *  序列算分位，每个月都会凭空造出一个极值。 */
+function cmValue(list) {
+  const a = list.filter((x) => x.ann != null).sort((x, y) => x.dte - y.dte);
+  if (a.length < 2) return null;
+  if (a[0].dte > 30) return +a[0].bp.toFixed(3);
+  for (let i = 0; i < a.length - 1; i++) {
+    const x = a[i], y = a[i + 1];
+    if (x.dte <= 30 && y.dte >= 30) {
+      const w = (30 - x.dte) / (y.dte - x.dte);
+      return +(x.bp + (y.bp - x.bp) * w).toFixed(3);
+    }
+  }
+  return +a[a.length - 1].bp.toFixed(3);
+}
+
+async function loadFutLast(env) {
+  try {
+    const a = await readAsset(env, 'fut_last.json');
+    if (!a) return null;
+    const j = JSON.parse(await a.text());
+    return j && j.ok !== false ? j : null;
+  } catch (e) { return null; }
+}
+
+/** 期权 Δ 的基准表：上一交易日的合成基差率。
+ *
+ *  两种取法，取决于日档停在哪天：
+ *   - 日档停在昨天（盘中）→ last.opt 就是那份，直接按「品种|月份」建索引；
+ *   - 日档已追平今天（16:35 之后）→ last.opt 是今天自己，减出来恒等于 0，
+ *     改读 pipeline 存下的 optPrev（前一交易日映射）。
+ *  两样都没有就返回空表，调用方据此撤掉 Δ 那一列——空着好过摆一排 0。
+ *
+ *  byCode 是给 ETF 期权用的「第几档」序列：它的档位按剩余天数排，今天 8 天、
+ *  昨天 9 天，键对不上但合约没变，只能按顺序对。 */
+function optBaseFromLast(last, td) {
+  const byKey = {};
+  const byCode = {};
+  let baseTd = null;
+  if (!last) return { byKey, byCode, baseTd };
+
+  if (last.td !== td && Array.isArray(last.opt)) {
+    baseTd = last.td;
+    for (const o of last.opt) {
+      if (o.bp == null) continue;
+      byKey[o.p + '|' + o.m] = o.bp;
+      (byCode[o.p] = byCode[o.p] || []).push({ d: o.dte, bp: o.bp });
+    }
+    // day.opt 是排好序写的（同品种按 dte 升序）。ETF 那几档的 m 是 D<剩余天数>，
+    // 所以 byCode 要连 dte 一起存，Δ 才能按到期月就近匹配而不是按序号对
+  } else if (last.optPrev && typeof last.optPrev === 'object') {
+    baseTd = last.optPrevTd || null;
+    for (const p of Object.keys(last.optPrev)) {
+      const g = last.optPrev[p];
+      if (!g || typeof g !== 'object') continue;
+      byCode[p] = [];
+      for (const m of Object.keys(g)) {
+        if (g[m] == null) continue;
+        byKey[p + '|' + m] = g[m];
+        // 键形如 D2/D30，数字就是那天的剩余自然日
+        const dv = +String(m).replace(/^D/, '');
+        byCode[p].push({ d: dv > 0 ? dv : null, bp: g[m] });
+      }
+    }
+  }
+  /* bpcMute：口径变更日的一次性开关。2026-11-25 把平价校验从「锚 0」改成「锚链内
+     中位数」，昨日快照里的 bp 是旧口径算的（普遍低估 0.2~1.0 个百分点），拿它当 Δ
+     基准会把这次口径切换记成一天的假跳变。文件里写一张名单，这天这些品种的 Δ 就
+     空着；次日 pipeline 重生成快照，字段自己消失，不需要谁记得回来删。 */
+  if (Array.isArray(last.bpcMute)) for (const p of last.bpcMute) delete byCode[String(p)];
+  return { byKey, byCode, baseTd };
+}
+
+/** 盘中实时：期货 + 现货 + 股指期权，55 秒边缘缓存。
+ *  期货全挂时才退到 fut_last.json（收盘日档），并把 stale 标出来——宁可显示
+ *  「昨天收盘 + 日期」，也不要让整块卡片消失。 */
+async function serveFut(env, ctx) {
+  const now = Date.now();
+  if (FUT_L1.body && now - FUT_L1.ts < FUT_TTL * 1000) return json(FUT_L1.body, 45);
+
+  const cache = await getCache();
+  // v3：期货价从中金所换到新浪，旧缓存里的 px 是中金所那份分钟级的，别让它再活一次
+  const key = new Request('https://etf.internal/fut/v3/live', { method: 'GET' });
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) {
+        const b = await hit.json();
+        FUT_L1 = { ts: now, body: b };
+        return json(b, 45);
+      }
+    } catch (e) { /* 缓存读失败就当没有 */ }
+  }
+
+  const partial = [];
+  // 三路并发：现货是东财，期货是中金所清单 + 新浪价，期权仍是中金所。
+  // 串起来等会多一个 RTT，而这三者互不依赖。
+  const spotP = fetchSpotIdx().catch(() => null);
+  const futP = Promise.all(FUT_PRODS.map((p) => fetchCffexQueued('quote_' + p + '.txt')
+    .then((t) => ({ p, rows: parseFutCsv(t, p) }))
+    .catch(() => ({ p, rows: null }))));
+  const optP = Promise.all(OPT_PRODS.map((p) => fetchCffexQueued('quote_' + p + '.txt')
+    .then((t) => ({ p, rows: parseOptCsv(t, p) }))
+    .catch(() => ({ p, rows: null }))));
+
+  const [spot, futRes, optRes] = await Promise.all([spotP, futP, optP]);
+  const spotOk = spot && Object.keys(spot).length >= 3;
+
+  /* 中金所的四个 quote 文件降级成「合约清单 + 兜底价」，价格一律改用新浪。
+     理由见 fetchSinaFut 上面那段：中金所那份 txt 分钟级才刷一次，拿它配实时的
+     现货指数，基差率会自己漂。中金所四个文件全挂时也不慌——用收盘日档里的
+     合约清单去问新浪，照样出得了秒级价。 */
+  const last = await loadFutLast(env);
+  const slim = [];
+  for (const { p, rows } of futRes) {
+    if (rows) for (const r of rows) slim.push({ p, ...r });
+  }
+  // 单个品种挂掉（中金所偶尔只丢一个文件）时，用日档里该品种的合约清单补上，
+  // 价格等会儿由新浪给。只有清单也补不出来才整块退回日档。
+  const miss = FUT_PRODS.filter((p) => !slim.some((r) => r.p === p));
+  if (miss.length && last && Array.isArray(last.fut)) {
+    for (const f of last.fut) {
+      if (miss.indexOf(f.p) < 0 || !f.c) continue;
+      slim.push({ p: f.p, c: f.c, ym: String(f.c).slice(2, 6),
+        px: f.px, chg: f.chg, vol: f.vol, oi: f.oi, fromDaily: 1 });
+    }
+  }
+  if (!slim.length) {
+    // 连清单都没有 → 整块退回收盘日档，标 stale 和日期，别装作是实时的
+    if (last) {
+      const out = { ...last, ok: true, src: 'daily', stale: 1, ts: now, asof: last.ts || now,
+        age: Math.round((now - (last.ts || now)) / 1000), partial: ['fut'] };
+      FUT_L1 = { ts: now, body: out };
+      return json(out, 15);
+    }
+    return json({ ok: false, error: 'cffex_unreachable', ts: now, partial: ['fut'] }, 15);
+  }
+
+  let sina = {};
+  try { sina = await fetchSinaFut(slim.map((r) => r.c)); } catch (e) { sina = {}; }
+  let nSina = 0;
+  const fresh = {};
+  for (const r of slim) {
+    const s = sina[r.c];
+    if (!s) continue;
+    r.px = s.px; r.chg = s.chg; r.vol = s.vol; r.oi = s.oi;
+    fresh[r.c] = 1;
+    nSina++;
+  }
+  const src = nSina ? 'sina' : 'cffex';
+
+  /* 昨收基准：持仓量变化要它、基差率变化也要它。
+     原先只在 last.td !== td 时用 last.fut，于是日档一追平今天（16:35 之后）
+     就整表没有增减仓——恰恰是收盘后最该看完整一天变化的时候。
+     现在快照里多带一份 prev（上一交易日的 code→{oi,bp}），两种情况都能接上。 */
+  const td = futDataDate(last);
+  const prev = {};
+  let prevTd = null;
+  if (last && last.td) {
+    if (last.td !== td && Array.isArray(last.fut)) {
+      for (const f of last.fut) prev[f.c] = { oi: f.oi, bp: f.bp };
+      prevTd = last.td;
+    } else if (last.prev && typeof last.prev === 'object') {
+      Object.assign(prev, last.prev);
+      // 老快照没这个字段，拿不到就不显示——总比瞎猜一个日期强
+      prevTd = last.prevTd || null;
+    }
+  }
+  // 昨收持仓只对「昨天那份」有意义；但会员多空是收盘结算值，当天那份就是最新的，
+  // 不该因为「td 相同」而丢掉——否则收盘后整张多空表永远是空的
+  const posPrev = last && last.pos ? last.pos : null;
+
+  /* 期权合成基差的 Δ 基准：同品种同月份、上一交易日的合成基差率。
+     盘中日档停在昨天，last.opt 正好是那份；收盘后（16:35 之后）日档追平今天，
+     last.opt 就变成今天自己，减出来恒等于 0——这时改读 pipeline 存下的 optPrev。
+     两样都没有就不给，宁可这一列撤掉，也不摆一排 0。 */
+  const optB = optBaseFromLast(last, td);
+  const optBase = optB.byKey;
+  const optBaseTd = optB.baseTd;
+
+  const futOut = [];
+  const futPxByProd = {};
+  for (const p of FUT_PRODS) {
+    const rows = slim.filter((r) => r.p === p);
+    if (!rows.length) { partial.push(p); continue; }
+    const S = FUT_MAP[p];
+    const sp = spotOk ? spot[S] : null;
+    futPxByProd[p] = {};
+    const tmp = [];
+    for (const r of rows) {
+      // 从日档补进来的合约，如果新浪也没报价，宁可这一行不显示——把昨天的价
+      // 当今天的盘中价摆上去，比缺一行难查得多
+      if (r.fromDaily && !fresh[r.c]) continue;
+      futPxByProd[p][r.ym] = r.px;
+      const basis = sp ? r.px - sp.p : null;
+      const bp = sp ? basis / sp.p * 100 : null;
+      const dte = dteOf(r.ym);
+      const pv = prev[r.c] || {};
+      const oiD = pv.oi != null ? r.oi - pv.oi : null;
+      // 基差率变化：单位是百分点，和 bp 同量纲。盘中每分钟刷一次，
+      // 盯着这列能看出贴水是在扩大还是修复，比看绝对值直接。
+      const bpc = (pv.bp != null && bp != null) ? +(bp - pv.bp).toFixed(3) : null;
+      tmp.push({
+        c: r.c, p, u: S, px: r.px, chg: r.chg, vol: r.vol, oi: r.oi, oiD, bpc,
+        dte, exp: expOf(r.ym),
+        basis: sp ? +basis.toFixed(2) : null,
+        bp: sp ? +bp.toFixed(3) : null,
+        ann: sp && dte >= 3 ? +(bp * 365 / dte).toFixed(2) : null,
+        q: quadOf(oiD, r.chg, r.oi),
+      });
+    }
+    if (!tmp.length) { partial.push(p); continue; }
+    for (const x of tmp) futOut.push(x);
+  }
+
+  const optOut = [];
+  for (const { p, rows } of optRes) {
+    if (!rows) { partial.push(p); continue; }
+    const fp = OPT_MAP[p];
+    const S = FUT_MAP[fp];
+    const sp = spotOk ? spot[S] : null;
+    if (!sp) { partial.push(p); continue; }
+    for (const o of calcOptMonths(rows, sp.p, futPxByProd[fp] || {}, fp)) {
+      const base = optBase[p + '|' + o.m];
+      optOut.push({ p, u: S, ...o,
+        bpc: (base != null && o.bp != null) ? +(o.bp - base).toFixed(3) : null });
+    }
+  }
+
+  const cm = {};
+  for (const p of FUT_PRODS) {
+    const l = futOut.filter((x) => x.p === p && x.bp != null);
+    const v = cmValue(l);
+    if (v != null) cm[p] = { v, dte: 30 };
+  }
+  if (!spotOk) partial.push('spot');
+  if (spotOk) for (const k of Object.keys(spot)) spot[k].n = FUT_SPOT_NAME[k] || k;
+
+  /* 中金所那三份 quote_*.txt 在盘前和盘中偶发整段超时（8 秒 ×2 次重试也会挂），
+     期权一空，前端就只剩「期权链没读到」四个字。期货有新浪做秒级兜底，期权链没有
+     第二源（东财对云 IP 只回昨收，见 gen_etfopt 那段），所以退到日档里上一交易日
+     收盘算好的合成基差——旧的比空白强，optDaily 带上日期，前端会标出来。 */
+  let optFinal = optOut;
+  let optDaily = 0;
+  if (!optOut.length && last && Array.isArray(last.opt) && last.opt.length) {
+    optFinal = last.opt;
+    optDaily = optFinal.length;
+    if (partial.indexOf('opt') < 0) partial.push('opt');
+  }
+
+  const out = {
+    ok: true, ts: now, td, src, stale: 0,
+    asof: now, age: 0, partial,
+    // 昨收基准到底是哪天的。td 是「当前交易日」，prevTd 是「拿来做 Δ 的那天的收盘」。
+    // 两者之间隔了几个交易日，就等于 Δ基差率跨了几天——任务被排到次日凌晨、
+    // 日档慢一天时，这里会自己显示成两天，不用等用户觉得数字不对再回头查。
+    prevTd,
+    // 期权那条 Δ 用哪天的收盘当基准。和 prevTd 通常同一天，但日档只到昨天、
+    // 期货那边可能已经用上 prev 里的存值，两个日期不一定同步，各标各的。
+    optBaseTd,
+    lastTd: (last && last.td) || null,
+    spot: spotOk ? spot : {},
+    fut: futOut,
+    opt: optFinal,
+    optDaily,
+    cm,
+    pos: posPrev || null,
+  };
+  FUT_L1 = { ts: now, body: out };
+  const res = json(out, 45);
+  if (cache && ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(cache.put(key, res.clone()).catch(() => {}));
+  }
+  return res;
+}
+
+/** 盘中四象限：持仓量增减 × 价格方向。
+ *  这是**推断**，不是交易所口径——中金所的持仓量是双边合计，看不出谁在开谁在平。
+ *  真正的多空只在收盘后的前 20 会员排名里（pos），前端两处标签分得很清楚。 */
+function quadOf(oiD, chg, oi) {
+  if (oiD == null) return null;
+  const eps = Math.max(50, (oi || 0) * 0.002);
+  if (oiD > eps) return chg > 0 ? 'up-open' : 'dn-open';     // 增仓上涨 / 增仓下跌
+  if (oiD < -eps) return chg > 0 ? 'up-close' : 'dn-close';  // 减仓上涨 / 减仓下跌
+  return 'flat';
+}
+
+// ---------------------------------------------------------------- ETF 期权
+/**
+ * 沪深 ETF 期权走东财的期权链接口（spt=9 认购 / spt=10 认沽），比中金所那边
+ * 多一层好处：直接带 f161 行权价和 f162 剩余自然日，不用自己推到期日。
+ *
+ * 合成期货同样是 K + C − P。标的现价必须另取——期权链里没有 underlying 报价，
+ * 少了它就只剩一堆绝对价，算不出基差。
+ *
+ * 分两批：第一批 4 个主标的（成交占比九成以上），第二批 4 个冷门的。
+ * 一批 9 个上游子请求，两批分开是为了首屏那一批能先回来。
+ */
+const ETF_OPT = {
+  main: [
+    ['1.510050', '510050', '50ETF'],
+    ['1.510300', '510300', '300ETF'],
+    ['0.159919', '159919', '300ETF深'],
+    ['1.588000', '588000', '科创50ETF'],
+  ],
+  rest: [
+    ['0.159915', '159915', '创业板ETF'],
+    ['1.510500', '510500', '500ETF'],
+    ['0.159922', '159922', '500ETF深'],
+    ['1.588080', '588080', '科创板50ETF'],
+    // 深交所 2022-09-19 那批三个（创业板 / 中证500 / 深100）里漏了一个，补上
+    ['0.159901', '159901', '深100ETF'],
+  ],
+};
+
+async function emJson(u, ms) {
+  return emRetry(() => fetch(u, {
+    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+    signal: AbortSignal.timeout(ms || 3500),
+  }).then((r) => {
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  }));
+}
+
+/** 新浪批量期权快照。返回 Map<code, 行>。
+ *  新浪这一条是 GBK，而 Workers 的 TextDecoder 只有 utf-8——中文字节会解成替换字符，
+ *  但价格/行权价/到期日全是 ASCII，按逗号切分的下标不受影响，名称本来也不用（用东财的）。
+ *  字段位：1 最新价 5 成交量 7 行权价 10 IV 41 持仓量 45 购沽 46 到期日 47 剩余自然日
+ *
+ *  批大小和节奏是实测调出来的，不是拍的。2026-11-18 盘中复现：
+ *  hq.sinajs.cn 对「短时间内的连续批量请求」回 403，判据既不是 URL 长度也不是
+ *  合约个数——同样 20 个，连发三次都 200，第四次开始 403，隔一会儿又恢复。
+ *  原来 BATCH=100、五批 Promise.all 并发，几乎每次都撞上；而只要有一批 403，
+ *  Promise.all 整组 reject，quotes 变成空 Map，整个接口退回东财老链路
+ *  （surce 变成 'em'、td 为空、只有昨收）。页面上一切正常，只是数据源悄悄换了。
+ *  所以：批降到 25、串行、批间让 120ms、403 退避重试两次；
+ *  单批最终失败只丢那一批合约，不连累其它批——一只 ETF 的链 40~60 个合约，
+ *  丢一批通常还配得出 ATM 窗口，比整组降级强得多。 */
+async function fetchSinaOpts(codes) {
+  const out = new Map();
+  if (!codes.length) return out;
+  const nap = (ms) => new Promise((s) => setTimeout(s, ms));
+  const BATCH = 25;
+  for (let i = 0; i < codes.length; i += BATCH) {
+    const seg = codes.slice(i, i + BATCH);
+    const u = 'https://hq.sinajs.cn/list=' + seg.map((c) => 'CON_OP_' + c).join(',');
+    let txt = null;
+    for (let t = 0; t < 3; t++) {
+      try {
+        const r = await fetch(u, {
+          headers: { 'User-Agent': UA, Referer: 'https://stock.finance.sina.com.cn/' },
+          signal: AbortSignal.timeout(9000),
+        });
+        // 403/456 是限流不是坏请求，退一步再试；其它非 2xx 直接当这批失败
+        if (r.status === 403 || r.status === 456) { await nap(400 * (t + 1)); continue; }
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        txt = await r.text();
+        break;
+      } catch (e) {
+        if (t === 2) { txt = null; break; }
+        await nap(250 * (t + 1));
+      }
+    }
+    if (txt) {
+      for (const line of txt.split('\n')) {
+        const m = line.match(/hq_str_CON_OP_(\d+)="([^"]*)"/);
+        if (!m || !m[2]) continue;
+        const f = m[2].split(',');
+        const px = +f[1];
+        const k = +f[7];
+        const dte = +f[47];
+        if (!(px > 0) || !(k > 0) || !(dte >= 0)) continue;
+        out.set(m[1], {
+          px, k, dte,
+          side: f[45] === 'P' ? 'P' : 'C',
+          exp: f[46] || '',
+          vol: +f[5] || 0,
+          oi: +f[41] || 0,
+          iv: +f[10] || 0,
+        });
+      }
+    }
+    if (i + BATCH < codes.length) await nap(120);
+  }
+  return out;
+}
+
+/** 新浪现货快照。完整版格式：名称,今开,昨收,最新,最高,最低,…,日期,时间
+ *  不用 s_ 简版：简版只有最新价和涨跌幅，没有行情日期，判不出这份价是哪天的 */
+async function fetchSinaSpot(secids) {
+  const syms = secids.map((s) => (s.slice(0, 1) === '1' ? 'sh' : 'sz') + s.slice(2));
+  const r = await fetch('https://hq.sinajs.cn/list=' + syms.join(','), {
+    headers: { 'User-Agent': UA, Referer: 'https://stock.finance.sina.com.cn/' },
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const txt = await r.text();
+  const out = {};
+  for (let i = 0; i < syms.length; i++) {
+    const m = txt.match(new RegExp('hq_str_' + syms[i] + '="([^"]*)"'));
+    if (!m || !m[1]) continue;
+    const f = m[1].split(',');
+    const p = +f[3];
+    const p0 = +f[2];
+    if (!(p > 0)) continue;
+    out[secids[i].slice(2)] = {
+      p, p0: p0 > 0 ? p0 : p,
+      chg: p0 > 0 ? +(((p / p0) - 1) * 100).toFixed(2) : 0,
+      d: f[30] || '',
+    };
+  }
+  return out;
+}
+
+/** 腾讯 A 股/ETF 快照，字段位置是「1~名称~代码~现价~昨收~今开…」那一套。
+ *  f[30] 是 YYYYMMDDHHMMSS，这里截成 YYYY-MM-DD，和下面新浪的 d 对齐——
+ *  前端用它标「行情日期」，两种格式混着会显示成一串数字。 */
+async function fetchTxSpot(secids) {
+  const syms = secids.map((s) => (s.slice(0, 1) === '1' ? 'sh' : 'sz') + s.slice(2));
+  const r = await fetch('https://qt.gtimg.cn/q=' + syms.join(','), {
+    headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
+    signal: AbortSignal.timeout(7000),
+  });
+  if (!r.ok) throw new Error('腾讯现货 HTTP ' + r.status);
+  const txt = new TextDecoder('gbk').decode(await r.arrayBuffer());
+  const out = {};
+  for (const line of txt.split('\n')) {
+    const m = /v_(?:sh|sz)(\d{6})="([^"]*)"/.exec(line.trim());
+    if (!m) continue;
+    const f = m[2].split('~');
+    const p = +f[3], p0 = +f[4];
+    if (!(p > 0)) continue;
+    const d = String(f[30] || '');
+    out[m[1]] = {
+      p, p0: p0 > 0 ? p0 : p,
+      chg: p0 > 0 ? +(((p / p0) - 1) * 100).toFixed(2) : 0,
+      d: d.length >= 8 ? d.slice(0, 4) + '-' + d.slice(4, 6) + '-' + d.slice(6, 8) : '',
+    };
+  }
+  return out;
+}
+
+/** ETF 期权标的的现价：新浪优先，缺的用腾讯补。
+ *
+ *  这张表以前只认新浪。新浪对数据中心出口会整段 403（本机实测全站 Forbidden），
+ *  一挂就是「现货缺失」→ 九个标的全部跳过，整张表变「期权链取不到」。
+ *  腾讯这条和美股同一个域名，稳定性好得多，缺多少补多少。 */
+async function fetchEtfSpot(secids) {
+  let out = {};
+  try { out = await fetchSinaSpot(secids); } catch (e) { out = {}; }
+  const miss = secids.filter((s) => !out[s.slice(2)]);
+  if (miss.length) {
+    try {
+      const more = await fetchTxSpot(miss);
+      for (const k of Object.keys(more)) if (!out[k]) out[k] = more[k];
+    } catch (e) { /* 两家都挂，上层按「现货缺」处理 */ }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/** 合约清单（代码/行权价/剩余日）。只有东财给这份东西，但它的价不用。
+ *  合约一天只变一次（新挂/摘牌/换月），缓存 6 小时——稳态下每次请求就只剩新浪那几批。 */
+async function fetchOptList(secid) {
+  const ck = new Request('https://etf.internal/optlist/v1/' + secid, { method: 'GET' });
+  const cache = await getCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(ck);
+      if (hit) {
+        const a = await hit.json();
+        if (Array.isArray(a) && a.length) return a;
+      }
+    } catch (e) { /* 缓存读失败就回源 */ }
+  }
+  const out = [];
+  for (const spt of [9, 10]) {
+    const u = 'https://push2.eastmoney.com/api/qt/slist/get?spt=' + spt
+      + '&fltt=2&invt=2&fields=f12,f161,f162'
+      + '&secid=' + secid + '&pn=1&pz=200&np=1&fid=f3';
+    const j = await emJson(u, 8000);
+    const d = (j && j.data && j.data.diff) || [];
+    for (const x of (Array.isArray(d) ? d : Object.values(d))) {
+      const code = String(x.f12 || '');
+      const k = +x.f161;
+      const dte = +x.f162;
+      if (!code || !(k > 0) || !(dte >= 0)) continue;
+      out.push({ code, k, dte });
+    }
+  }
+  if (cache && out.length) {
+    try {
+      await cache.put(ck, new Response(JSON.stringify(out), {
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=21600' },
+      }));
+    } catch (e) { /* 写缓存失败不影响本次 */ }
+  }
+  return out;
+}
+
+/** 一条期权链（单边）。spt 9=购 10=沽，字段：f2 最新价 f5 成交量
+ *  f12 代码 f14 名称 f108 持仓量 f152 购沽标记 f161 行权价 f162 剩余自然日
+ *
+ *  超时给到 8 秒：/api/optprobe 实测，同样这几个 URL 从 Cloudflare 出口要
+ *  1.5~5.6 秒才回（延迟子域最快 1.5s，push2 主域 2.7~3.0s，82 子域 5.6s）。
+ *  原先 3.5 秒，赶上慢的那次就整批 abort，八条链全 null，卡片一片空白——
+ *  而接口本身是 200、diff 有 49 条，看起来像「东财不给数据」，其实是自己掐断的。 */
+async function fetchOptChain(secid, spt) {
+  const u = 'https://push2.eastmoney.com/api/qt/slist/get?spt=' + spt
+    + '&fltt=2&invt=2&fields=f2,f5,f12,f14,f18,f108,f152,f161,f162'
+    + '&secid=' + secid + '&pn=1&pz=200&np=1&fid=f3';
+  const j = await emJson(u, 8000);
+  const diff = (j && j.data && j.data.diff) || [];
+  const arr = Array.isArray(diff) ? diff : Object.values(diff);
+  const out = [];
+  // f2 是最新价、f18 是昨收。2026-11-10 实测：从 Cloudflare 出口拉这条链，
+  // 49 条里最新价一条都不是数字（全是 '-'），昨收却有值——东财对海外出口只给昨收。
+  // 两个价都留着，由调用方决定整只用哪一套：混着用会把合成期货算出 1.5% 的假贴水。
+  for (const x of arr) {
+    const k = +x.f161;
+    const dte = +x.f162;
+    if (!(k > 0) || !(dte >= 0)) continue;
+    const p2 = +x.f2;
+    const p18 = +x.f18;
+    if (!(p2 > 0) && !(p18 > 0)) continue;
+    out.push({ k, dte, p2: p2 > 0 ? p2 : 0, p18: p18 > 0 ? p18 : 0,
+      vol: +x.f5 || 0, oi: +x.f108 || 0 });
+  }
+  return out;
+}
+
+/** 东财版的标的现价（ulist 一次批量）。只在 serveFutOptEm 那条老链路里用——
+ *  那条链路本身就是「新浪一个价都没拿到」时的退路，拿东财的滞后价兜底。 */
+async function fetchEtfSpotEm(secids) {
+  const arr = await emUlist(secids, 'f2,f3,f12,f14,f18');
+  const out = {};
+  for (const x of arr) {
+    const p = +x.f2;
+    const p0 = +x.f18;
+    if (p > 0 || p0 > 0) out[String(x.f12)] = { p, p0, chg: +(+x.f3 || 0).toFixed(2) };
+  }
+  return out;
+}
+
+/** 东财 + 腾讯混着取：东财能给就东财（带昨收），缺的补腾讯。
+ *  serveFutOptEm 那条链路在新浪整站 403 时被调用，若东财也挂，上一版会「现货缺失」
+ *  → 九个标的全跳过 → 整张表变「期权链取不到」，其实期权价那半截还好好的。 */
+async function fetchEtfSpotAny(secids) {
+  let out = {};
+  try { out = await fetchEtfSpotEm(secids); } catch (e) { out = {}; }
+  const miss = secids.filter((s) => !out[s.slice(2)]);
+  if (miss.length) {
+    try {
+      const more = await fetchTxSpot(miss);
+      for (const k of Object.keys(more)) if (!out[k]) out[k] = more[k];
+    } catch (e) { /* 两家都挂，上层按「现货缺」处理 */ }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/** ETF 期权按「到期月」对齐 Δ 基准。
+ *
+ *  不能按第几档对：到期日当天，有的标的还能取到当月合约（dte=0）、有的已经只剩
+ *  下个月，档位序号就整体错开一格，减出来是「12 月 − 11 月」这种跨月差。
+ *  改成按剩余天数就近匹配——同一个合约隔一个交易日 dte 只差 1~3 天（周末），
+ *  超过 4 天必然是另一个到期月，等距两档也判不了，这两种情况都空着。 */
+function applyEtfBpc(months, code, optB) {
+  const base = optB && optB.byCode && optB.byCode[code];
+  if (!base || !base.length) return;
+  for (const m of months) {
+    let best = null, bestD = Infinity, tie = false;
+    for (const b of base) {
+      if (!b || b.bp == null || !(b.d >= 1)) continue;
+      const dd = Math.abs(b.d - m.dte);
+      if (dd < bestD) { bestD = dd; best = b; tie = false; }
+      else if (dd === bestD) tie = true;
+    }
+    m.bpc = (best && !tie && bestD <= 4 && m.bp != null)
+      ? +(m.bp - best.bp).toFixed(3) : null;
+  }
+}
+
+function calcEtfMonths(rows, S) {
+  const byDte = new Map();
+  for (const r of rows) {
+    /* dte=0 是「今天到期」那一档，收盘后它已经摘牌，盘中时间价值也归零——基差必然
+       贴着 0，年化按定义不给（dte<3），摆成「近月」只会让这张表的近月一栏有的标
+       的是 11 月、有的是 12 月。直接不进候选，全表统一从下一个到期月开始看。 */
+    if (!(r.dte >= 1)) continue;
+    let g = byDte.get(r.dte);
+    if (!g) { g = { c: [], p: [] }; byDte.set(r.dte, g); }
+    (r.side === 'C' ? g.c : g.p).push(r);
+  }
+  const res = [];
+  for (const [dte, g] of byDte) {
+    const pm = new Map();
+    for (const x of g.p) pm.set(x.k, x);
+    /* 平价校验要看的是「同一行权价上 C 和 P 是不是同一时刻、同一口径的价」，
+       而这个判据本身有量纲问题：C − P − (S − K) 在同一条链上必然同值，它等于
+       「合成远期 − 现货」，也就是这张表要报的基差。拿 0 当锚就是用基差去检验
+       基差，容差还得比基差小，永远自相矛盾。
+       2026-11-25 收盘实测：近月 dev 依次是 510050 −0.9%、510300 −1.4%、
+       510500 −1.6%、588000 −1.2%、588080 −0.9%——全是真实基差，按 0 锚
+       的容差（近月 ≈1%）把它们连同平值那三档一起判掉，atmWindow 只能退到
+       深度实值档：七只 ETF 的「近月」因此落在比现价高 27%~74% 的行权价上，
+       510500 只剩一档 K=10.31（现货 5.92）。数是有，全是编的。
+       这也正是 11-20 链 A 报 +0.104、链 B 报 −0.135 的原因：链 B 没有这道
+       校验，用的是真平值档。
+       所以锚改成链内中位数——错配一档会让该档 dev 整整跳出一个档距，偏离
+       中位数「半个档距以上」才判掉；真基差是整条链共有的，被中位数吸收。 */
+    const cand = [];
+    for (const x of g.c) {
+      const p = pm.get(x.k);
+      if (!p) continue;
+      cand.push({ k: x.k, c: x.px, p: p.px, d: (x.px - p.px) - (S - x.k) });
+    }
+    if (!cand.length) continue;
+    const anchor = median(cand.map((r) => r.d));
+    const ks = [...new Set(cand.map((r) => r.k))].sort((a, b) => a - b);
+    const gaps = [];
+    for (let i = 1; i < ks.length; i++) gaps.push(ks[i] - ks[i - 1]);
+    /* 容差用「平值附近的档距」而不是整条链的中位档距。远月的行权价阶梯往往比近月粗
+       （159901 近月 0.05 一档、链上多数是 0.10），拿整条链的中位数当尺子会让容差
+       正好等于一个平值档距，错配一档的偏差恰好落在边界上被判为"通过"——校验看着有，
+       实际漏了。取两者较小值，保证容差 ≤ 半个平值档距。 */
+    const atmK = ks.slice().sort((a, b) => Math.abs(a - S) - Math.abs(b - S)).slice(0, 2);
+    const atmStep = atmK.length === 2 ? Math.abs(atmK[0] - atmK[1]) : 0;
+    const chainStep = gaps.length ? median(gaps) : 0;
+    const step = atmStep > 0 ? Math.min(chainStep || atmStep, atmStep) : chainStep;
+    // 一条链只有一个行权价时两种档距都拿不到，退回现货的 2%
+    const band = step > 0 ? step / 2 : S * 0.02;
+    const pairs = [];
+    for (const r of cand) {
+      if (Math.abs(r.d - anchor) > band) continue;
+      pairs.push({ k: r.k, c: r.c, p: r.p });
+    }
+    if (!pairs.length) continue;
+    const near = atmWindow(pairs, S);
+    if (!near.length) continue;
+    const syn = median(near.map((x) => x.k + x.c - x.p));
+    const volC = g.c.reduce((s, x) => s + x.vol, 0);
+    const volP = g.p.reduce((s, x) => s + x.vol, 0);
+    const basis = syn - S;
+    const bp = basis / S * 100;
+    const exp = new Date(Date.now() + 8 * 3600e3 + dte * 86400e3).toISOString().slice(0, 10);
+    // 远月的成交量常年个位数，量比会算出 0.07 这种没意义的数；没量就退回持仓量比
+    const oiC = g.c.reduce((s, x) => s + x.oi, 0);
+    const oiP = g.p.reduce((s, x) => s + x.oi, 0);
+    res.push({
+      dte, exp,
+      syn: +syn.toFixed(4), basis: +basis.toFixed(4), bp: +bp.toFixed(3),
+      ann: dte >= 3 ? +(bp * 365 / dte).toFixed(2) : null,
+      atm: near[0].k, n: near.length,
+      pcr: volC > 0 ? +(volP / volC).toFixed(2) : (oiC > 0 ? +(oiP / oiC).toFixed(2) : null),
+    });
+  }
+  res.sort((a, b) => a.dte - b.dte);
+  return res;
+}
+
+/** ETF 期权合成基差：清单走东财（缓存 6 小时），价格走新浪。
+ *
+ *  为什么换源（2026-11-10）：东财对 Cloudflare 出口的期权链只回 f18（昨收），
+ *  f2（最新价）49 条全是 '-'，现货接口的 f2 却正常——于是整张卡只能按昨收算，
+ *  凌晨拿到的 f18 还会比最新交易日早一天。新浪 CON_OP 快照同一出口实测 200、
+ *  有最新价、一批能带 100 个合约，还直接给到期日和剩余自然日（省得自己推第三个周五）。
+ *  新浪整批不通时退回老链路（serveFutOptEm），那边只有昨收但至少自洽。 */
+async function serveFutOpt(url, env, ctx) {
+  const g = url.searchParams.get('g') === 'rest' ? 'rest' : 'main';
+  const ttl = g === 'rest' ? 300 : 120;
+  const DBG = url.searchParams.get('dbg') === '1';
+  const cache = DBG ? null : await getCache();
+  const key = new Request('https://etf.internal/futopt/v2/' + g, { method: 'GET' });
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return hit;
+    } catch (e) { /* 缓存读失败回源 */ }
+  }
+
+  const list = ETF_OPT[g];
+  const diag = {};
+  const partial = [];
+
+  const spotP = fetchEtfSpot(list.map((x) => x[0])).catch((e) => {
+    diag.spot = String((e && e.message) || e);
+    return null;
+  });
+  const listP = Promise.all(list.map(([sid, code]) => fetchOptList(sid).catch((e) => {
+    (diag[code] = diag[code] || []).push('清单 ' + String((e && e.message) || e));
+    return null;
+  })));
+  const lastP = loadFutLast(env).catch(() => null);
+  const [spot, lists, lastSnap] = await Promise.all([spotP, listP, lastP]);
+  // Δ 基准（上一交易日各标的的合成基差率），三处共用同一份取法
+  const optB = optBaseFromLast(lastSnap, futDataDate(lastSnap));
+
+  const codes = [];
+  for (const l of lists) if (l) for (const x of l) codes.push(x.code);
+  let quotes = new Map();
+  if (codes.length) {
+    try {
+      quotes = await fetchSinaOpts(codes);
+    } catch (e) {
+      diag.quotes = String((e && e.message) || e);
+    }
+  }
+
+  // 新浪那边一个价都没拿到（整批 4xx/超时），退老链路；东财好歹给昨收
+  if (!quotes.size) {
+    const r2 = await serveFutOptEm(url, env, ctx);
+    /* 降级原因必须能被看见。原来 diag 跟着函数 return 一起丢了，页面只显示
+       src=em，既不知道是新浪 403、超时，还是合约清单本身没拿到——排查时全靠猜。
+       ?dbg=1 时把新浪这一侧的原始诊断并进去。 */
+    if (DBG) {
+      try {
+        const j = await r2.clone().json();
+        j.fallback = 'sina-quotes-empty';
+        j.diagSina = diag;
+        return json(j, ttl);
+      } catch (e) { /* 不是 json 就原样返回 */ }
+    }
+    return r2;
+  }
+
+  if (!spot) partial.push('spot');
+  const items = [];
+  let td = '';
+  for (let i = 0; i < list.length; i++) {
+    const [, code, name] = list[i];
+    const l = lists[i];
+    const s = spot && spot[code];
+    if (!l || !l.length || !s) {
+      partial.push(code);
+      if (!diag[code]) diag[code] = [l ? l.length + ' 个合约' : '清单失败', s ? '现货 ok' : '现货缺'];
+      continue;
+    }
+    const rows = [];
+    for (const x of l) {
+      const q = quotes.get(x.code);
+      if (!q || !(q.px > 0)) continue;
+      rows.push({ k: q.k, px: q.px, dte: q.dte, vol: q.vol, oi: q.oi, side: q.side });
+    }
+    const months = calcEtfMonths(rows, s.p);
+    if (!months.length) {
+      partial.push(code);
+      diag[code] = ['报价 ' + rows.length + '/' + l.length + '，配不出月份'];
+      continue;
+    }
+    /* Δ基差率：拿「第 i 档」对「上一交易日第 i 档」。 */
+    applyEtfBpc(months, code, optB);
+    if (!td && s.d) td = s.d;
+    items.push({ c: code, n: name, S: s.p, chg: s.chg, months, on: 'live' });
+  }
+
+  const out = { ok: true, g, ts: Date.now(), items, partial, td, src: 'sina' };
+  out.optBaseTd = optB.baseTd;
+  out.mode = !items.length ? 'none' : 'live';
+  if (DBG || partial.length) out.diag = diag;
+  const res = json(out, ttl);
+  if (cache && ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(cache.put(key, res.clone()).catch(() => {}));
+  }
+  return res;
+}
+
+async function serveFutOptEm(url, env, ctx) {
+  const g = url.searchParams.get('g') === 'rest' ? 'rest' : 'main';
+  const ttl = g === 'rest' ? 300 : 120;
+  // ?dbg=1：把每条期权链的失败原因带回来。东财对 Cloudflare 出口和家宽出口
+  // 的态度可能不一样，沙箱里复现不了线上，只能让接口自己说哪里断了
+  const DBG = url.searchParams.get('dbg') === '1';
+  const cache = DBG ? null : await getCache();
+  const key = new Request('https://etf.internal/futopt/v1/' + g, { method: 'GET' });
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return hit;
+    } catch (e) { /* 缓存读失败回源 */ }
+  }
+
+  const list = ETF_OPT[g];
+  const diag = {};
+  const grab = (sid, code, spt) => fetchOptChain(sid, spt).catch((e) => {
+    (diag[code] = diag[code] || []).push('spt' + spt + ' ' + String((e && e.message) || e));
+    return null;
+  });
+  // 分两批发：4 个标的的购 + 现货 = 5 个并发，回完再发 4 个沽。
+  // 9 个一起发会撞 Cloudflare 对同 host 的连接数上限，后面的排队，
+  // 单个请求的墙钟时间被顶到 5 秒以上（探针里 8 个并发最快那条也要 2.7s）
+  const spotP = fetchEtfSpotAny(list.map((x) => x[0])).catch((e) => {
+    diag.spot = String((e && e.message) || e);
+    return null;
+  });
+  const [spot, calls, emLastSnap] = await Promise.all([
+    spotP,
+    Promise.all(list.map(([sid, code]) => grab(sid, code, 9))),
+    loadFutLast(env).catch(() => null),
+  ]);
+  const puts = await Promise.all(list.map(([sid, code]) => grab(sid, code, 10)));
+  const optBEm = optBaseFromLast(emLastSnap, futDataDate(emLastSnap));
+  const chains = list.map(([, code], i) => ({ code, c: calls[i], p: puts[i] }));
+
+  const partial = [];
+  if (!spot) partial.push('spot');
+
+  const items = [];
+  for (const { code, c, p } of chains) {
+    const s = spot && spot[code];
+    if (!c || !p || !s) {
+      partial.push(code);
+      if (!diag[code]) diag[code] = [c ? 'call ' + c.length + ' 行' : 'call 失败',
+        p ? 'put ' + p.length + ' 行' : 'put 失败', s ? 'spot ok' : 'spot missing'];
+      continue;
+    }
+    // 整只用哪一套价：购和沽都过半有最新价才用最新价，否则（典型情况是东财对
+    // 境外出口只给昨收）两册一起退到昨收。一边实时一边昨收，合成期货会凭空
+    // 低/高出一个当日涨跌幅，看着像深度贴水，其实是数据错位。
+    const n2c = c.filter((x) => x.p2 > 0).length;
+    const n2p = p.filter((x) => x.p2 > 0).length;
+    const useLive = n2c >= c.length * 0.5 && n2p >= p.length * 0.5;
+    const S = useLive ? s.p : s.p0;
+    if (!(S > 0)) { partial.push(code); diag[code] = ['现价与昨收都缺']; continue; }
+    const rows = [];
+    for (const x of c) {
+      const px = useLive ? (x.p2 || x.p18) : x.p18;
+      if (px > 0) rows.push({ k: x.k, px, dte: x.dte, vol: x.vol, oi: x.oi, side: 'C' });
+    }
+    for (const x of p) {
+      const px = useLive ? (x.p2 || x.p18) : x.p18;
+      if (px > 0) rows.push({ k: x.k, px, dte: x.dte, vol: x.vol, oi: x.oi, side: 'P' });
+    }
+    const months = calcEtfMonths(rows, S);
+    if (!months.length) {
+      partial.push(code);
+      diag[code] = ['rows ' + rows.length + ' 配不出月份'];
+      continue;
+    }
+    applyEtfBpc(months, code, optBEm);
+    const name = (list.find((x) => x[1] === code) || [])[2] || code;
+    items.push({ c: code, n: name, S, chg: useLive ? s.chg : 0, months, on: useLive ? 'live' : 'prev' });
+  }
+
+  const out = { ok: true, g, ts: Date.now(), items, partial, src: 'em' };
+  out.optBaseTd = optBEm.baseTd;
+  // live = 期权用当日最新价；prev = 只能拿到昨收，整块按昨收算；
+  // none = 连昨收都不自洽（平价校验全挂），这时候不显示比显示错数好
+  out.mode = !items.length ? 'none' : (items.some((x) => x.on === 'live') ? 'live' : 'prev');
+  // 有标的没配对出来时把原因一并带上：这种时候最需要知道是「东财不通」还是
+  // 「配不出月份」，而线上又没法 attach 调试器
+  if (DBG || partial.length) out.diag = diag;
+  const res = json(out, ttl);
+  if (cache && ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(cache.put(key, res.clone()).catch(() => {}));
+  }
+  return res;
+}
+
+/** 东财期权链探针：一次性把几种地址/参数都试一遍，回状态码、耗时、字节数、
+ *  以及 data.diff 的长度。2026-11-10 线上 g=main/g=rest 全空、现货接口却正常，
+ *  沙箱里又复现不了（本地同样的 URL 能拿到 200 多档），只能让 Worker 自己逐个试。
+ *  /api/optprobe?secid=1.510050 */
+const EM_UT = 'bd1d9ddb04089700cf9c27f6f7426281';
+const EM_FIELDS = 'f2,f5,f12,f14,f18,f108,f152,f161,f162';
+
+async function serveOptProbe(url) {
+  const secid = (url.searchParams.get('secid') || '1.510050').replace(/[^\d.]/g, '');
+  const q = (host, extra) => 'https://' + host + '/api/qt/slist/get?spt=9&fltt=2&invt=2'
+    + '&fields=' + EM_FIELDS + '&secid=' + secid + '&pn=1&pz=200&np=1&fid=f3' + (extra || '');
+  const cases = [
+    ['slist', q('push2.eastmoney.com')],
+    ['slist+ts', q('push2.eastmoney.com', '&_=' + Date.now())],
+    ['no-np', q('push2.eastmoney.com').replace('&np=1', '')],
+    ['delay', q('push2delay.eastmoney.com', '&ut=' + EM_UT)],
+    ['ut', q('push2.eastmoney.com', '&ut=' + EM_UT)],
+    ['ulist-spot', 'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&secids=' + secid + '&fields=f2,f3,f12,f14'],
+    // 备选源：新浪的期权快照。东财对境外出口只给昨收，新浪如果给最新价就直接换
+    ['sina-batch', 'https://hq.sinajs.cn/list=CON_OP_10012442,CON_OP_10012444,CON_OP_10011430', 'sina'],
+    ['sina-etf', 'https://hq.sinajs.cn/list=s_sh510050', 'sina'],
+  ];
+  const one = async ([n, u, kind]) => {
+    const t0 = Date.now();
+    try {
+      const r = await fetch(u, {
+        headers: {
+          'User-Agent': UA,
+          Referer: kind === 'sina' ? 'https://stock.finance.sina.com.cn/' : 'https://quote.eastmoney.com/',
+        },
+        signal: AbortSignal.timeout(9000),
+      });
+      // 新浪是 GBK，Workers 的 TextDecoder 只有 utf-8。中文字节会变成替换字符，
+      // 但我们只取价格/行权价/到期日这些 ASCII 字段，按逗号切分的下标不变
+      const txt = await r.text();
+      if (kind === 'sina') {
+        const lines = txt.split('\n').filter((x) => x.indexOf('hq_str_') >= 0);
+        const nonEmpty = lines.filter((x) => !/=""\s*;?\s*$/.test(x.trim()));
+        const f = nonEmpty.length ? nonEmpty[0].split('"')[1].split(',') : [];
+        return {
+          n, s: r.status, ms: Date.now() - t0, bytes: txt.length,
+          lines: lines.length, nonEmpty: nonEmpty.length,
+          sample: f.length ? { px: f[1], k: f[7], side: f[45], exp: f[46], dte: f[47], oi: f[41], flds: f.length } : null,
+        };
+      }
+      let diff = null, rc = null, sample = null, numF2 = 0, numF18 = 0;
+      try {
+        const j = JSON.parse(txt);
+        rc = j && j.rc;
+        const d = j && j.data;
+        const arr = d && (Array.isArray(d.diff) ? d.diff
+          : (d.diff && typeof d.diff === 'object' ? Object.values(d.diff) : []));
+        if (arr.length) {
+          diff = arr.length;
+          // 关键统计：最新价有几个能当数字用、昨收有几个能当数字用。
+          // 全是 '-' 的话就是「接口给了结构但不给价」，得换字段兜底
+          for (const x of arr) {
+            if (+x.f2 > 0) numF2++;
+            if (+x.f18 > 0) numF18++;
+          }
+          const f = arr[0] || {};
+          sample = { f12: f.f12, f2: f.f2, f18: f.f18, f161: f.f161, f162: f.f162 };
+        }
+      } catch (e) { /* 不是 JSON */ }
+      return { n, s: r.status, ms: Date.now() - t0, bytes: txt.length, rc, diff, numF2, numF18, sample };
+    } catch (e) {
+      return { n, s: 0, ms: Date.now() - t0, err: String((e && e.message) || e) };
+    }
+  };
+  const list = await Promise.all(cases.map(one));
+  const best = list.reduce((a, x) => Math.max(a, x.numF2 || 0, x.numF18 || 0, x.nonEmpty || 0), 0);
+  return json({
+    ok: true, secid, best, total: list.length,
+    hint: best ? '有 ' + best + ' 条能拿到价' : '所有变体都只有结构没有价，得换数据源',
+    list,
+  }, 15);
+}
+
+/** 250 天基线：原样透传 Actions 生成的 fut_daily.json。
+ *  Worker 这边一个字段都不重算——历史序列一旦两边各算一遍，迟早会不一致。
+ *
+ *  eh 是 ETF 期权那段单独的历史（etfopt_hist.json），一起捎回去：前端只有在
+ *  切到 ETF 组时才用它，多 1KB 换掉一次额外往返。它是「用今天仍在市的合约
+ *  倒推」出来的，和中金所那份 XML 不是一回事，所以单独放一个字段，不混进 opt。
+ *  口径从「隔季」改成「真近月」时（v:2）缓存键必须跟着升，否则 30 分钟内
+ *  还会把旧口径那份发给新前端——旧文件里的 near 装的是远月。 */
+async function serveFutHist(env) {
+  const cache = await getCache();
+  const key = new Request('https://etf.internal/futhist/v3', { method: 'GET' });
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) return hit;
+    } catch (e) { /* 缓存读失败回源 */ }
+  }
+  let out;
+  try {
+    const [a, b] = await Promise.all([
+      readAsset(env, 'fut_daily.json'),
+      readAsset(env, 'etfopt_hist.json').catch(() => null),
+    ]);
+    if (!a) out = { ok: false, error: 'hist_not_ready', ts: Date.now() };
+    else {
+      const j = JSON.parse(await a.text());
+      let eh = null;
+      if (b) { try { eh = JSON.parse(await b.text()); } catch (e) { eh = null; } }
+      out = { ...j, ok: true, eh, ts: Date.now() };
+    }
+  } catch (e) {
+    out = { ok: false, error: 'hist_read_failed', msg: String((e && e.message) || e), ts: Date.now() };
+  }
+  const res = json(out, out.ok ? 1800 : 60);
+  if (cache && out.ok) {
+    try { await cache.put(key, res.clone()); } catch (e) { /* 写缓存失败不影响返回 */ }
+  }
+  return res;
+}
+
+// ---------------------------------------------------------------- 路由
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+  'Content-Type': 'application/json; charset=utf-8',
+};
+
+function json(o, maxAge = 0) {
+  const h = { ...CORS };
+  if (maxAge) h['Cache-Control'] = 'public, max-age=' + maxAge;
+  return new Response(JSON.stringify(o), { headers: h });
+}
+
+// 页面 HTML 是模块级常量，部署时内容就固定了。
+// 用内容哈希当 ETag：改版后哈希变、浏览器自然拿到新页面；
+// 没改就是 304，省掉每次 60KB 的重复下载。
+// 惰性求值：build.mjs 打包后 index.js 排在 page.js 前面，
+// 顶层直接引用 HTML 会撞上 TDZ（Cannot access 'HTML' before initialization）。
+function djb2(s) {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
+let _etag = null;
+function htmlEtag() {
+  if (_etag === null) _etag = '"' + djb2(HTML) + '"';
+  return _etag;
+}
+
+// 沙箱版（server/app.mjs）用它做「没有 Cron 时的等价物」，和 Worker 的
+// scheduled 走的是同一个函数，不各写一份
+export { warmRound };
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const p = url.pathname;
+    if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
+
+    // 门禁先行：没通过口令的人，下面所有分支都到不了
+    const gate = await gateCheck(request, env, url);
+    if (gate) return gate;
+
+    // /research 与首页共用同一个 HTML：前端按 pathname 决定是整页因子面板
+    // 还是盯盘首页。一份模板，样式和渲染代码不会两边走偏。
+    if (p === '/' || p === '/index.html'
+        || p === '/research' || p === '/research/' || p === '/r' || p === '/r/'
+        || p === '/help' || p === '/help/' || p === '/h' || p === '/h/') {
+      const etag = htmlEtag();
+      if (request.headers.get('If-None-Match') === etag) {
+        return new Response(null, { status: 304, headers: { ETag: etag, Vary: 'Cookie', 'Cache-Control': 'private, no-cache' } });
+      }
+      return new Response(HTML, {
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          // private + Vary:Cookie —— 防止任何中间缓存把「已登录才有的页面」
+          // 回放给没登录的人，把门禁绕过去
+          'Cache-Control': 'private, no-cache, must-revalidate',
+          Vary: 'Cookie',
+          ETag: etag,
+          'X-Robots-Tag': 'noindex, nofollow, noarchive',
+        },
+      });
+    }
+
+    if (p === '/api/hist') {
+      const code = (url.searchParams.get('code') || '').trim();
+      if (!/^\d{6}$/.test(code)) return json({ ok: false, error: 'code 需为 6 位数字' });
+      return serveHist(code, env, ctx);
+    }
+
+    /* 个股日线。和 /api/hist 分成两个接口不是洁癖：那边校验 6 位数字、
+       缓存键 hist-v1/<code>，个股带 sh/hk/gb_ 前缀会既过不了校验、又和 ETF
+       撞同一个键——撞了之后 600519 的图会画出 ETF 的走势，还查不出原因。 */
+    if (p === '/api/stkhist') {
+      return serveStkHist((url.searchParams.get('code') || '').trim(), env, ctx);
+    }
+
+    if (p === '/api/stkpatch') {
+      return serveStkPatch(
+        (url.searchParams.get('code') || '').trim(),
+        (url.searchParams.get('from') || '').replace(/\D/g, '').slice(0, 8),
+        env, ctx,
+      );
+    }
+
+    if (p === '/api/watch') {
+      if (request.method !== 'GET' && request.method !== 'POST') {
+        return json({ ok: false, error: '只支持 GET/POST' });
+      }
+      return serveWatch(request, env);
+    }
+
+    if (p === '/api/research') {
+      return serveResearch(env);
+    }
+
+    if (p === '/api/etfbase') {
+      return serveEtfBase(env);
+    }
+
+    if (p === '/api/idxpe') {
+      // 指数 PE 分位：不带 code 是汇总表，带 code 是单指数曲线
+      return serveIdxPe(env, url);
+    }
+
+    if (p === '/api/events') {
+      return serveEvents(env, ctx);
+    }
+
+    if (p === '/api/status') {
+      return serveStatus(env);
+    }
+
+    if (p === '/api/futprobe') {
+      // 第 1 步：确认 Cloudflare 出口能不能连中金所（只有 http 明文源）
+      return serveFutProbe(url);
+    }
+
+    if (p === '/api/optprobe') {
+      // 东财期权链逐个变体试探：线上拿不到 diff 时的定位工具
+      return serveOptProbe(url);
+    }
+
+    if (p === '/api/fut') {
+      // 期指基差 + 期权合成期货基差 + 前 20 会员多空（后者来自收盘日档）
+      return serveFut(env, ctx);
+    }
+
+    if (p === '/api/futopt') {
+      // 沪深 ETF 期权合成期货基差：g=main 4 个主标的 / g=rest 4 个冷门的
+      return serveFutOpt(url, env, ctx);
+    }
+
+    if (p === '/api/futhist') {
+      // 250 天基差基线（Actions 每天收盘后生成，data 分支静态文件）
+      return serveFutHist(env);
+    }
+
+    if (p === '/api/all') {
+      // 三层：边缘缓存 → KV 最近一次成功 → 现场拉（只在前两者都没有时才等上游）
+      return serveAll(env, ctx);
+    }
+
+    if (p === '/api/overnight') {
+      // 盘前卡：美股收盘 + 外盘期货 + 亚太指数。赛道→ETF 映射在前端用 IDX_GROUPS 做
+      return serveOvernight(env, ctx);
+    }
+
+    if (p === '/api/bond') {
+      // 十年美债收益率（隔夜卡用；单位 %，变动 bp）
+      return serveBond(env, ctx);
+    }
+
+    if (p === '/api/ovprobe') {
+      // 分时/K 线源排障：哪个域能出图、哪只真没分时、代码到底叫什么
+      return serveOvProbe(url);
+    }
+
+    if (p === '/api/shares') {
+      // 份额变化：last / ix / 单只三档，纯透传
+      return serveShares(url, env, ctx);
+    }
+
+    if (p === '/api/mkt') {
+      // 全 A 个股口径的集中度 / 宽度：盘中现算，收盘后读回算好的日档
+      return serveMkt(env, ctx);
+    }
+
+    if (p === '/api/senti') {
+      // 短线情绪：A 类直接看、B 类看绝对值、C 类强制与历史同刻对标
+      return serveSenti(env, ctx, url);
+    }
+
+    if (p === '/api/senti/curve') {
+      // 当日曾触板曲线：慢（两次 push2ex），所以独立于 /api/senti
+      return serveSentiCurve(env, ctx, url);
+    }
+
+    if (p === '/api/ind') {
+      // 某个三级行业的成分股 + 当日涨跌成交额（卡片上点行业名时用）
+      const q = (url.searchParams.get('n') || url.searchParams.get('i') || '').trim();
+      if (!q) return json({ ok: false, code: 'NO_ARG', error: '缺少 n（行业名）或 i（下标）' });
+      return serveInd(q, ctx);
+    }
+
+    if (p === '/api/mktprobe') {
+      // 盘中那条链的诊断口：?t=raw 打上游并计时，?t=agg 用内置样本验算，?t=kv 看快照
+      return serveMktProbe(url, env);
+    }
+
+    if (p === '/api/secdaily') {
+      return request.method === 'POST'
+        ? saveSecDaily(request, env)
+        : loadSecDaily(env);
+    }
+
+    if (p === '/api/quote') {
+      const codes = (url.searchParams.get('codes') || '')
+        .split(',').map((s) => s.trim()).filter((s) => /^\d{5,6}$/.test(s)).slice(0, 60);
+      if (!codes.length) return json({ ok: false, error: 'codes 为空' });
+      try {
+        const diff = await fetchQuote(codes);
+        return json({ ok: true, src: 'eastmoney', raw: diff });
+      } catch (e) {
+        return json({ ok: false, error: String(e.message || e), raw: [] });
+      }
+    }
+
+    /* 港股/美股个股的单只快照。A 股不用它（/api/quote 批量更省），
+       这里只补「点开港美成分股」缺的现价/昨收/成交额三样。 */
+    if (p === '/api/sq') {
+      const sym = (url.searchParams.get('code') || '').trim().toLowerCase();
+      if (!/^(?:hk\d{5}|gb_[a-z][a-z0-9_]{0,7})$/.test(sym)) {
+        return json({ ok: false, error: 'code 非法' });
+      }
+      const bucket = Math.floor(Date.now() / 15000);   // 15 秒一桶，盘中够用
+      const ck = new Request('https://etf-board.internal/sq/v1/' + sym + '/' + bucket);
+      const cache = await getCache();
+      if (cache) {
+        try {
+          const hit = await cache.match(ck);
+          if (hit) return hit;
+        } catch (e) { /* 缓存读失败不影响主流程 */ }
+      }
+      try {
+        const q = await fetchQuoteOne(sym);
+        const res = json({ ok: true, sym, ...q }, 15);
+        if (cache && ctx && typeof ctx.waitUntil === 'function') {
+          try { ctx.waitUntil(cache.put(ck, res.clone())); } catch (e) { /* 忽略 */ }
+        }
+        return res;
+      } catch (e) {
+        return json({ ok: false, sym, error: String(e.message || e) });
+      }
+    }
+
+    if (p === '/api/min') {
+      // 允许带市场前缀（bj920045 这类北交所代码不加前缀会被当深市，新浪返回空）
+      // 港美同理：hk00700 是港股，gb_aapl 是美股，新浪那条接口一个都不认
+      // 指数/期货走 ix_ / ft_ 前缀，由 IDX_META 决定 secid 与时区
+      const rawc = (url.searchParams.get('code') || '').trim().toLowerCase();
+      if (/^(?:hk\d{5}|gb_[a-z][a-z0-9_]{0,7}|ix_[a-z0-9]{2,10}|ft_[a-z0-9]{2,10})$/.test(rawc)) {
+        if ((rawc.startsWith('ix_') || rawc.startsWith('ft_')) && !IDX_META[rawc]) {
+          return json({ ok: false, code: 'BAD_SYM', error: '没有这个指数或期货' });
+        }
+        return serveMin(ctx, rawc);
+      }
+      const mm = /^(sh|sz|bj)?(\d{5,6})$/.exec(rawc);
+      if (!mm) return json({ ok: false, error: 'code 非法' });
+      return serveMin(ctx, (mm[1] || '') + mm[2]);
+    }
+
+    if (p === '/api/top3') {
+      const raw = (url.searchParams.get('codes') || '').trim();
+      const list = raw.split(',').map((x) => x.trim().replace(/^(sh|sz)/i, ''))
+        .filter((x) => /^\d{5,6}$/.test(x));
+      const uniq = [];
+      const seen = {};
+      for (const c of list) { if (!seen[c]) { seen[c] = 1; uniq.push(c); } }
+      if (!uniq.length) return json({ ok: false, error: 'codes 非法' });
+      if (uniq.length > TOP3_MAX) return json({ ok: false, error: '一次最多 ' + TOP3_MAX + ' 只' });
+      return serveTop3(ctx, uniq, env);
+    }
+
+    if (p === '/api/hold') {
+      const code = (url.searchParams.get('code') || '').trim().replace(/^(sh|sz)/i, '');
+      if (!/^\d{5,6}$/.test(code)) return json({ ok: false, error: 'code 非法' });
+      return serveHold(ctx, code, env);
+    }
+
+    // 手动跑一轮预热（Cron 之外的补刀）：换设备/改配置时用来确认链路通不通
+    if (p === '/api/pcfwarm') {
+      try {
+        return json({ ok: true, ...(await warmRound(env)) });
+      } catch (e) {
+        return json({ ok: false, error: String(e.message || e) });
+      }
+    }
+
+    if (p === '/api/speed') {
+      const raw = (url.searchParams.get('codes') || '').trim();
+      const list = raw.split(',').map((s) => s.trim().replace(/^(sh|sz)/i, ''))
+        .filter((s) => /^\d{5,6}$/.test(s));
+      // 去重但不改顺序：前端按成交额排好了，顺序本身是「流动性优先级」，
+      // 服务端返回时保持它，前端就不用再排一次
+      const seen = new Set();
+      const codes = list.filter((c) => (seen.has(c) ? false : (seen.add(c), true)));
+      if (!codes.length) return json({ ok: false, error: 'codes 为空' });
+      return serveSpeed(ctx, codes);
+    }
+
+    if (p === '/api/probe') {
+      const t0 = Date.now();
+      const emP = fetchEM().then((b) => {
+        const j = safeParse(b);
+        return { ok: j ? j.n : 0, ms: Date.now() - t0, src: 'eastmoney', hasIopv: true };
+      }).catch((e) => ({ ok: 0, ms: Date.now() - t0, src: 'eastmoney', err: e.message }));
+      const t1 = Date.now();
+      const snP = fetchSina().then((b) => {
+        const j = safeParse(b);
+        return { ok: j ? j.n : 0, ms: Date.now() - t1, src: 'sina', hasIopv: false };
+      }).catch((e) => ({ ok: 0, ms: Date.now() - t1, src: 'sina', err: e.message }));
+      const [em, sn] = await Promise.all([emP, snP]);
+      return json({
+        eastmoney: em, sina: sn,
+        note: 'ok>0 表示该源在当前离线环境可用。东财额外提供 IOPV/溢价率。',
+      });
+    }
+
+    // 注意 json() 的第二个参数是缓存秒数，不是状态码——想给 404 得自己构造
+    return new Response(JSON.stringify({ ok: false, error: 'not found' }), {
+      status: 404,
+      headers: { ...CORS, 'Content-Type': 'application/json; charset=utf-8' },
+    });
+  },
+
+  /**
+   * Cloudflare Cron Trigger（见 wrangler.toml 的 [triggers]）：
+   * 每分钟一轮 PCF 预热，从 09:00 跑到 16:00（北京时间）。预热完 1718 只大约
+   * 86 轮，之后每轮只读一次进度就返回。沙箱版没有 Cron，由 server/app.mjs
+   * 用同一个 warmRound 定时调用，两边逻辑不重复。
+   */
+  async scheduled(event, env, ctx) {
+    const job = warmRound(env).catch((e) => {
+      console.log('[pcfwarm] ' + String(e && e.message || e));
+      return null;
+    });
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(job);
+    else await job;
+  },
+};

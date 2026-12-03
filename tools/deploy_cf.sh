@@ -83,15 +83,23 @@ fi
 [ -z "$KID" ] && { echo "  KV 不可用，token 是否勾了 Workers KV Storage:Edit？"; exit 1; }
 
 echo "[4/5] 上传 Worker"
-META=$(python3 - "$GITHUB_REPO" "$BRANCH" "$KID" <<'PY'
+# BUILD 打个 manual 前缀：线上 /api/status 一看就知道这次不是 CI 部署的，
+# 免得跟 Actions 的 sha 混淆。
+GIT_SHA=$(git -C "$(dirname "$WORKER_JS")/.." rev-parse --short HEAD 2>/dev/null || echo nogit)
+META=$(python3 - "$GITHUB_REPO" "$BRANCH" "$KID" "$GIT_SHA" <<'PY'
 import json, sys
-repo, branch, kid = sys.argv[1], sys.argv[2], sys.argv[3]
+repo, branch, kid, sha = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 print(json.dumps({
     "main_module": "worker.js",
     "compatibility_date": "2024-11-01",
     "bindings": [
         {"type": "plain_text", "name": "HIST_BASE",
          "text": f"https://raw.githubusercontent.com/{repo}/{branch}"},
+        # 个股日线 bin 在单独的 stk-data 分支（见 wrangler.toml 注释）。
+        # 这里以前漏了，用本脚本部署出去的 Worker 一开个股 K 线就是 500。
+        {"type": "plain_text", "name": "STK_BASE",
+         "text": f"https://raw.githubusercontent.com/{repo}/stk-data"},
+        {"type": "plain_text", "name": "BUILD", "text": f"manual-{sha}"},
         {"type": "kv_namespace", "name": "WATCH", "namespace_id": kid},
     ],
 }))
