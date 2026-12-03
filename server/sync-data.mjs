@@ -239,7 +239,7 @@ async function pullIdxPe(cdn, raw, dist, conc, log) {
  * 判据用 .ready 哨兵里记的 base 日期：manifest.base 变了（每周六重打）才重下
  * 基础包，平时只补增量。失败一律保留旧数据——个股图少一根 K 线不影响别的。
  */
-async function pullStk(repo, dist, log) {
+async function pullStk(repo, dist, log, incDays = 0) {
   const dir = path.join(dist, 'stk');
   const manF = path.join(dir, 'manifest.json');
   const readyF = path.join(dir, '.ready');
@@ -286,9 +286,22 @@ async function pullStk(repo, dist, log) {
   } catch { /* 没有增量也正常 */ }
   if (!idx || !Array.isArray(idx.days) || !idx.days.length) return 0;
 
+  /* 远端 index 必须落到本地。serveStkPatch 是照着它决定读哪几天的分片：
+     以前这里只写 .days（下载进度），index 一直沿用 update-stk 那版，
+     结果 20261202 的分片已经下下来了，接口却只读到 20261201——美股
+     12-02 的收盘明明在文件里，页面上就是不出现。 */
+  await fsp.mkdir(path.join(dir, 'inc'), { recursive: true });
+  await fsp.writeFile(path.join(dir, 'inc', 'index.json'), JSON.stringify(idx));
+
   let done = [];
   try { done = JSON.parse(await fsp.readFile(path.join(dir, 'inc', '.days'), 'utf8')); } catch { /* 首次 */ }
-  const need = idx.days.filter((d) => !done.includes(d));
+  /* 同一天的分片会被重写：update-us 在 06:40 把美股收盘补进「当天」那个分片
+     （20261202-*.bin 从 376 条变成 416 条），文件名没变、.days 里也记过，
+     只按「日期有没有下过」判断就永远拿不到这批美股。--stk-inc N 强制重下
+     最近 N 天；沙箱启动的后台同步默认带 3 天，48 个小文件，几秒钟。 */
+  const need = incDays > 0
+    ? idx.days.slice(-incDays)
+    : idx.days.filter((d) => !done.includes(d));
   if (!need.length) return 0;
 
   const shards = idx.shards || 16;
@@ -401,7 +414,7 @@ export async function syncData(opts = {}) {
     /* 顶层刷完还要看份额单只：mark 相同＝交易日没变，但那批文件可能从没跟上过
        （沙箱里曾经停在 11-12）。pullShares 自己按 last.json 的 d 判，不额外花时间。 */
     await pullShares(cdn, raw, dist, codes, 16, log).catch(() => 0);
-    await pullStk(repo, dist, log).catch(() => 0);
+    await pullStk(repo, dist, log, opts.incDays || 0).catch(() => 0);
     log('已是最新：' + label(man.mark) + '（' + (man.last_trade_date || '') + '），只刷顶层文件');
     return { changed: false, mark: man.mark, skipped: 'up-to-date' };
   }
@@ -431,7 +444,7 @@ export async function syncData(opts = {}) {
   if (!opts.force && !opts.hist && haveHist && !missingTops.length && sameDay) {
     await pullTops(cdn, raw, dist);
     await pullShares(cdn, raw, dist, codes, conc, log).catch(() => 0);
-    await pullStk(repo, dist, log).catch(() => 0);
+    await pullStk(repo, dist, log, opts.incDays || 0).catch(() => 0);
     const files = (await fsp.readdir(histDir)).length;
     await writeState({
       mark: man.mark, last_trade_date: man.last_trade_date,
@@ -473,7 +486,7 @@ export async function syncData(opts = {}) {
   await pullTops(cdn, raw, dist);
   await pullIdxPe(cdn, raw, dist, conc, log).catch(() => 0);
   await pullShares(cdn, raw, dist, codes, conc, log).catch(() => 0);
-  await pullStk(repo, dist, log).catch(() => 0);
+  await pullStk(repo, dist, log, opts.incDays || 0).catch(() => 0);
 
   const sec = ((Date.now() - t0) / 1000).toFixed(0);
   const files = (await fsp.readdir(histDir)).length;
@@ -497,17 +510,23 @@ export async function syncData(opts = {}) {
 
 /** app.mjs 用的后台版：绝不抛错，绝不阻塞请求 */
 export function syncInBackground(log = () => {}) {
-  return syncData({ log }).catch((e) => log('后台同步失败（页面继续用旧数据）：' + ((e && e.message) || e)));
+  /* incDays: 3 —— 增量分片会被同日重写（06:40 的美股批次把收盘补进
+     当天那个文件），只靠 .days 记「下过没有」会一直拿着旧内容。 */
+  return syncData({ log, incDays: 3 }).catch((e) => log('后台同步失败（页面继续用旧数据）：' + ((e && e.message) || e)));
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   const flags = new Set(process.argv.slice(2));
+  const incAt = process.argv.indexOf('--stk-inc');
   try {
     const r = await syncData({
       force: flags.has('--force'),
       hist: flags.has('--hist'),
       check: flags.has('--check'),
+      /* --stk-inc [N]：强制重下最近 N 天增量（默认 3）。改过同日分片的
+         内容（比如美股收盘补进来）时用，不然 .days 会说「已经下过」。 */
+      incDays: incAt > 0 ? (Number(process.argv[incAt + 1]) || 3) : 0,
     });
     if (r && r.failed) process.exit(2);
   } catch (e) {
