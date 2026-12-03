@@ -457,6 +457,22 @@ async function main() {
     const raw = (ARGV[i + 1] && !ARGV[i + 1].startsWith('--')) ? ARGV[i + 1]
       : (process.env.STK_ONLY || '');
     list = raw.split(',').filter(Boolean).map((s) => ({ s: s.trim(), n: s.trim() }));
+  } else if (ARGV.includes('--market')) {
+    /* 只抓一个市场。存在的理由：美股收盘是北京 05:00（冬令时）/ 04:00（夏令时），
+       白天 19:20 那轮永远抓不到当天，所以另开一条 06:40 的流水线只跑美股
+       （见 .github/workflows/update-us.yml）。排序仍按 state 里的 pdate
+       从旧到新：东财对美股有每轮约 460 只的配额，欠账最久的先抓。 */
+    const m = (ARGV[ARGV.indexOf('--market') + 1] || '').toLowerCase();
+    if (!['a', 'hk', 'us'].includes(m)) throw new Error('--market 只支持 a / hk / us');
+    if (!existsSync(UNIVERSE)) throw new Error('缺 ' + UNIVERSE + '，先跑 --universe');
+    const u = JSON.parse(readFileSync(UNIVERSE, 'utf8'));
+    const st = (() => {
+      try { return JSON.parse(readFileSync('dist/stk/state.json', 'utf8')).s || {}; }
+      catch (e) { return {}; }
+    })();
+    const arr = (m === 'us' ? u.us : m === 'hk' ? u.hk : u.a) || [];
+    list = arr.slice().sort((x, y) => (st[x.s] ? st[x.s][0] : 0) - (st[y.s] ? st[y.s][0] : 0));
+    console.log('只抓 ' + m + '：' + list.length + ' 只');
   } else {
     if (!existsSync(UNIVERSE)) throw new Error('缺 ' + UNIVERSE + '，先跑 --universe');
     const u = JSON.parse(readFileSync(UNIVERSE, 'utf8'));

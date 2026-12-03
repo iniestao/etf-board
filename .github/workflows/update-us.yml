@@ -1,0 +1,97 @@
+name: 更新美股日线（收盘后）
+
+# 为什么单独一条
+# ================
+# update-stk 在北京 19:20 跑，那时美股还没开盘（美东 06:20 / 07:20），
+# 抓到的永远是前一交易日的收盘。于是美股在图上的最后一根总比 A 股晚一天：
+# 12-03 下午看辉瑞，最新还是 12-01。
+#
+# 美股收盘 = 北京 05:00（冬令时，EST）/ 04:00（夏令时，EDT）。这里在北京
+# 06:40 再跑一轮，只抓美股，把 12-02 的收盘补进 20261202 那个分片（分片名
+# 跟数据日期走，不跟运行日走，所以会和当天 A 股的分片合并，不会新建一份）。
+#
+# 不碰基线（stk-data 分支）和 manifest：那是 update-stk 的职责。
+
+on:
+  schedule:
+    # UTC 22:40 = 北京 06:40，周二至周六，对应美股周一至周五收盘。
+    # 冬令时收盘 05:00，留 1h40m 给上游出日线；夏令时收盘 04:00，更宽松。
+    # GitHub 的 schedule 常延迟 5~20 分钟，实际落在 06:45~07:00，也来得及。
+    - cron: '40 22 * * 1-5'
+  workflow_dispatch:
+
+concurrency:
+  # 和 update-stk 同一个组：两条线都写 data 分支，串行避免 push 撞车
+  # （concurrency group 在同仓库内跨 workflow 共享）。
+  group: etf-stk
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: alpha/requirements.txt
+
+      - name: 安装依赖
+        run: pip install -r alpha/requirements.txt
+
+      # compute_stk.py 的 --inc 是「按标的覆盖」：分片里本轮没抓到的条目
+      # 原样保留。所以上一版必须先在本地，否则读不到已有分片，合并就成了
+      # 整体覆盖——会把 6000 多只 A 股从分片里抹掉。
+      - name: 取回上一版状态与增量
+        run: |
+          mkdir -p dist/stk/inc
+          if git fetch -q --depth 1 origin +data:refs/remotes/origin/data 2>/dev/null; then
+            git show origin/data:stk/state.json > dist/stk/state.json 2>/dev/null || true
+            git show origin/data:stk/inc/index.json > dist/stk/inc/index.json 2>/dev/null || true
+            for f in $(git ls-tree -r --name-only origin/data stk/inc 2>/dev/null | grep '\.bin$'); do
+              git show "origin/data:$f" > "dist/$f" 2>/dev/null || true
+            done
+            echo "带入上一版增量：$(ls dist/stk/inc/*.bin 2>/dev/null | wc -l) 个分片"
+          fi
+          python3 -c "import json;u=json.load(open('pipeline/stk_universe.json'));print('清单：美股',len(u.get('us') or []),'只')"
+
+      - name: 只抓美股日线
+        run: node pipeline/gen_stk_hist.mjs --market us
+
+      - name: 合并进增量分片
+        run: python3 alpha/compute_stk.py --inc "$(TZ=Asia/Shanghai date +%Y%m%d)" --market us
+
+      - name: 发布到 data 分支
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          git fetch -q --depth 1 origin data
+          git checkout -q -B data FETCH_HEAD
+          git config user.name "etf-board-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p stk/inc
+          cp dist/stk/state.json stk/
+          # manifest 不动：基线版本没变，前端靠它判断本地那批 bin 是不是同一版
+          cp dist/stk/inc/*.bin dist/stk/inc/index.json stk/inc/ 2>/dev/null || true
+          python3 -c "import json,os;d='stk/inc';f=os.path.join(d,'index.json');k=set(json.load(open(f))['days']) if os.path.exists(f) else set();[os.remove(os.path.join(d,n)) for n in os.listdir(d) if n.endswith('.bin') and n.split('-')[0] not in k]"
+          git add -A stk
+          if git diff --cached --quiet; then
+            echo "美股日线没有变化（上游还没出当天数据，下一轮再补）"
+          else
+            git commit -q -m "stk us $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')"
+            git push -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:data
+            echo "已发布：$(ls stk/inc/*.bin 2>/dev/null | wc -l) 个分片，$(du -sh stk | cut -f1)"
+          fi

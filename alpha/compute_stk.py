@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import struct
 import sys
 from collections import Counter
@@ -147,13 +148,28 @@ def read_state() -> dict:
     return {'d': '', 's': {}}
 
 
+def market_of(sym: str) -> str:
+    if sym.startswith('gb_'):
+        return 'us'
+    if sym.startswith('hk'):
+        return 'hk'
+    if re.match(r'^(sh|sz|bj)\d{6}$', sym):
+        return 'a'
+    return 'idx'
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument('--base', action='store_true', help='全量重写 bin + manifest')
     ap.add_argument('--inc', default='', help='增量日期 YYYYMMDD')
+    ap.add_argument('--market', default='',
+                    help='只处理一个市场（a/hk/us）。给 update-us.yml 用：美股收盘后'
+                         '单独跑一轮，raw 里只有美股，分片名按 max 而不是众数')
     args = ap.parse_args()
 
     syms = sorted(p.stem for p in RAW.glob('*.json'))
+    if args.market:
+        syms = [s for s in syms if market_of(s) == args.market]
     if not syms:
         print('没有原始数据，先跑 gen_stk_hist.mjs')
         return
@@ -219,7 +235,14 @@ def main() -> None:
         # （ft_cn）在新加坡 17:00 就切到下一交易日，2026-12-02 17:08 那轮抓到
         # 一根 12-03，把 6263 只 12-02 的数据整批命名成了 20261203，index.days
         # 里 20261202 直接消失。取众数，一只 24 小时品种带不偏六千只。
-        realday = str(Counter(tails).most_common(1)[0][0]) if tails else str(last_seen or day)
+        if args.market == 'us':
+            # 只抓美股时没有 ft_cn 那种会切到下一交易日的 24 小时品种，用 max
+            # 比众数准：本轮只补到 3 只时，827 只旧数据会把众数拉回昨天，
+            # 新行就写进昨天那个分片里（前端仍能读到，但分片名和内容日期
+            # 对不上，排查时非常费劲）。
+            realday = str(max(tails)) if tails else str(last_seen or day)
+        else:
+            realday = str(Counter(tails).most_common(1)[0][0]) if tails else str(last_seen or day)
         if realday != day:
             print(f'  数据最新 {realday}（运行日 {day}），分片按 {realday} 命名')
 
@@ -261,7 +284,12 @@ def main() -> None:
         # 只覆盖本轮抓到的标的：抓取会有 1%~10% 的缺口，整份覆盖会把没抓到的
         # 从 state 里抹掉，下一轮它们就成了「没有上一次收盘」的新标的，一直被
         # 跳过、直到重打基线。2026-12-01 覆盖率 83.7% 那次差点就这么干。
-        STATE.write_text(json.dumps({'d': realday, 's': merged}, separators=(',', ':')))
+        # d 是「全市场最新日」。只抓美股的批次在早上跑，拿到的日期是美股的
+        # 前一交易日（A 股已经到 12-03、美股才 12-02），直接写 realday 会把
+        # 全局水位拉回去。取两者最大。
+        prev_d = str(state.get('d') or '')
+        STATE.write_text(json.dumps({'d': max(prev_d, realday) if prev_d else realday, 's': merged},
+                                    separators=(',', ':')))
         print(f'增量 {realday}: 新增 {n_add} 只 / 整段替换 {n_full} 只 / 无变化 {n_skip} 只 / '
               f'状态 {len(merged)} 只（本轮抓到 {len(new_state)}，沿用旧 {len(merged) - len(new_state)}）/ '
               f'{len(buckets)} 个分片 / {sum(p.stat().st_size for p in INC.glob(realday + "-*.bin")) // 1024} KB')
