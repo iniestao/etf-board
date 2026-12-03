@@ -252,6 +252,12 @@ async function main() {
       const res = calc(pts);
       if (!res) {
         blank++;
+        /* 抓回来的是一张空表，不等于这只指数没有 PE。WAF 封禁时经常返 200
+           但 data 为空，12-02 那轮 105 只就这样把沪深300(13.3)、中证500(21.81)
+           全写成了 null，整张估值表见底。旧版有 PE 的一律沿用，只对从没算出
+           过 PE 的（债券指数）才写 no-pe。 */
+        const prev = oldBy.get(code);
+        if (prev && prev.pe != null) { items.push(prev); continue; }
         items.push({ c: code, n: meta.n || '', e: meta.e || 0, pe: null, why: 'no-pe' });
         continue;
       }

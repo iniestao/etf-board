@@ -22,6 +22,7 @@ import argparse
 import json
 import struct
 import sys
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -168,6 +169,7 @@ def main() -> None:
         prev_state = state.get('s', {})
         n_add = n_full = n_skip = 0
         last_seen = 0
+        tails: list[int] = []
         for sym in syms:
             df = load(sym)
             if df is None:
@@ -175,6 +177,7 @@ def main() -> None:
             df = with_indicators(df)
             dates, vals = tail_rows(df)
             last_seen = max(last_seen, int(dates[-1]))
+            tails.append(int(dates[-1]))
             prev = state.get('s', {}).get(sym)
             pdate, pclose = (int(prev[0]), float(prev[1])) if prev else (0, 0.0)
             last_d = int(dates[-1])
@@ -212,7 +215,11 @@ def main() -> None:
         # 延迟十几个小时（2026-11-30 那轮 17:20 的 cron 到次日 06:38 才跑），
         # 那时 --inc 传的是新的一天，但 K 线里最新还是上一交易日。分片名写成
         # 运行日，前端按 days 过滤时就会把已经补过的那根再取一遍。
-        realday = str(last_seen) if last_seen else day
+        # 分片名取「多数标的的最后一根日期」，不是全市场最大值。A50 期指
+        # （ft_cn）在新加坡 17:00 就切到下一交易日，2026-12-02 17:08 那轮抓到
+        # 一根 12-03，把 6263 只 12-02 的数据整批命名成了 20261203，index.days
+        # 里 20261202 直接消失。取众数，一只 24 小时品种带不偏六千只。
+        realday = str(Counter(tails).most_common(1)[0][0]) if tails else str(last_seen or day)
         if realday != day:
             print(f'  数据最新 {realday}（运行日 {day}），分片按 {realday} 命名')
 

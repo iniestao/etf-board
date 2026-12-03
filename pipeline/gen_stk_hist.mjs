@@ -316,8 +316,18 @@ function dropUnclosed(sym, bars) {
        北京 05:30（冬令时 05:00 收盘 + 半小时缓冲）之前，美东还停在昨天，
        最后一根若是「北京昨天」就是盘中快照。19:20 的 cron 本来碰不到，
        但 GitHub 的 schedule 在这个仓库能晚十几个小时，凌晨那轮正好落在
-       美股盘中——12-01 那根 10:40 的指数价就是这么写进去的，同一个坑。 */
+       美股盘中——12-01 那根 10:40 的指数价就是这么写进去的，同一个坑。
+
+       欧股混在 gb_ 里（德国 ETF 的 ADS/BAS、法国 ETF 的 ACA/SAF），
+       交易时段是北京 16:00~次日 00:30，17:08 抓回来的「今天」就是盘中价：
+       12-02 那轮 14 只欧股全被写成了 10:08 CET 的报价。日期 >= 北京今天的
+       一律剔掉——正常收盘后抓，最后一根只会是昨天或更早。 */
     const bj = new Date(Date.now() + 8 * 3600 * 1000);
+    const today = bj.getUTCFullYear() * 10000 + (bj.getUTCMonth() + 1) * 100 + bj.getUTCDate();
+    let cut = 0;
+    while (cut < bars.length && bars[bars.length - 1 - cut][0] >= today) cut++;
+    if (cut) bars = bars.slice(0, bars.length - cut);
+    if (!bars.length) return bars;
     const hhmm = bj.getUTCHours() * 100 + bj.getUTCMinutes();
     if (hhmm >= 530) return bars;
     const y = new Date(bj.getTime() - 24 * 3600 * 1000);
