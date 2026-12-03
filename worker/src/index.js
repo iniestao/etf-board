@@ -1,4 +1,5 @@
 import { HTML } from './page.js';
+import { stkPatchRows } from './stk1.js';
 import { IDX_GROUPS } from './idx_data.js';
 import { MKT_HIST } from './mkt_hist.js';
 import { MKT_IND_NAMES, MKT_IND_OF, MKT_IND_MEM, MKT_STK_NAME } from './mkt_ind.js';
@@ -749,42 +750,16 @@ async function readStkAsset(env, key, remote) {
   }
 }
 
-/** 在 STK1 分片里找某只：一遍扫出各条的偏移（几百条），再二分 sym */
-function stkEntries(buf, sym) {
-  const dv = new DataView(buf);
-  if (buf.byteLength < 8 || dv.getUint32(0, false) !== 0x53544B31) return null;   // 'STK1'
-  const n = dv.getUint32(4, true);
-  const offs = [];
-  let off = 8;
-  for (let i = 0; i < n && off + 12 <= buf.byteLength; i++) {
-    const k = dv.getInt32(off + 8, true);
-    let s = '';
-    for (let j = 0; j < 8; j++) {
-      const b = dv.getUint8(off + j);
-      if (!b) break;
-      s += String.fromCharCode(b);
-    }
-    offs.push(s);
-    off += 12 + k * 72;
-  }
-  let lo = 0, hi = offs.length - 1, at = -1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (offs[mid] === sym) { at = mid; break; }
-    if (offs[mid] < sym) lo = mid + 1; else hi = mid - 1;
-  }
-  if (at < 0) return null;
-  let p = 8;
-  for (let i = 0; i < at; i++) p += 12 + dv.getInt32(p + 8, true) * 72;
-  return { n: dv.getInt32(p + 8, true), off: p + 12, dv };
-}
-
+/* STK1 的解析搬去 stk1.js 了：那段布局约定出过一次线上事故（见文件头注释），
+   放在这里没法单测——测试要起一个 Worker 才能跑到它。 */
 async function serveStkPatch(code, from, env, ctx) {
   const sym = String(code || '').toLowerCase();
   if (!STK_SYM_RE.test(sym)) return json({ ok: false, code: 'BAD_SYM', error: '代码格式不对' });
   if (!histSource(env)) return json({ ok: false, code: 'NO_HIST', error: '未配置历史数据源' });
 
-  const KEY = 'stk-patch-v1/' + sym + '/' + (from || '0');
+  /* v2：v1 的响应是按错位布局拼出来的（见 stk1.js 文件头），缓存里全是
+     坏行。改 key 让旧条目自然过期，否则修完还得等 3600s 才生效。 */
+  const KEY = 'stk-patch-v2/' + sym + '/' + (from || '0');
   const cache = await getCache();
   if (cache) {
     try {
@@ -814,15 +789,10 @@ async function serveStkPatch(code, from, env, ctx) {
       if (!o) continue;
       buf = await new Response(o.body).arrayBuffer();
     } catch (e) { continue; }
-    const hit = stkEntries(buf, sym);
-    if (!hit) continue;
-    if (hit.n >= 400) full = true;         // 整段替换（复权基座变了）
-    for (let i = 0; i < hit.n; i++) {
-      const p = hit.off + i * 72;
-      const row = [hit.dv.getInt32(p, true)];
-      for (let c = 0; c < 17; c++) row.push(hit.dv.getFloat32(p + 4 + c * 4, true));
-      rows.push(row);
-    }
+    const got = stkPatchRows(buf, sym);
+    if (!got) continue;
+    if (got.n >= 400) full = true;         // 整段替换（复权基座变了）
+    for (const r of got.rows) rows.push(r);
     if (full) break;
   }
 

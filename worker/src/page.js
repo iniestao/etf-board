@@ -7419,11 +7419,35 @@ function mktOf(sym){
   return { tag: 'A 股', seg: '09:30–11:30 / 13:00–15:00' };
 }
 
+/* 增量行的守门人。
+   一行固定是 [日期, 17 列]：日期必须是 8 位 yyyymmdd，OHLC 必须为正且
+   高 ≥ 低。2026-12-03 那张「日期 1068-98-15、均线插到轴底」的图，根因在
+   Worker 拼行时按错位布局取字节（见 stk1.js 文件头），但前端原本
+   对补丁行**零校验**，一行坏数据就能把 dates 和整列写穿、纵轴被打到 1.0。
+   这里补一道：坏行整行丢掉——宁可少一根，也不要整张图陪葬。 */
+function stkOkYmd(v){
+  if (!(v >= 19900101 && v <= 21001231)) return false;
+  var m = Math.floor(v / 100) % 100, d = v % 100;
+  return m >= 1 && m <= 12 && d >= 1 && d <= 31;
+}
+/* minDate 给了就要求严格更新（合并时用，顺便把重复日期去重） */
+function stkRowOk(r, minDate){
+  if (!r || r.length < STK_FIELDS.length + 1) return false;
+  if (!stkOkYmd(r[0])) return false;
+  if (minDate && r[0] <= minDate) return false;
+  var o = +r[1], h = +r[2], l = +r[3], c = +r[4];
+  if (!(o > 0) || !(h > 0) || !(l > 0) || !(c > 0)) return false;
+  return h >= l;
+}
+
 /* STK1 增量行（[日期, 17 列]）→ 与 parseHist 同构的对象 */
 function stkRowHist(code, rows){
+  var keep = [], i;
+  for (i = 0; i < (rows || []).length; i++) if (stkRowOk(rows[i], 0)) keep.push(rows[i]);
+  rows = keep;
   var n = rows.length, dates = new Int32Array(n), col = {}, k;
   for (k = 0; k < STK_FIELDS.length; k++) col[STK_FIELDS[k]] = new Float32Array(n);
-  for (var i = 0; i < n; i++){
+  for (i = 0; i < n; i++){
     var r = rows[i];
     dates[i] = r[0];
     for (k = 0; k < STK_FIELDS.length; k++) col[STK_FIELDS[k]][i] = r[1 + k];
@@ -7435,9 +7459,15 @@ function stkRowHist(code, rows){
 function stkMerge(raw, j){
   var rows = (j && j.rows) || [];
   if (!rows.length) return raw;
-  if (j.full && rows.length >= 400) return stkRowHist(raw.code || (H.stk && H.stk.sym), rows);
-  var last = raw.dates[raw.n - 1], add = [], i;
-  for (i = 0; i < rows.length; i++) if (rows[i][0] > last) add.push(rows[i]);
+  if (j.full && rows.length >= 400){
+    var rep = stkRowHist(raw.code || (H.stk && H.stk.sym), rows);
+    if (rep.n >= 400) return rep;         // 过滤后还够长才认，否则宁可留着旧基线
+  }
+  var last = raw.dates[raw.n - 1], add = [], cur = last, i;
+  for (i = 0; i < rows.length; i++){
+    if (!stkRowOk(rows[i], cur)) continue;
+    add.push(rows[i]); cur = rows[i][0];
+  }
   if (!add.length) return raw;
   var n = raw.n + add.length, dates = new Int32Array(n);
   dates.set(raw.dates, 0);
@@ -8305,13 +8335,28 @@ function hDraw(){
   for (i = i0; i < n; i++){
     if (isFinite(lo[i]) && lo[i] < pmin) pmin = lo[i];
     if (isFinite(hi[i]) && hi[i] > pmax) pmax = hi[i];
-    if (isFinite(m20[i])){ if (m20[i] < pmin) pmin = m20[i]; if (m20[i] > pmax) pmax = m20[i]; }
-    if (isFinite(m60[i])){ if (m60[i] < pmin) pmin = m60[i]; if (m60[i] > pmax) pmax = m60[i]; }
-    if (H.ov.boll && isFinite(bu[i]) && isFinite(bl[i])){
-      if (bu[i] < pmin) pmin = bu[i];
-      if (bl[i] > pmax) pmax = bl[i];
-    }
     if (isFinite(vol[i]) && vol[i] > vmax) vmax = vol[i];
+  }
+  /* 均线与布林只在「离价格区间不远」时才参与定标。滚动窗口的均值必然落在
+     窗口的最高最低之间，一条 ma20 跑到 1.0（同期价格 28）只可能是那一列
+     坏了——2026-12-03 的纵轴 -0.200~32.21 就是这么被打穿的，图上还多出
+     一条从顶部直插到底的竖线（就是那条掉到 1.0 的均线）。留 0.5×~1.5×
+     的余量，给布林上下轨这种会略微越界的指标。 */
+  var gl = (isFinite(pmin) && pmin > 0) ? pmin * 0.5 : -Infinity;
+  var gh = (isFinite(pmax) && pmax > 0) ? pmax * 1.5 : Infinity;
+  for (i = i0; i < n; i++){
+    if (isFinite(m20[i]) && m20[i] >= gl && m20[i] <= gh){
+      if (m20[i] < pmin) pmin = m20[i];
+      if (m20[i] > pmax) pmax = m20[i];
+    }
+    if (isFinite(m60[i]) && m60[i] >= gl && m60[i] <= gh){
+      if (m60[i] < pmin) pmin = m60[i];
+      if (m60[i] > pmax) pmax = m60[i];
+    }
+    if (H.ov.boll && isFinite(bu[i]) && isFinite(bl[i])){
+      if (bu[i] >= gl && bu[i] < pmin) pmin = bu[i];
+      if (bl[i] <= gh && bl[i] > pmax) pmax = bl[i];
+    }
   }
   if (!isFinite(pmin) || !isFinite(pmax) || pmax <= pmin){ pmin = 0; pmax = 1; }
   var pad = (pmax - pmin) * 0.04;
@@ -8389,8 +8434,8 @@ function hDraw(){
   var ticks = Math.min(plotW < 300 ? 3 : (plotW < 520 ? 4 : 5), cnt);
   for (var t = 0; t < ticks; t++){
     var idx = i0 + Math.round((cnt - 1) * t / Math.max(1, ticks - 1));
-    var ds = String(d.dates[idx]);
-    var label = ds.slice(0, 4) + '-' + ds.slice(4, 6);
+    var dvi = d.dates[idx];
+    var label = stkOkYmd(dvi) ? String(dvi).slice(0, 4) + '-' + String(dvi).slice(4, 6) : '';
     ctx.textAlign = t === 0 ? 'left' : (t === ticks - 1 ? 'right' : 'center');
     var tx = Math.max(padL, Math.min(padL + plotW, xOf(idx)));
     ctx.fillText(label, tx, Ht - padB + 2);
@@ -8480,8 +8525,12 @@ function hLegend(idx){
     return;
   }
 
-  var ds = String(d.dates[idx]);
-  var dt = ds.slice(0,4) + '-' + ds.slice(4,6) + '-' + ds.slice(6,8);
+  /* 日期只认 8 位 yyyymmdd。原来直接 slice 三段，一行坏数据会被切成
+     「1068-98-15」这种看着像日期、其实不是的东西——比空着更误导。 */
+  var dvv = d.dates[idx];
+  var dt = stkOkYmd(dvv)
+    ? String(dvv).slice(0,4) + '-' + String(dvv).slice(4,6) + '-' + String(dvv).slice(6,8)
+    : '日期异常';
   var chg = hChgPct(c, idx);
   var hc = HC.up;
   leg.innerHTML =

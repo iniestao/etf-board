@@ -240,9 +240,18 @@ try {
 } catch { /* 不在 git 仓库里（解压的源码包）就留 nogit */ }
 const BUILD = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z') + ' ' + sha;
 
+/* STK1 的解析现在单独一个文件（为了能被 tools/test_stk1.mjs 直接 import），
+   粘贴部署没有模块解析，所以这里把它的函数体原样内联进来。 */
+const stk1 = readFileSync('src/stk1.js', 'utf8')
+  .replace(/^export /gm, '')
+  .trimEnd();
+
 const out = core
   .replace("'__BUILD_V__'", "'" + BUILD + "'")
   .replace(/^import \{ HTML \} from '\.\/page\.js';\n\n?/m, '')
+  .replace(/^import \{ stkPatchRows \} from '\.\/stk1\.js';\n/m, '')
+  + '\n// ---- 内联的 STK1 解析（由 build.mjs 生成，勿手改）----\n'
+  + stk1 + '\n'
   + '\n// ---- 内联的前端页面（由 build.mjs 生成，勿手改）----\n'
   + 'const HTML = `' + html + '`;\n';
 
