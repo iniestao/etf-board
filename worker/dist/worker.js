@@ -13656,9 +13656,10 @@ async function serveStkPatch(code, from, env, ctx) {
   if (!STK_SYM_RE.test(sym)) return json({ ok: false, code: 'BAD_SYM', error: '代码格式不对' });
   if (!histSource(env)) return json({ ok: false, code: 'NO_HIST', error: '未配置历史数据源' });
 
-  /* v2：v1 的响应是按错位布局拼出来的（见 stk1.js 文件头），缓存里全是
-     坏行。改 key 让旧条目自然过期，否则修完还得等 3600s 才生效。 */
-  const KEY = 'stk-patch-v2/' + sym + '/' + (from || '0');
+  /* v3：数据一天至少更新两次（19:20 全市场、06:40 只补美股），v2 的 1 小时
+     缓存会让早上补进来的美股收盘最多晚一小时才被看到。有效期降到 10 分钟；
+     同时换 key，让已经在缓存里的 12-01 旧响应立刻失效。 */
+  const KEY = 'stk-patch-v3/' + sym + '/' + (from || '0');
   const cache = await getCache();
   if (cache) {
     try {
@@ -13695,7 +13696,7 @@ async function serveStkPatch(code, from, env, ctx) {
     if (full) break;
   }
 
-  const res = json({ ok: true, code: sym, rows, full, n: rows.length, days: days.length }, 3600);
+  const res = json({ ok: true, code: sym, rows, full, n: rows.length, days: days.length }, 600);
   if (cache) {
     try {
       const p = cache.put(KEY, res.clone());
@@ -18581,7 +18582,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-12-03T08:56:46Z 84f1a457-dirty';
+const INLINE_BUILD = '2026-12-03T10:10:05Z 5de37cae-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;
