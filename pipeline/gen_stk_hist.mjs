@@ -217,6 +217,42 @@ async function fromTencent(sym) {
     .filter((b) => b[1] > 0 && b[4] > 0);
 }
 
+/* 腾讯美股「最后一天」：usfqkline 的 qfqday 对美股只给首尾两根（2011-06-02
+   的基准 + 最新一天），拿不了整段历史，但正好能补东财缺的那一天。
+   2026-12-04 实测：东财 PFE / MSFT 停在 12-02，腾讯已经是 12-03。 */
+async function tencentLastUS(sym) {
+  if (!sym.startsWith('gb_')) return null;
+  const code = 'us' + sym.slice(3).toUpperCase();
+  const u = 'https://ifzq.gtimg.cn/appstock/app/usfqkline/get?param=' + code + ',day,,,8,qfq';
+  try {
+    const r = await fetch(u, { headers: TX_UA, signal: AbortSignal.timeout(10000) });
+    if (!r.ok) return null;
+    const j = JSON.parse(await r.text());
+    const node = j && j.data && j.data[code];
+    const rows = node && (node.qfqday || node.day);
+    if (!Array.isArray(rows) || !rows.length) return null;
+    const a = rows[rows.length - 1];
+    const b = [+String(a[0]).replace(/-/g, ''), +a[1], +a[3], +a[4], +a[2], +a[5], NaN];
+    return b[1] > 0 && b[4] > 0 ? b : null;
+  } catch (e) { return null; }
+}
+
+/* 东财的美股日线偶尔比腾讯晚半天（2026-12-03 的 PFE / MSFT 到次日 09:00
+   还是 12-02，腾讯收盘价已经出来）。fromTencent 因为「少于 5 根」拒绝
+   usfqkline，所以它其实从来兜不住美股——这里只取最后一根接上去。
+   成交额腾讯不给，留 NaN。当天的那根不补：可能是盘中快照。 */
+async function patchLastFromTencent(sym, bars) {
+  if (!bars.length) return bars;
+  const t = await tencentLastUS(sym);
+  if (!t) return bars;
+  if (t[0] <= bars[bars.length - 1][0]) return bars;
+  const bj = new Date(Date.now() + 8 * 3600 * 1000);
+  const today = bj.getUTCFullYear() * 10000 + (bj.getUTCMonth() + 1) * 100 + bj.getUTCDate();
+  if (t[0] >= today) return bars;
+  bars.push(t);
+  return bars;
+}
+
 /* 新浪兜底：只有 A 股（含北交所），只有 OHLCV。
    北交所必须放行：腾讯的 bj 日线只给 1 根（实测 2026-12-01），东财一抖
    就没有第二条路，而新浪的 bj920xxx 是完整的——当初这条正则漏了 bj，
@@ -391,6 +427,9 @@ async function grab(sym) {
         if (bars && bars.length) {
           const out = dropUnclosed(sym, toShares(sym, bars));
           if (t.check && !sameInstrument(sym, out)) continue;
+          /* 美股：东财 / 新浪都可能比腾讯慢一天，补最后一根（只补一根，
+             历史仍用主源，避免两家的复权口径混在一段里）。 */
+          if (sym.startsWith('gb_')) await patchLastFromTencent(sym, out);
           return out;
         }
       } catch (e) { /* 换下一次 / 下一个源 */ }
