@@ -24,6 +24,11 @@
 
 /** 在 STK1 分片里找某只：一遍扫出各条的偏移（几百条），再二分 sym */
 export function stkEntries(buf, sym) {
+  /* 分片的 sym 字段只有 8 字节，而 ix_hstech（恒生科技）有 9 个字符，
+     落盘时被 ljust(8)[:8] 截成 ix_hstec。前端一直拿 9 字符的名字来查，
+     这只指数就永远读不到增量——2026-12-03 补指数时才发现。
+     落盘名是唯一的，这里做一次映射；基线文件名不截断，不受影响。 */
+  if (sym === 'ix_hstech') sym = 'ix_hstec';
   const dv = new DataView(buf);
   if (buf.byteLength < 8 || dv.getUint32(0, false) !== 0x53544b31) return null;   // 'STK1'
   const n = dv.getUint32(4, true);

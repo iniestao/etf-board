@@ -154,6 +154,9 @@ if (!fs.existsSync(binPath)) {
     if (at < 0) continue;
     const m = dv.getInt32(at + 8, true);
     if (at + 12 + m * 72 > buf.byteLength) continue;
+    /* 只有一根时分片布局和错位读法完全等价（日期 4B 后紧跟 17 列），
+       构造不出错位样本，跳过。 */
+    if (m < 2) continue;
     for (let i = 0; i < m; i++) {
       const p = at + 12 + i * 72;
       const row = [dv.getInt32(p, true)];
@@ -165,12 +168,21 @@ if (!fs.existsSync(binPath)) {
 
   const m1 = FE.stkMerge(raw, { rows: goodRows, full: false });
   ok(m1.n === raw.n + goodRows.length, `正常行没合上（${raw.n} + ${goodRows.length} → ${m1.n}）`);
-  ok(m1.dates[m1.n - 1] === 20261201, `末根日期 ${m1.dates[m1.n - 1]} != 20261201`);
-  ok(Math.abs(m1.col.close[m1.n - 1] - 28.27) < 0.01, `末根收盘 ${m1.col.close[m1.n - 1]}`);
-  ok(Math.abs(m1.col.open[m1.n - 1] - 28.58) < 0.01, `末根开盘 ${m1.col.open[m1.n - 1]}`);
-  ok(Math.abs(m1.col.close[m1.n - 2] - 28.59) < 0.01, `前一根收盘 ${m1.col.close[m1.n - 2]}`);
+  /* 期望值跟着分片走，不写死某一天的收盘：增量每天在长，写死 12-01 的
+     28.27 到 12-04 就必然红一次（已经发生过）。 */
+  const lastRow = goodRows[goodRows.length - 1];
+  const prevClose = goodRows.length > 1
+    ? goodRows[goodRows.length - 2][4] : raw.col.close[raw.n - 1];
+  ok(m1.dates[m1.n - 1] === lastRow[0], `末根日期 ${m1.dates[m1.n - 1]} != ${lastRow[0]}`);
+  ok(Math.abs(m1.col.close[m1.n - 1] - lastRow[4]) < 0.01,
+    `末根收盘 ${m1.col.close[m1.n - 1]} != ${lastRow[4]}`);
+  ok(Math.abs(m1.col.open[m1.n - 1] - lastRow[1]) < 0.01,
+    `末根开盘 ${m1.col.open[m1.n - 1]} != ${lastRow[1]}`);
+  ok(Math.abs(m1.col.close[m1.n - 2] - prevClose) < 0.01,
+    `前一根收盘 ${m1.col.close[m1.n - 2]} != ${prevClose}`);
   const chg = (m1.col.close[m1.n - 1] / m1.col.close[m1.n - 2] - 1) * 100;
-  ok(Math.abs(chg + 1.12) < 0.02, `末根涨跌 ${chg.toFixed(2)}% != -1.12%`);
+  const want = (lastRow[4] / prevClose - 1) * 100;
+  ok(Math.abs(chg - want) < 0.02, `末根涨跌 ${chg.toFixed(2)}% != ${want.toFixed(2)}%`);
   // 均线不能被任何一列污染（事故里 ma20 读到 adj_ratio = 1.0）
   let maMin = Infinity, pxMin = Infinity, pxMax = 0;
   for (let i = 0; i < m1.n; i++) {
