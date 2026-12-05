@@ -76,7 +76,11 @@ if (fs.existsSync(INC)) {
         ok(r.length === 18, `${f}/${e.sym}: 行宽 ${r.length} != 18`);
         ok(isYmd(r[0]), `${f}/${e.sym}: 日期不是 yyyymmdd（${r[0]}）`);
         ok(r[0] > prev, `${f}/${e.sym}: 日期不递增（${prev} → ${r[0]}）`);
-        ok(r[0] <= day, `${f}/${e.sym}: 日期 ${r[0]} 晚于分片名 ${day}`);
+        /* 期货夜盘归入下一交易日：A50（ft_cn）在新加坡 17:00 就切到次日，
+           周五夜盘那根甚至落在下周一。只有 ft_ 允许晚于分片名。 */
+        if (!e.sym.startsWith('ft_')) {
+          ok(r[0] <= day, `${f}/${e.sym}: 日期 ${r[0]} 晚于分片名 ${day}`);
+        }
         prev = r[0];
         const [o, h, l, c, v] = [r[1], r[2], r[3], r[4], r[5]];
         ok(o > 0 && h > 0 && l > 0 && c > 0, `${f}/${e.sym}/${r[0]}: OHLC 非正 (${o},${h},${l},${c})`);
@@ -166,8 +170,19 @@ if (!fs.existsSync(binPath)) {
   }
   ok(goodRows.length > 0, '分片里没有 gb_pfe 的正常行');
 
-  const m1 = FE.stkMerge(raw, { rows: goodRows, full: false });
-  ok(m1.n === raw.n + goodRows.length, `正常行没合上（${raw.n} + ${goodRows.length} → ${m1.n}）`);
+  /* 增量里出现 500 根整段替换时（美股复权基座变了，2026-12-05 有 516 只），
+     Worker 会清掉之前几天的零散行、只留整段，前端也必须按 full 走。 */
+  const isFull = goodRows.length >= 400;
+  const m1 = FE.stkMerge(raw, { rows: goodRows, full: isFull });
+  if (isFull) {
+    ok(m1.n >= 400 && m1.n <= goodRows.length, `整段替换行数异常 ${m1.n}（源 ${goodRows.length}）`);
+    for (let i = 1; i < m1.n; i++) {
+      ok(m1.dates[i] > m1.dates[i - 1],
+        `整段替换后日期倒流 ${m1.dates[i - 1]} → ${m1.dates[i]}`);
+    }
+  } else {
+    ok(m1.n === raw.n + goodRows.length, `正常行没合上（${raw.n} + ${goodRows.length} → ${m1.n}）`);
+  }
   /* 期望值跟着分片走，不写死某一天的收盘：增量每天在长，写死 12-01 的
      28.27 到 12-04 就必然红一次（已经发生过）。 */
   const lastRow = goodRows[goodRows.length - 1];

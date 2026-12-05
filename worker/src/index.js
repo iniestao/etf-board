@@ -760,7 +760,9 @@ async function serveStkPatch(code, from, env, ctx) {
   /* v3：数据一天至少更新两次（19:20 全市场、06:40 只补美股），v2 的 1 小时
      缓存会让早上补进来的美股收盘最多晚一小时才被看到。有效期降到 10 分钟；
      同时换 key，让已经在缓存里的 12-01 旧响应立刻失效。 */
-  const KEY = 'stk-patch-v3/' + sym + '/' + (from || '0');
+  /* v4：v3 的响应把「整段替换前的零散行」也拼在前面，日期倒流。
+     2026-12-05 有 516 只美股进了整段替换，缓存里全是这种坏序列。 */
+  const KEY = 'stk-patch-v4/' + sym + '/' + (from || '0');
   const cache = await getCache();
   if (cache) {
     try {
@@ -792,9 +794,17 @@ async function serveStkPatch(code, from, env, ctx) {
     } catch (e) { continue; }
     const got = stkPatchRows(buf, sym);
     if (!got) continue;
-    if (got.n >= 400) full = true;         // 整段替换（复权基座变了）
+    if (got.n >= 400) {
+      /* 整段替换（复权基座变了）：这一天的 500 根从 2024 年一路排到最新，
+         前面几天拼进来的零散行是旧复权口径的残片，接在后面日期会倒流
+         （2026-12-03 → 2024-12-06），前端定标和横轴全乱。整段接管前先清空。
+         也不能 break：后面还有 days 的单根增量（2026-12-05 起的每个交易日），
+         一 break 就永远读不到，美股会卡在整段替换那天。
+         2026-12-05 那次 516 只美股集体复权，18.5MB 的分片就是这么来的。 */
+      rows.length = 0;
+      full = true;
+    }
     for (const r of got.rows) rows.push(r);
-    if (full) break;
   }
 
   const res = json({ ok: true, code: sym, rows, full, n: rows.length, days: days.length }, 600);

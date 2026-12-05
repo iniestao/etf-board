@@ -7460,7 +7460,15 @@ function stkMerge(raw, j){
   var rows = (j && j.rows) || [];
   if (!rows.length) return raw;
   if (j.full && rows.length >= 400){
-    var rep = stkRowHist(raw.code || (H.stk && H.stk.sym), rows);
+    /* 整段替换的 500 行必须按日期重排去重再建图：旧版 Worker 会把替换前
+       那几天的零散行留在最前面，日期从 2026-12 倒回 2024-12（2026-12-05
+       有 516 只美股中招）。这里兜一道，缓存回放旧响应也不会画歪。 */
+    var sorted = rows.slice().sort(function(a, b){ return a[0] - b[0]; });
+    var uniq = [], prev = 0, ii;
+    for (ii = 0; ii < sorted.length; ii++){
+      if (stkRowOk(sorted[ii], prev)){ uniq.push(sorted[ii]); prev = sorted[ii][0]; }
+    }
+    var rep = stkRowHist(raw.code || (H.stk && H.stk.sym), uniq);
     if (rep.n >= 400) return rep;         // 过滤后还够长才认，否则宁可留着旧基线
   }
   var last = raw.dates[raw.n - 1], add = [], cur = last, i;
