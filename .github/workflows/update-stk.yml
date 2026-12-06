@@ -155,6 +155,10 @@ jobs:
               echo "::warning::没有上一版 stk-data，本轮美股基线缺失"
             fi
             rm -rf "$PREV" || true
+            # 继承来的 gb_*.bin 停在上一版基线日期（可能 7~14 天前）。
+            # 前端 from 用的是 bin 最后一根，serveStkPatch 只回最近 10 天，
+            # bin 太旧会把窗口外的增量永远隔断，先用 inc 并到最新。
+            python3 alpha/merge_us_bins.py dist/stk dist/stk/inc
             python3 alpha/compute_stk.py --base
             # --base 写的 manifest 只含 A 股/港股，把美股条目并回来
             python3 alpha/merge_manifest.py dist/stk/manifest.json /tmp/stk_man_prev.json
