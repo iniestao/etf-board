@@ -4,6 +4,13 @@ name: 更新个股日线
 # 那边已经跑 45~55 分钟，再塞 5580 只日线会直接把 60 分钟的 job 上限撞破
 # （2026-11-28 首次合并上线就是这么超时的，整轮发布被砍掉）。
 #
+# 只抓 A 股 + 港股，美股不归这条线。这条 cron 是北京 19:20（美东 06:20 盘前），
+# GitHub 的 schedule 又经常延迟几个小时——2026-12-04 那轮延迟 8h27m、实际跑到
+# 美东 14:47 盘中，把辉瑞 28.77 的盘中价写进当日分片；次日收盘价 28.86 对不上
+# （差 0.31% > SHIFT_TOL），触发 516 只整段替换、分片从 1MB 涨到 18.5MB。
+# 美股统一走 06:40 的 update-us.yml；基线重打时美股 bin 从上一版 stk-data
+# 原样继承，不重写。
+#
 # 产出分两处：
 #   stk-data 分支   5571 个 bin，共 187MB，约一周一次（基线）
 #   data 分支       stk/manifest.json、stk/state.json、stk/inc/（每天 457KB）
@@ -88,8 +95,8 @@ jobs:
             python3 -c "import json;u=json.load(open('pipeline/stk_universe.json'));print('沿用清单：A股',len(u.get('a') or []),'港股',len(u.get('hk') or []),'美股',len(u.get('us') or []))"
           fi
 
-      - name: 抓个股日线（约 7000 只）
-        run: node pipeline/gen_stk_hist.mjs
+      - name: 抓个股日线（约 6300 只，不含美股）
+        run: node pipeline/gen_stk_hist.mjs --skip-us
 
       # 覆盖率决定这轮能不能重打基线：基线是一份完整快照，缺 5% 的 bin 会让
       # 那些票点开直接空图，比晚一天更好不了一点。增量没有这个问题——没抓到的
@@ -136,7 +143,21 @@ jobs:
           fi
           if [ "$NEED_BASE" = "1" ]; then
             echo "重打基线（上一次 $BASE）"
+            # 本流水线不抓美股，--base 的 syms 只来自本地 raw（A 股/港股）。
+            # 直接重写会把 830 个 gb_*.bin 和 manifest 里的美股条目一起丢掉，
+            # 前端美股整块空图。从上一版 stk-data 原样继承。
+            PREV=$(mktemp -d)
+            if git clone -q --depth 1 -b stk-data "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$PREV" 2>/dev/null; then
+              cp "$PREV"/gb_*.bin dist/stk/ 2>/dev/null || true
+              cp "$PREV/manifest.json" /tmp/stk_man_prev.json 2>/dev/null || true
+              echo "继承上一版美股 bin：$(ls "$PREV"/gb_*.bin 2>/dev/null | wc -l) 个"
+            else
+              echo "::warning::没有上一版 stk-data，本轮美股基线缺失"
+            fi
+            rm -rf "$PREV" || true
             python3 alpha/compute_stk.py --base
+            # --base 写的 manifest 只含 A 股/港股，把美股条目并回来
+            python3 alpha/merge_manifest.py dist/stk/manifest.json /tmp/stk_man_prev.json
             PUB=$(mktemp -d)
             cp dist/stk/*.bin "$PUB/"
             cp dist/stk/manifest.json "$PUB/"

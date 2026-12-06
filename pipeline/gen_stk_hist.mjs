@@ -541,6 +541,16 @@ async function main() {
       ...stale(u.a || []),
     ];
   }
+  /* 美股只归 06:40 的 update-us。这条线在北京 19:20 跑（美东 06:20 盘前），
+     而 GitHub 的 schedule 经常延迟几个小时——2026-12-04 那轮延迟 8h27m，
+     实际跑到美东 14:47 盘中，把辉瑞 28.77 的盘中价写进了当日分片；次日
+     收盘价 28.86 对不上（差 0.31% > SHIFT_TOL），直接触发 516 只整段替换、
+     分片从 1MB 涨到 18.5MB。--skip-us 把美股从这条线摘掉。 */
+  if (ARGV.includes('--skip-us')) {
+    const before = list.length;
+    list = list.filter((x) => !x.s.startsWith('gb_'));
+    console.log('  --skip-us：跳过美股 ' + (before - list.length) + ' 只');
+  }
   const limAt = ARGV.indexOf('--limit');
   if (limAt >= 0) list = list.slice(0, +ARGV[limAt + 1] || 300);
 
