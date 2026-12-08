@@ -24,6 +24,7 @@
  */
 import { writeFileSync, readFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import https from 'node:https';
 
 const ARGV = process.argv.slice(2);
 const UNIVERSE = 'pipeline/stk_universe.json';
@@ -181,6 +182,24 @@ function secids(sym) {
   return ['105.' + c, '106.' + c, '107.' + c, '185.' + c, '186.' + c];
 }
 
+/* 欧股走 node:https，不走 fetch。2026-12-08 实测：同一个进程抓
+   push2his 的 186.ACA，fetch(undici) 一律 "fetch failed"，换 https.get
+   立刻 200 返回 10 根；同一套 fetch 抓 105.TECH 却正常。东财对欧股后端
+   的 TLS/HTTP 指纹做了限制，undici 过不去，node:https 能过。 */
+function httpsText(url, timeout = 12000) {
+  return new Promise((resolve) => {
+    const req = https.get(url, { headers: SINA_UA }, (r) => {
+      if (r.statusCode !== 200) { r.resume(); resolve(null); return; }
+      let b = '';
+      r.setEncoding('utf8');
+      r.on('data', (c) => { b += c; });
+      r.on('end', () => resolve(b));
+    });
+    req.on('error', () => resolve(null));
+    req.setTimeout(timeout, () => { req.destroy(); resolve(null); });
+  });
+}
+
 /* 东财欧股日线单次最多给 10 根：lmt=10 正常返回 10 根，lmt=20 直接
    HTTP 000 超时（2026-12-08 实测 186.ACA / 185.BAS 都是这个边界）。
    要凑 80+ 根只能按 end 往前翻页，每页 10 根、end 取上一页最早日期的前一天。 */
@@ -191,13 +210,10 @@ async function emEUPaged(sid) {
     const u = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + sid
       + '&klt=101&fqt=0&lmt=10&end=' + end
       + '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57';
-    let r;
-    try {
-      r = await fetch(u, { headers: SINA_UA, signal: AbortSignal.timeout(10000) });
-    } catch (e) { break; }
-    if (!r.ok) break;
+    const t = await httpsText(u);
+    if (!t) break;
     let k;
-    try { k = (JSON.parse(await r.text()).data || {}).klines; } catch (e) { break; }
+    try { k = (JSON.parse(t).data || {}).klines; } catch (e) { break; }
     if (!Array.isArray(k) || !k.length) break;
     const seen = new Set(out.map((b) => b[0]));
     const add = [];
