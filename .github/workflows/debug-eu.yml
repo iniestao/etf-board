@@ -1,6 +1,5 @@
 name: debug-eu
-# 临时探测：东财欧股（185/186）的日线接口到底认哪组参数。
-# 用完即删，不参与任何定时。
+# 临时探测：东财欧股日线到底卡在哪个参数（lmt / Referer）。
 on:
   workflow_dispatch:
 
@@ -9,27 +8,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: 探测 secid 与参数
+      - name: 组合探测
         run: |
           set +e
-          UA="Mozilla/5.0"
-          for sid in 186.ACA 185.BAS 105.TECH; do
-            echo "=== kline $sid ==="
-            curl -s --max-time 15 -A "$UA" -o /tmp/r.txt -w "HTTP=%{http_code} size=%{size_download} time=%{time_total}\n" \
-              "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=$sid&klt=101&fqt=0&lmt=3&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57"
-            head -c 200 /tmp/r.txt; echo
-          done
-          echo "=== 实时 quote ==="
-          for sid in 186.ACA 185.BAS 105.TECH; do
-            echo "-- $sid --"
-            curl -s --max-time 15 -A "$UA" -o /tmp/q.txt -w "HTTP=%{http_code} size=%{size_download}\n" \
-              "https://push2.eastmoney.com/api/qt/stock/get?secid=$sid&fields=f57,f58,f43,f60,f86"
-            head -c 200 /tmp/q.txt; echo
-          done
-          echo "=== searchapi 185/186 ==="
-          curl -s --max-time 15 -A "$UA" "https://searchapi.eastmoney.com/api/suggest/get?input=ACA&type=14&token=D43BF722C8E33BDC906FB84D85E326E8" | head -c 300
-          echo
-          echo "=== 欧股列表 clist m:186 ==="
-          curl -s --max-time 15 -A "$UA" -o /tmp/c.txt -w "HTTP=%{http_code} size=%{size_download}\n" \
-            "https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=5&fs=m:186&fields=f12,f13,f14,f2"
-          head -c 200 /tmp/c.txt; echo
+          B="https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=186.ACA&klt=101&fqt=0&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57"
+          echo "=== lmt=520 UA-only ==="
+          curl -s --max-time 20 -A "Mozilla/5.0" -o /tmp/a.txt -w "HTTP=%{http_code} size=%{size_download}\n" "$B&lmt=520"; head -c 260 /tmp/a.txt; echo
+          echo "=== lmt=100 UA-only ==="
+          curl -s --max-time 20 -A "Mozilla/5.0" -o /tmp/b.txt -w "HTTP=%{http_code} size=%{size_download}\n" "$B&lmt=100"; head -c 260 /tmp/b.txt; echo
+          echo "=== lmt=520 新浪 Referer ==="
+          curl -s --max-time 20 -A "Mozilla/5.0" -e "https://finance.sina.com.cn/" -o /tmp/c.txt -w "HTTP=%{http_code} size=%{size_download}\n" "$B&lmt=520"; head -c 260 /tmp/c.txt; echo
+          echo "=== lmt=100 新浪 Referer ==="
+          curl -s --max-time 20 -A "Mozilla/5.0" -e "https://finance.sina.com.cn/" -o /tmp/d.txt -w "HTTP=%{http_code} size=%{size_download}\n" "$B&lmt=100"; head -c 260 /tmp/d.txt; echo
+          echo "=== lmt=0 ==="
+          curl -s --max-time 20 -A "Mozilla/5.0" -o /tmp/e.txt -w "HTTP=%{http_code} size=%{size_download}\n" "$B&lmt=0"; head -c 200 /tmp/e.txt; echo
+          echo "=== node fetch 复现（同 gen 的 headers） ==="
+          node -e '
+          const u="https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=186.ACA&klt=101&fqt=0&lmt=520&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57";
+          const h={"User-Agent":"Mozilla/5.0","Referer":"https://finance.sina.com.cn/"};
+          fetch(u,{headers:h}).then(async r=>{const t=await r.text();console.log("status",r.status,"len",t.length);console.log(t.slice(0,300));}).catch(e=>console.log("ERR",e.message));
+          '
