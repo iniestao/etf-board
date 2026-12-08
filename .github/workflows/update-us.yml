@@ -67,10 +67,16 @@ jobs:
             done
             echo "带入上一版增量：$(ls dist/stk/inc/*.bin 2>/dev/null | wc -l) 个分片"
           fi
-          python3 -c "import json;u=json.load(open('pipeline/stk_universe.json'));print('清单：美股',len(u.get('us') or []),'只')"
+          python3 -c "import json;u=json.load(open('pipeline/stk_universe.json'));print('清单：美股',len(u.get('us') or []),'只 / 欧股',len(u.get('eu') or []),'只')"
 
       - name: 只抓美股日线
         run: node pipeline/gen_stk_hist.mjs --market us
+
+      # 德国 ETF（513030/159561）、法国 ETF（513080）的成分是欧洲本地代码，
+      # 走 105/106/107 会抓到同名美股（DTE → DTE Energy、AI → C3.ai）。
+      # 单独一档只探 186 巴黎 / 185 法兰克福，且没有腾讯/新浪兜底。
+      - name: 只抓欧股日线（德国/法国 ETF 成分）
+        run: node pipeline/gen_stk_hist.mjs --market eu
 
       - name: 合并进增量分片
         run: python3 alpha/compute_stk.py --inc "$(TZ=Asia/Shanghai date +%Y%m%d)" --market us

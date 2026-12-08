@@ -167,6 +167,11 @@ function secids(sym) {
   if (sym.startsWith('bj')) return ['0.' + sym.slice(2)];
   if (sym.startsWith('hk')) return ['116.' + sym.slice(2)];
   const c = sym.slice(3).toUpperCase();
+  /* 欧股：只探 186（巴黎）/ 185（法兰克福），105/106/107 一个都不碰。
+     那三个市场号里全是同名美股——ACA 是 Arcosa、DTE 是 DTE Energy、
+     AI 是 C3.ai——先探美股等于主动抓错。顺序巴黎优先（法国 25 只 > 德国 15 只），
+     巴黎没这个代码再试法兰克福。 */
+  if (isEU(sym)) return ['186.' + c, '185.' + c];
   /* 105 纳斯达克 / 106 纽交所 / 107 美交所，再往后是 185 德交所、186 欧交所：
      德国 ETF（513030）、法国 ETF 的成分是 BAS / DTE / ACA 这种欧洲挂牌代码，
      /api/hold 里同样被贴成 gb_ 前缀，只探前三个市场号会整只抓不到——德国 ETF
@@ -317,6 +322,18 @@ const STATE_S = (() => {
   catch (e) { return {}; }
 })();
 
+/* 欧洲挂牌股票（德国/法国 ETF 成分）。它们混在 us 清单里、贴 gb_ 前缀，但
+   代码是欧洲本地代码，必须走 186（巴黎）/ 185（法兰克福）——105/106/107
+   里全是同名美股：DTE 会抓到 DTE Energy（137 美元）而不是德国电信（30 欧），
+   AI 会抓到 C3.ai 而不是液化空气。清单见 pipeline/eu_syms.json。 */
+const EU_SYMS = (() => {
+  try {
+    const j = JSON.parse(readFileSync('pipeline/eu_syms.json', 'utf8'));
+    return new Set(j.syms || []);
+  } catch (e) { return new Set(); }
+})();
+const isEU = (sym) => EU_SYMS.has(sym);
+
 /* 美股 ticker 是全球唯一性最差的一批：ACA 在纽交所是 Arcosa（149 美元），
    在巴黎是法农信贷（15.59 欧元）；BAS 在美股是 Basic Energy，在法兰克福是
    巴斯夫。这些跨境 ETF 成分走的是东财 185/186（德交所/欧交所），一旦东财挂了
@@ -328,6 +345,10 @@ function sameInstrument(sym, bars) {
   const v = STATE_S[sym];
   if (!v || !v[1]) return true;
   const pdate = Number(v[0]);
+  /* 欧股例外：历史里可能本来就存着错标的（gb_dte 之前是美股 DTE Energy），
+     拿它做价格校验反而会把 186/185 的正确数据挡在门外。186/185 里没有
+     同名美股，只校验日期不比 state 旧。 */
+  if (isEU(sym)) return bars[bars.length - 1][0] >= pdate;
   const hit = bars.find((b) => b[0] === pdate);
   if (hit) return Math.abs(hit[4] / Number(v[1]) - 1) <= 0.05;
   /* 源里连 pdate 都没有，而且最后一根比它还旧：这只票在新浪是停更状态，
@@ -411,24 +432,31 @@ async function grab(sym) {
      按 3 次给会每天随机掉一两个，掉了又不会报错——只是那只的日线悄悄停在昨天。 */
   const idx = !!IDX_SECID[sym];
   /* 美股只给 1 次：内部已经枚举 5 个市场号，等于自带 5 次机会；外层再乘 3
-     就是 15 发。A 股给 2 次，剩下的交给补抓轮。 */
-  const emTries = idx ? 5 : (sym.startsWith('gb_') ? 1 : 2);
+     就是 15 发。A 股给 2 次，剩下的交给补抓轮。
+     欧股给 2 次：只有 186/185 两个市场号，各一次。 */
+  const emTries = idx ? 5 : (isEU(sym) ? 2 : (sym.startsWith('gb_') ? 1 : 2));
   /* STK_SKIP_EM=1：整个跳过东财。东财是 IP 级封禁（2026-12-02 沙箱实测：
      同一个 secid 前一刻还能返回，连打十来个之后 http=000 连接直接断，
      BABA 这种正常票也一起挂），封着的时候每只还要空等 5×10 秒。
      应急手动补数时关掉，直接走腾讯/新浪。 */
   const SKIP_EM = process.env.STK_SKIP_EM === '1';
+  /* 欧股没有兜底源：腾讯的 usXXX、新浪的 gb_ 都是美股代码空间，拿回来的
+     注定是同名美股（DTE Energy / C3.ai / 雅诗兰黛），写进去就是整段错。
+     宁可贵这轮空着，等东财恢复。 */
+  const euOnly = isEU(sym);
   const tries = [
-    ...(SKIP_EM ? [] : [{ f: () => fromEastmoney(sym), n: emTries, gap: 300 }]),
-    { f: () => fromTencent(sym), n: 1, gap: 0 },
-    /* 美股走新浪专用接口，不是 A 股那个（域名、字段名、symbol 规则全不同）。
-       只有这个源要做同名校验——它是唯一可能拿回「同名不同股」的。 */
-    {
-      f: () => ((sym.startsWith('gb_') || IDX_SINA_US[sym]) ? fromSinaUS(sym) : fromSina(sym)),
-      n: 1,
-      gap: 0,
-      check: sym.startsWith('gb_'),
-    },
+    ...(SKIP_EM ? [] : [{ f: () => fromEastmoney(sym), n: emTries, gap: 300, check: euOnly }]),
+    ...(euOnly ? [] : [
+      { f: () => fromTencent(sym), n: 1, gap: 0 },
+      /* 美股走新浪专用接口，不是 A 股那个（域名、字段名、symbol 规则全不同）。
+         只有这个源要做同名校验——它是唯一可能拿回「同名不同股」的。 */
+      {
+        f: () => ((sym.startsWith('gb_') || IDX_SINA_US[sym]) ? fromSinaUS(sym) : fromSina(sym)),
+        n: 1,
+        gap: 0,
+        check: sym.startsWith('gb_'),
+      },
+    ]),
   ];
   for (const t of tries) {
     for (let k = 0; k < t.n; k++) {
@@ -438,8 +466,9 @@ async function grab(sym) {
           const out = dropUnclosed(sym, toShares(sym, bars));
           if (t.check && !sameInstrument(sym, out)) continue;
           /* 美股：东财 / 新浪都可能比腾讯慢一天，补最后一根（只补一根，
-             历史仍用主源，避免两家的复权口径混在一段里）。 */
-          if (sym.startsWith('gb_')) await patchLastFromTencent(sym, out);
+             历史仍用主源，避免两家的复权口径混在一段里）。欧股不能补——
+             腾讯 usDTE 是 DTE Energy，不是德国电信。 */
+          if (sym.startsWith('gb_') && !isEU(sym)) await patchLastFromTencent(sym, out);
           return out;
         }
       } catch (e) { /* 换下一次 / 下一个源 */ }
@@ -483,20 +512,27 @@ async function main() {
         added++;
       }
       if (added) console.log('  补隔夜缺口美股', added, '只');
-      u.hk = hk; u.us = us;
-      console.log('  港股', hk.length, '只 / 美股', us.length, '只');
+      /* 德国/法国 ETF 的成分是欧洲本地代码，混在 us 里会被当美股抓（DTE →
+         DTE Energy、AI → C3.ai）。按 eu_syms.json 切出来单独一段。 */
+      const eu = us.filter((x) => isEU(x.s));
+      const usOnly = us.filter((x) => !isEU(x.s));
+      u.hk = hk; u.us = usOnly;
+      if (eu.length) u.eu = eu;
+      console.log('  港股', hk.length, '只 / 美股', usOnly.length, '只 / 欧股', eu.length, '只');
     } else if (existsSync(UNIVERSE)) {
       /* 不带 --hk-us 重建时把上一版的港美原样带过来。否则清单里一消失，
          那些 bin 还在 stk-data 分支上、前端却永远点不到，成了死数据。 */
       const old = JSON.parse(readFileSync(UNIVERSE, 'utf8'));
       if (old.hk) u.hk = old.hk;
       if (old.us) u.us = old.us;
-      console.log('  沿用上一版港美：港股', (u.hk || []).length, '/ 美股', (u.us || []).length);
+      if (old.eu) u.eu = old.eu;
+      console.log('  沿用上一版港美：港股', (u.hk || []).length,
+        '/ 美股', (u.us || []).length, '/ 欧股', (u.eu || []).length);
     }
     writeFileSync(UNIVERSE, JSON.stringify(u));
     console.log('写入', UNIVERSE, 'A股', a.length, '合计',
       ((u.a || []).length + (u.hk || []).length + (u.us || []).length
-        + (u.ix || []).length + (u.ft || []).length), '只');
+        + (u.eu || []).length + (u.ix || []).length + (u.ft || []).length), '只');
     return;
   }
 
@@ -510,16 +546,23 @@ async function main() {
     /* 只抓一个市场。存在的理由：美股收盘是北京 05:00（冬令时）/ 04:00（夏令时），
        白天 19:20 那轮永远抓不到当天，所以另开一条 06:40 的流水线只跑美股
        （见 .github/workflows/update-us.yml）。排序仍按 state 里的 pdate
-       从旧到新：东财对美股有每轮约 460 只的配额，欠账最久的先抓。 */
+       从旧到新：东财对美股有每轮约 460 只的配额，欠账最久的先抓。
+       eu 单独一档：欧洲收盘是北京 00:30，也在 06:40 这批里跑，但走 186/185，
+       不能和美股混在一个 secid 空间里抓。 */
     const m = (ARGV[ARGV.indexOf('--market') + 1] || '').toLowerCase();
-    if (!['a', 'hk', 'us'].includes(m)) throw new Error('--market 只支持 a / hk / us');
+    if (!['a', 'hk', 'us', 'eu'].includes(m)) throw new Error('--market 只支持 a / hk / us / eu');
     if (!existsSync(UNIVERSE)) throw new Error('缺 ' + UNIVERSE + '，先跑 --universe');
     const u = JSON.parse(readFileSync(UNIVERSE, 'utf8'));
     const st = (() => {
       try { return JSON.parse(readFileSync('dist/stk/state.json', 'utf8')).s || {}; }
       catch (e) { return {}; }
     })();
-    const arr = (m === 'us' ? u.us : m === 'hk' ? u.hk : u.a) || [];
+    /* eu 单独一段；老清单还没有 u.eu 时，按 eu_syms.json 从 us 里现切，
+       保证 --market us 不会顺手把欧股当美股抓一遍。 */
+    const euArr = (u.eu && u.eu.length) ? u.eu : (u.us || []).filter((x) => isEU(x.s));
+    const euSet = new Set(euArr.map((x) => x.s));
+    const usArr = (u.us || []).filter((x) => !euSet.has(x.s));
+    const arr = (m === 'us' ? usArr : m === 'eu' ? euArr : m === 'hk' ? u.hk : u.a) || [];
     list = arr.slice().sort((x, y) => (st[x.s] ? st[x.s][0] : 0) - (st[y.s] ? st[y.s][0] : 0));
     console.log('只抓 ' + m + '：' + list.length + ' 只');
   } else {
@@ -568,7 +611,7 @@ async function main() {
   const t0 = Date.now();
   const NAME = new Map(list.map((x) => [x.s, x.n]));
   const marketOf = (s) => (/^(sh|sz|bj)\d{6}$/.test(s) ? 'a'
-    : s.startsWith('hk') ? 'hk' : s.startsWith('gb_') ? 'us' : 'idx');
+    : s.startsWith('hk') ? 'hk' : isEU(s) ? 'eu' : s.startsWith('gb_') ? 'us' : 'idx');
   const save = (s, bars) => writeFileSync(join(OUT_DIR, s + '.json'),
     JSON.stringify({ s, n: NAME.get(s) || s, r: bars }));
 
@@ -633,7 +676,7 @@ async function main() {
      美股没有第二个源——腾讯 usfqkline 只返回上市首日和最新一根，实测
      两行，够不上 520 根——所以东财那边的美股后端一抖就是几十个点。 */
   const coreRate = Math.min(rate('a'), rate('hk'));
-  const lowAny = ['a', 'hk', 'us', 'idx'].some((m) => rate(m) < 0.98);
+  const lowAny = ['a', 'hk', 'us', 'eu', 'idx'].some((m) => rate(m) < 0.98);
   mkdirSync('dist/stk', { recursive: true });
   writeFileSync('dist/stk/coverage.json', JSON.stringify({
     total: list.length, ok: list.length - fails.length, bad: fails.length,

@@ -84,10 +84,13 @@ def read_shard(path: Path):
 def main() -> None:
     bin_dir = Path(sys.argv[1])
     inc_dir = Path(sys.argv[2])
-    syms = sorted(p.stem for p in bin_dir.glob('gb_*.bin'))
-    if not syms:
-        print('没有美股 bin，跳过合并')
-        return
+    # 欧股：旧 bin 可能是同名美股（gb_dte 曾是 DTE Energy 的 500 根），
+    # 按日期合并会把两家不同公司的历史拼成一段。这 40 只一律用增量重建，
+    # 旧历史直接丢弃——欧股接口本来就只给 82 根。
+    try:
+        EU = set(json.loads(Path('pipeline/eu_syms.json').read_text())['syms'])
+    except Exception:
+        EU = set()
 
     rows: dict[str, list] = {}
     nshard = 0
@@ -102,11 +105,32 @@ def main() -> None:
             if sym.startswith('gb_'):
                 rows.setdefault(sym, []).append(v)
 
+    syms = sorted(set(p.stem for p in bin_dir.glob('gb_*.bin')) | (EU & set(rows)))
+    if not syms:
+        print('没有美股 bin，跳过合并')
+        return
+
     merged = 0
+    rebuilt = 0
     for sym in syms:
         if sym not in rows:
             continue
         p = bin_dir / (sym + '.bin')
+        if sym in EU:
+            data = {}
+            for ds, vs in rows[sym]:
+                for i, d in enumerate(ds):
+                    data[int(d)] = {f: vs[i, j] for j, f in enumerate(FIELDS)}
+            keep = sorted(data)[-ROWS:]
+            if not keep:
+                continue
+            nd = np.array(keep, dtype=np.int32)
+            nc = {f: np.array([data[d].get(f, np.nan) for d in keep], dtype=np.float32)
+                  for f in FIELDS}
+            write_eth1(p, sym, nd, nc, FIELDS)
+            merged += 1
+            rebuilt += 1
+            continue
         hdr, dates, cols = read_eth1(p)
         data = {}
         for i, d in enumerate(dates):
@@ -122,7 +146,7 @@ def main() -> None:
         write_eth1(p, sym, nd, nc, hdr['cols'])
         merged += 1
 
-    print(f'美股 bin 合并：{merged}/{len(syms)} 只，读 {nshard} 个增量分片')
+    print(f'美股 bin 合并：{merged}/{len(syms)} 只（其中欧股重建 {rebuilt} 只），读 {nshard} 个增量分片')
 
 
 if __name__ == '__main__':
