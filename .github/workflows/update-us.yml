@@ -21,6 +21,11 @@ on:
     # GitHub 的 schedule 常延迟 5~20 分钟，实际落在 06:45~07:00，也来得及。
     - cron: '40 22 * * 1-5'
   workflow_dispatch:
+    inputs:
+      eu_rebuild:
+        description: '欧股全量重建（40 只各翻 16 页，修历史错标的）'
+        type: boolean
+        default: false
 
 concurrency:
   # 和 update-stk 同一个组：两条线都写 data 分支，串行避免 push 撞车
@@ -76,6 +81,8 @@ jobs:
       # 走 105/106/107 会抓到同名美股（DTE → DTE Energy、AI → C3.ai）。
       # 单独一档只探 186 巴黎 / 185 法兰克福，且没有腾讯/新浪兜底。
       - name: 只抓欧股日线（德国/法国 ETF 成分）
+        env:
+          EU_REBUILD: ${{ inputs.eu_rebuild && '1' || '0' }}
         run: node pipeline/gen_stk_hist.mjs --market eu
 
       - name: 合并进增量分片

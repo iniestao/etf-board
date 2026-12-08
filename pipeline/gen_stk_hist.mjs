@@ -211,8 +211,10 @@ async function emEUPaged(sid, sym, maxPages = 16) {
   /* 有 state 先按 1 页（10 根）抓；第一页到手后如果收盘价和 state 差 30%
      以上，说明这只票以前抓的是同名美股（gb_dte 存着 DTE Energy 的 138，
      真正的德国电信只有 27），必须翻满 16 页重建整段，否则 10 根增量
-     和 base 的 500 根错历史混在一起。 */
-  let pages = STATE_S[sym] ? 1 : maxPages;
+     和 base 的 500 根错历史混在一起。
+     EU_REBUILD=1 强制全部翻满：价格接近但其实是两家公司的（万喜 vs
+     Dollar General、道达尔 ADR vs 母股）靠价差判断不出来，只能人工触发一次。 */
+  let pages = (process.env.EU_REBUILD === '1' || !STATE_S[sym]) ? maxPages : 1;
   for (let page = 0; page < pages && out.length < BARS; page++) {
     const u = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + sid
       + '&klt=101&fqt=0&lmt=10&end=' + end
