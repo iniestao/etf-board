@@ -205,9 +205,14 @@ function httpsText(url, timeout = 12000) {
    要凑 80+ 根只能按 end 往前翻页，每页 10 根、end 取上一页最早日期的前一天。
    pages=1 是日常：历史在 bin 里，增量只要最近 10 天；pages=16 只在
    state 里没有这只票（新建仓/换标的）时用。 */
-async function emEUPaged(sid, pages = 1) {
+async function emEUPaged(sid, sym, maxPages = 16) {
   const out = [];
   let end = '20500101';
+  /* 有 state 先按 1 页（10 根）抓；第一页到手后如果收盘价和 state 差 30%
+     以上，说明这只票以前抓的是同名美股（gb_dte 存着 DTE Energy 的 138，
+     真正的德国电信只有 27），必须翻满 16 页重建整段，否则 10 根增量
+     和 base 的 500 根错历史混在一起。 */
+  let pages = STATE_S[sym] ? 1 : maxPages;
   for (let page = 0; page < pages && out.length < BARS; page++) {
     const u = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + sid
       + '&klt=101&fqt=0&lmt=10&end=' + end
@@ -225,6 +230,12 @@ async function emEUPaged(sid, pages = 1) {
       if (b[1] > 0 && b[4] > 0 && !seen.has(b[0])) add.push(b);
     }
     out.unshift(...add);
+    /* 第一页到手后做一次「有没有换标的」的判断 */
+    if (page === 0 && pages === 1) {
+      const v = STATE_S[sym];
+      const last = out[out.length - 1];
+      if (v && v[1] > 0 && last && Math.abs(last[4] / v[1] - 1) > 0.3) pages = maxPages;
+    }
     /* 不足 10 根说明已经到头（欧股接口总共只给 93 根左右） */
     if (k.length < 10) break;
     const first = k[0].split(',')[0];
@@ -244,8 +255,7 @@ async function fromEastmoney(sym) {
   const fqt = (IDX_SECID[sym] || isEU(sym)) ? 0 : 1;
   for (const sid of secids(sym)) {
     if (isEU(sym)) {
-      /* 有 state 就只抓最近 10 根（日常增量）；没有才翻满 16 页建历史。 */
-      const bars = await emEUPaged(sid, STATE_S[sym] ? 1 : 16);
+      const bars = await emEUPaged(sid, sym);
       if (bars && bars.length) return bars;
       continue;
     }

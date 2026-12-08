@@ -1,5 +1,5 @@
 name: debug-eu
-# 临时探测：欧股 40 只全量、2 并发。
+# 临时探测：带 state 的日常欧股抓取（1 页 + 换标的自动翻满）。
 on:
   workflow_dispatch:
 
@@ -12,11 +12,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: 抓欧股全量
+      - name: 带入远端 state
+        run: |
+          mkdir -p dist/stk
+          curl -sL --max-time 40 "https://raw.githubusercontent.com/iniestao/etf-board/data/stk/state.json" -o dist/stk/state.json
+          python3 -c "import json;s=json.load(open('dist/stk/state.json'));print('state.d',s['d'],'n',len(s['s']))"
+      - name: 抓欧股
         run: node pipeline/gen_stk_hist.mjs --market eu
       - name: 统计
         run: |
-          ls dist/stk/raw/*.json 2>/dev/null | wc -l
-          for f in gb_dte gb_ai gb_aca gb_el gb_dg gb_su; do
+          for f in gb_dte gb_ai gb_aca gb_el gb_dg gb_su gb_mt; do
             python3 -c "import json,sys;j=json.load(open('dist/stk/raw/'+sys.argv[1]+'.json'));r=j['r'];print(sys.argv[1],'n=',len(r),'end=',r[-1][0],'close=',round(r[-1][4],2))" "$f" 2>/dev/null || echo "$f MISS"
           done
