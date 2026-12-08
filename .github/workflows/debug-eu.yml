@@ -13,33 +13,23 @@ jobs:
         run: |
           set +e
           UA="Mozilla/5.0"
-          for sid in 186.ACA 185.BAS 186.AI 185.DTE; do
-            for fq in 0 1; do
-              echo "=== kline $sid fqt=$fq ==="
-              curl -s --max-time 15 -A "$UA" \
-                "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=$sid&klt=101&fqt=$fq&lmt=5&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57" | head -c 500
-              echo
-            done
+          for sid in 186.ACA 185.BAS 105.TECH; do
+            echo "=== kline $sid ==="
+            curl -s --max-time 15 -A "$UA" -o /tmp/r.txt -w "HTTP=%{http_code} size=%{size_download} time=%{time_total}\n" \
+              "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=$sid&klt=101&fqt=0&lmt=3&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57"
+            head -c 200 /tmp/r.txt; echo
           done
-          echo "=== kline 带 ut ==="
-          curl -s --max-time 15 -A "$UA" \
-            "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=186.ACA&klt=101&fqt=0&lmt=5&end=20500101&ut=fa5fd1943c7b386f172d6893dbfba10b&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57" | head -c 500
-          echo
-          echo "=== kline beg=0 ==="
-          curl -s --max-time 15 -A "$UA" \
-            "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=186.ACA&klt=101&fqt=0&beg=0&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57" | head -c 500
-          echo
           echo "=== 实时 quote ==="
-          for sid in 186.ACA 185.BAS 186.AI 185.DTE; do
+          for sid in 186.ACA 185.BAS 105.TECH; do
             echo "-- $sid --"
-            curl -s --max-time 15 -A "$UA" \
-              "https://push2.eastmoney.com/api/qt/stock/get?secid=$sid&fields=f57,f58,f43,f60,f86" | head -c 400
-            echo
+            curl -s --max-time 15 -A "$UA" -o /tmp/q.txt -w "HTTP=%{http_code} size=%{size_download}\n" \
+              "https://push2.eastmoney.com/api/qt/stock/get?secid=$sid&fields=f57,f58,f43,f60,f86"
+            head -c 200 /tmp/q.txt; echo
           done
-          echo "=== 其它市场号 ==="
-          for p in 100 155 156 157 158; do
-            echo "-- $p.ACA --"
-            curl -s --max-time 10 -A "$UA" \
-              "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=$p.ACA&klt=101&fqt=0&lmt=3&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57" | head -c 250
-            echo
-          done
+          echo "=== searchapi 185/186 ==="
+          curl -s --max-time 15 -A "$UA" "https://searchapi.eastmoney.com/api/suggest/get?input=ACA&type=14&token=D43BF722C8E33BDC906FB84D85E326E8" | head -c 300
+          echo
+          echo "=== 欧股列表 clist m:186 ==="
+          curl -s --max-time 15 -A "$UA" -o /tmp/c.txt -w "HTTP=%{http_code} size=%{size_download}\n" \
+            "https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=5&fs=m:186&fields=f12,f13,f14,f2"
+          head -c 200 /tmp/c.txt; echo
