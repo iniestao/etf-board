@@ -1,21 +1,22 @@
 name: debug-eu
-# 临时探测：欧股分页 + node:https 是否抓得通。
+# 临时探测：欧股 40 只全量、2 并发。
 on:
   workflow_dispatch:
 
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: 抓三只欧股
-        run: node pipeline/gen_stk_hist.mjs --only gb_aca,gb_dte,gb_ai
-      - name: 检查结果
+      - name: 抓欧股全量
+        run: node pipeline/gen_stk_hist.mjs --market eu
+      - name: 统计
         run: |
-          for f in gb_aca gb_dte gb_ai; do
-            python3 -c "import json,sys;j=json.load(open('dist/stk/raw/'+sys.argv[1]+'.json'));r=j['r'];print(sys.argv[1],'n=',len(r),'start=',r[0][0],'end=',r[-1][0],'close=',round(r[-1][4],2))" "$f" || echo "$f MISS"
+          ls dist/stk/raw/*.json 2>/dev/null | wc -l
+          for f in gb_dte gb_ai gb_aca gb_el gb_dg gb_su; do
+            python3 -c "import json,sys;j=json.load(open('dist/stk/raw/'+sys.argv[1]+'.json'));r=j['r'];print(sys.argv[1],'n=',len(r),'end=',r[-1][0],'close=',round(r[-1][4],2))" "$f" 2>/dev/null || echo "$f MISS"
           done

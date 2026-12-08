@@ -702,7 +702,11 @@ async function main() {
     return still;
   };
 
-  fails = await drain(list.map((x) => x.s), CONC);
+  /* 欧股批次单独降并发：东财 186/185 的后端对并发很敏感，8 只同时翻页
+     会成片超时（2026-12-08 22:03 那轮 40 只 0 成功，而 3 只 8 并发一次过）。
+     每只本来就要翻 9 页，2 并发已经够快。 */
+  const euList = list.length > 0 && list.every((x) => isEU(x.s));
+  fails = await drain(list.map((x) => x.s), euList ? 2 : CONC);
 
   /* 补抓：东财的失败绝大多数是连接层（fetch failed / ECONNRESET），
      连着三发全挂、隔几秒换条连接往往就通。2026-12-01 那轮 1160 只失败里，
@@ -714,7 +718,7 @@ async function main() {
     const before = fails.length;
     // job 只有 45 分钟，第一轮最坏能吃掉 30 分钟，补抓给 8 分钟封顶，
     // 到点没轮到的算失败，留时间给 compute 和推送
-    fails = await drain(fails, Math.max(4, Math.floor(CONC / 2)), retryUntil);
+    fails = await drain(fails, euList ? 1 : Math.max(4, Math.floor(CONC / 2)), retryUntil);
     console.log('    追回 ' + (before - fails.length) + ' 只，仍失败 ' + fails.length);
   }
 
