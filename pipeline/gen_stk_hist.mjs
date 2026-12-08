@@ -183,8 +183,10 @@ function secids(sym) {
 
 /* 东财：日期,开,收,高,低,量,额,振幅,涨跌幅,涨跌额,换手 */
 async function fromEastmoney(sym) {
-  /* 指数/期货 fqt=0：没有复权概念，传 1 会拿到空包 */
-  const fqt = IDX_SECID[sym] ? 0 : 1;
+  /* 指数/期货 fqt=0：没有复权概念，传 1 会拿到空包。
+     欧股同理：186/185 传 fqt=1 直接返回空 klines，fqt=0 才有
+     （2026-12-08 实测 186.ACA 的 dktotal=93、preKPrice=15.8）。 */
+  const fqt = (IDX_SECID[sym] || isEU(sym)) ? 0 : 1;
   for (const sid of secids(sym)) {
     const u = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + sid
       + '&klt=101&fqt=' + fqt + '&lmt=' + BARS + '&end=20500101'
