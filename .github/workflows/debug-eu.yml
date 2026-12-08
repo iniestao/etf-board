@@ -1,21 +1,30 @@
 name: debug-eu
-# 临时探测：欧股分页抓取是否正确。
+# 临时探测：lmt=10 下 Referer 是否是欧股接口的拦路虎。
 on:
   workflow_dispatch:
 
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: 抓三只欧股
-        run: node pipeline/gen_stk_hist.mjs --only gb_aca,gb_dte,gb_ai
-      - name: 检查结果
+      - name: Referer 组合
         run: |
-          for f in gb_aca gb_dte gb_ai; do
-            python3 -c "import json,sys;j=json.load(open('dist/stk/raw/'+sys.argv[1]+'.json'));r=j['r'];print(sys.argv[1],'n=',len(r),'start=',r[0][0],'end=',r[-1][0],'close=',round(r[-1][4],2))" "$f" || echo "$f MISS"
-          done
+          set +e
+          B="https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=186.ACA&klt=101&fqt=0&lmt=10&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57"
+          probe () {
+            local name="$1"; shift
+            local r=$(curl -s --max-time 12 -o /tmp/a.txt -w "%{http_code} %{size_download}" "$@" "$B")
+            local n=$(python3 -c "import json;k=(json.load(open('/tmp/a.txt')).get('data') or {}).get('klines') or [];print(len(k))" 2>/dev/null || echo ERR)
+            echo "$name -> $r klines=$n"
+          }
+          probe "UA only" -A "Mozilla/5.0"
+          probe "sina referer" -A "Mozilla/5.0" -e "https://finance.sina.com.cn/"
+          probe "em referer" -A "Mozilla/5.0" -e "https://quote.eastmoney.com/"
+          probe "no ua" 
+          echo "=== node fetch 复现 ==="
+          node -e '
+          const u="https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=186.ACA&klt=101&fqt=0&lmt=10&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57";
+          const cases=[["none",{}],["ua",{"User-Agent":"Mozilla/5.0"}],["sina",{"User-Agent":"Mozilla/5.0","Referer":"https://finance.sina.com.cn/"}]];
+          (async()=>{for(const [n,h] of cases){try{const r=await fetch(u,{headers:h,signal:AbortSignal.timeout(12000)});const t=await r.text();const k=((JSON.parse(t).data)||{}).klines||[];console.log(n,r.status,t.length,"klines",k.length);}catch(e){console.log(n,"ERR",e.message)}}})();
+          '
