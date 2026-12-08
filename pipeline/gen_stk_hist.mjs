@@ -181,6 +181,43 @@ function secids(sym) {
   return ['105.' + c, '106.' + c, '107.' + c, '185.' + c, '186.' + c];
 }
 
+/* 东财欧股日线单次最多给 10 根：lmt=10 正常返回 10 根，lmt=20 直接
+   HTTP 000 超时（2026-12-08 实测 186.ACA / 185.BAS 都是这个边界）。
+   要凑 80+ 根只能按 end 往前翻页，每页 10 根、end 取上一页最早日期的前一天。 */
+async function emEUPaged(sid) {
+  const out = [];
+  let end = '20500101';
+  for (let page = 0; page < 16 && out.length < BARS; page++) {
+    const u = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + sid
+      + '&klt=101&fqt=0&lmt=10&end=' + end
+      + '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57';
+    let r;
+    try {
+      r = await fetch(u, { headers: SINA_UA, signal: AbortSignal.timeout(10000) });
+    } catch (e) { break; }
+    if (!r.ok) break;
+    let k;
+    try { k = (JSON.parse(await r.text()).data || {}).klines; } catch (e) { break; }
+    if (!Array.isArray(k) || !k.length) break;
+    const seen = new Set(out.map((b) => b[0]));
+    const add = [];
+    for (const s of k) {
+      const a = s.split(',');
+      const b = [+a[0].replace(/-/g, ''), +a[1], +a[3], +a[4], +a[2], +a[5], +a[6]];
+      if (b[1] > 0 && b[4] > 0 && !seen.has(b[0])) add.push(b);
+    }
+    out.unshift(...add);
+    /* 不足 10 根说明已经到头（欧股接口总共只给 93 根左右） */
+    if (k.length < 10) break;
+    const first = k[0].split(',')[0];
+    const d = new Date(first + 'T00:00:00Z');
+    d.setUTCDate(d.getUTCDate() - 1);
+    end = d.toISOString().slice(0, 10).replace(/-/g, '');
+    await sleep(150);
+  }
+  return out.length ? out : null;
+}
+
 /* 东财：日期,开,收,高,低,量,额,振幅,涨跌幅,涨跌额,换手 */
 async function fromEastmoney(sym) {
   /* 指数/期货 fqt=0：没有复权概念，传 1 会拿到空包。
@@ -188,6 +225,11 @@ async function fromEastmoney(sym) {
      （2026-12-08 实测 186.ACA 的 dktotal=93、preKPrice=15.8）。 */
   const fqt = (IDX_SECID[sym] || isEU(sym)) ? 0 : 1;
   for (const sid of secids(sym)) {
+    if (isEU(sym)) {
+      const bars = await emEUPaged(sid);
+      if (bars && bars.length) return bars;
+      continue;
+    }
     const u = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + sid
       + '&klt=101&fqt=' + fqt + '&lmt=' + BARS + '&end=20500101'
       + '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61';
@@ -435,8 +477,8 @@ async function grab(sym) {
   const idx = !!IDX_SECID[sym];
   /* 美股只给 1 次：内部已经枚举 5 个市场号，等于自带 5 次机会；外层再乘 3
      就是 15 发。A 股给 2 次，剩下的交给补抓轮。
-     欧股给 2 次：只有 186/185 两个市场号，各一次。 */
-  const emTries = idx ? 5 : (isEU(sym) ? 2 : (sym.startsWith('gb_') ? 1 : 2));
+     欧股也是 1 次：内部按 end 翻页，一页失败就换市场号，不再叠外层重试。 */
+  const emTries = idx ? 5 : (sym.startsWith('gb_') ? 1 : 2);
   /* STK_SKIP_EM=1：整个跳过东财。东财是 IP 级封禁（2026-12-02 沙箱实测：
      同一个 secid 前一刻还能返回，连打十来个之后 http=000 连接直接断，
      BABA 这种正常票也一起挂），封着的时候每只还要空等 5×10 秒。

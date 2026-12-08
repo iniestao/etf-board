@@ -1,23 +1,21 @@
 name: debug-eu
-# 临时探测：东财欧股日线的 lmt 上限与分页。
+# 临时探测：欧股分页抓取是否正确。
 on:
   workflow_dispatch:
 
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - name: lmt 阶梯
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 抓三只欧股
+        run: node pipeline/gen_stk_hist.mjs --only gb_aca,gb_dte,gb_ai
+      - name: 检查结果
         run: |
-          set +e
-          for n in 3 5 10 20 30 50 70 93 120; do
-            B="https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=186.ACA&klt=101&fqt=0&end=20500101&lmt=$n&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57"
-            R=$(curl -s --max-time 12 -A "Mozilla/5.0" -o /tmp/a.txt -w "%{http_code} %{size_download}" "$B")
-            N=$(python3 -c "import json;k=(json.load(open('/tmp/a.txt')).get('data') or {}).get('klines') or [];print(len(k), (k[0].split(',')[0] if k else '-'), (k[-1].split(',')[0] if k else '-'))" 2>/dev/null || echo ERR)
-            echo "lmt=$n -> HTTP/size $R klines=$N"
+          for f in gb_aca gb_dte gb_ai; do
+            python3 -c "import json,sys;j=json.load(open('dist/stk/raw/'+sys.argv[1]+'.json'));r=j['r'];print(sys.argv[1],'n=',len(r),'start=',r[0][0],'end=',r[-1][0],'close=',round(r[-1][4],2))" "$f" || echo "$f MISS"
           done
-          echo "=== end 分页 ==="
-          curl -s --max-time 12 -A "Mozilla/5.0" -o /tmp/p.txt -w "HTTP=%{http_code} size=%{size_download}\n" \
-            "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=186.ACA&klt=101&fqt=0&end=20261201&lmt=50&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57"
-          python3 -c "import json;k=(json.load(open('/tmp/p.txt')).get('data') or {}).get('klines') or [];print(len(k), (k[0].split(',')[0] if k else '-'), (k[-1].split(',')[0] if k else '-'))" 2>/dev/null || head -c 200 /tmp/p.txt
