@@ -692,8 +692,13 @@ async function main() {
 
   let ok = 0, lastReport = 0;
   let fails = [];
+  /* 欧股批次单独降并发：东财 186/185 的后端对并发很敏感，8 只同时翻页
+     会成片超时（2026-12-08 22:03 那轮 40 只 0 成功，而 3 只 8 并发一次过）。
+     每只本来就要翻 9 页，2 并发已经够快。 */
+  const euList = list.length > 0 && list.every((x) => isEU(x.s));
+  const euHeavy = euList && process.env.EU_REBUILD === '1';
   const drain = async (queue, conc, deadline = Infinity) => {
-    let j = 0;
+    let j = 0, euDone = 0;
     const still = [];
     await Promise.all(Array.from({ length: conc }, async () => {
       while (j < queue.length) {
@@ -711,19 +716,19 @@ async function main() {
             console.log('  ' + ok + '/' + list.length + '  ' + ((Date.now() - t0) / 1000).toFixed(0) + 's');
           }
         } else { still.push(s); }
-        /* 欧股：东财 185/186 对「快速切换不同标的」比翻页还敏感。
-           同一只连翻 9 页 150ms 间隔没问题，40 只 60ms 轮转反而成片超时
-           （2026-12-08 22:11 实测 12/40）。间隔拉到 600ms。 */
-        await sleep(euList ? 600 : GAP);
+        /* 欧股：东财 185/186 有「每分钟请求数」硬限流。实测同一批里
+           5 只 × 9 页 = 45 个请求全过，40 只 × 9 页 = 360 个请求全挂
+           （2026-12-08 22:34 那轮 0/40，前 4 分钟就耗尽配额）。
+           全量重建时每 5 只停 1 分钟等配额恢复；日常 1 页 × 40 只
+           只有 40 个请求，不需要停。 */
+        euDone++;
+        if (euHeavy && euDone % 5 === 0 && j < queue.length) await sleep(60000);
+        else await sleep(euList ? 600 : GAP);
       }
     }));
     return still;
   };
 
-  /* 欧股批次单独降并发：东财 186/185 的后端对并发很敏感，8 只同时翻页
-     会成片超时（2026-12-08 22:03 那轮 40 只 0 成功，而 3 只 8 并发一次过）。
-     每只本来就要翻 9 页，2 并发已经够快。 */
-  const euList = list.length > 0 && list.every((x) => isEU(x.s));
   fails = await drain(list.map((x) => x.s), euList ? 2 : CONC);
 
   /* 补抓：东财的失败绝大多数是连接层（fetch failed / ECONNRESET），
