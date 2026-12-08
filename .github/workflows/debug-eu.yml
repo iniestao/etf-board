@@ -1,0 +1,45 @@
+name: debug-eu
+# 临时探测：东财欧股（185/186）的日线接口到底认哪组参数。
+# 用完即删，不参与任何定时。
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 探测 secid 与参数
+        run: |
+          set +e
+          UA="Mozilla/5.0"
+          for sid in 186.ACA 185.BAS 186.AI 185.DTE; do
+            for fq in 0 1; do
+              echo "=== kline $sid fqt=$fq ==="
+              curl -s --max-time 15 -A "$UA" \
+                "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=$sid&klt=101&fqt=$fq&lmt=5&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57" | head -c 500
+              echo
+            done
+          done
+          echo "=== kline 带 ut ==="
+          curl -s --max-time 15 -A "$UA" \
+            "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=186.ACA&klt=101&fqt=0&lmt=5&end=20500101&ut=fa5fd1943c7b386f172d6893dbfba10b&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57" | head -c 500
+          echo
+          echo "=== kline beg=0 ==="
+          curl -s --max-time 15 -A "$UA" \
+            "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=186.ACA&klt=101&fqt=0&beg=0&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57" | head -c 500
+          echo
+          echo "=== 实时 quote ==="
+          for sid in 186.ACA 185.BAS 186.AI 185.DTE; do
+            echo "-- $sid --"
+            curl -s --max-time 15 -A "$UA" \
+              "https://push2.eastmoney.com/api/qt/stock/get?secid=$sid&fields=f57,f58,f43,f60,f86" | head -c 400
+            echo
+          done
+          echo "=== 其它市场号 ==="
+          for p in 100 155 156 157 158; do
+            echo "-- $p.ACA --"
+            curl -s --max-time 10 -A "$UA" \
+              "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=$p.ACA&klt=101&fqt=0&lmt=3&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57" | head -c 250
+            echo
+          done
