@@ -51,6 +51,15 @@ const IDX_NAME = {
   ft_nq: '小型纳指连续', ft_cn: 'A50期指连续', ft_gc: 'COMEX黄金', ft_cl: 'NYMEX原油',
 };
 
+/* 指数的第二源映射。东财一挂，这 7 只没有第二条路——腾讯 fqkline 不认
+   ix_ 前缀，新浪 A 股/美股接口的正则也把它们挡在外面，2026-12-07 那轮
+   idx 只有 7/14，当天的指数日线整段缺。指数在各自接口里只是 symbol 不同：
+   上证/创业板/科创50 走新浪 A 股日线，标普/纳指/道指/费半走新浪美股日线，
+   恒生科技走腾讯港股日线。 */
+const IDX_SINA = { ix_sh: 'sh000001', ix_cyb: 'sz399006', ix_kc50: 'sh000688' };
+const IDX_SINA_US = { ix_spx: '.INX', ix_ndx: '.NDX', ix_dji: '.DJI', ix_sox: '.SOX' };
+const IDX_TX_HK = { ix_hstech: 'hkHSTECH' };
+
 /* 隔夜/亚太清单里出现、但跨境 ETF 成分里没有的美股。台积电、阿里这种，A 股
    投资者看的往往是港股本体，可隔夜面板摆的是 ADR；缺了这几只，点「台积电」
    就是「该股日线还没生成」。2026-11-29 比对 45 只隔夜美股与实际清单，差这 10 只。 */
@@ -201,9 +210,9 @@ async function fromEastmoney(sym) {
 
 /* 腾讯日线兜底（无成交额）。列序：日期,开,收,高,低,量 → 与东财重排后一致。 */
 async function fromTencent(sym) {
-  let code = sym;
+  let code = IDX_TX_HK[sym] || sym;
   let path = 'fqkline';
-  if (sym.startsWith('hk')) path = 'hkfqkline';
+  if (sym.startsWith('hk') || IDX_TX_HK[sym]) path = 'hkfqkline';
   else if (sym.startsWith('gb_')) { path = 'usfqkline'; code = 'us' + sym.slice(3).toUpperCase(); }
   const u = 'https://ifzq.gtimg.cn/appstock/app/' + path + '/get?param='
     + code + ',day,,,' + BARS + ',qfq';
@@ -258,9 +267,10 @@ async function patchLastFromTencent(sym, bars) {
    就没有第二条路，而新浪的 bj920xxx 是完整的——当初这条正则漏了 bj，
    12-01 那轮 357 只北交所就是这么整段死掉的。 */
 async function fromSina(sym) {
-  if (!/^(sh|sz|bj)\d{6}$/.test(sym)) return null;
+  const code = IDX_SINA[sym] || (/^(sh|sz|bj)\d{6}$/.test(sym) ? sym : null);
+  if (!code) return null;
   const u = 'https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData'
-    + '?symbol=' + sym + '&scale=240&ma=no&datalen=' + BARS;
+    + '?symbol=' + code + '&scale=240&ma=no&datalen=' + BARS;
   const r = await fetch(u, { headers: SINA_UA, signal: AbortSignal.timeout(12000) });
   if (!r.ok) return null;
   const arr = JSON.parse((await r.text()).trim());
@@ -275,8 +285,8 @@ async function fromSina(sym) {
    这是美股唯一能用的第二源：腾讯 usfqkline 只给首尾两根，东财一挂整批停更——
    12-01 那轮 370 只连停两天、260 只停了三天，就是没有兜底可走。 */
 async function fromSinaUS(sym) {
-  if (!sym.startsWith('gb_')) return null;
-  const code = sym.slice(3).toUpperCase();
+  const code = IDX_SINA_US[sym] || (sym.startsWith('gb_') ? sym.slice(3).toUpperCase() : null);
+  if (!code) return null;
   const u = 'https://stock.finance.sina.com.cn/usstock/api/json_v2.php/US_MinKService.getDailyK?symbol='
     + encodeURIComponent(code);
   const r = await fetch(u, { headers: SINA_UA, signal: AbortSignal.timeout(15000) });
@@ -414,7 +424,7 @@ async function grab(sym) {
     /* 美股走新浪专用接口，不是 A 股那个（域名、字段名、symbol 规则全不同）。
        只有这个源要做同名校验——它是唯一可能拿回「同名不同股」的。 */
     {
-      f: () => (sym.startsWith('gb_') ? fromSinaUS(sym) : fromSina(sym)),
+      f: () => ((sym.startsWith('gb_') || IDX_SINA_US[sym]) ? fromSinaUS(sym) : fromSina(sym)),
       n: 1,
       gap: 0,
       check: sym.startsWith('gb_'),
