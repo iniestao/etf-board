@@ -202,11 +202,13 @@ function httpsText(url, timeout = 12000) {
 
 /* 东财欧股日线单次最多给 10 根：lmt=10 正常返回 10 根，lmt=20 直接
    HTTP 000 超时（2026-12-08 实测 186.ACA / 185.BAS 都是这个边界）。
-   要凑 80+ 根只能按 end 往前翻页，每页 10 根、end 取上一页最早日期的前一天。 */
-async function emEUPaged(sid) {
+   要凑 80+ 根只能按 end 往前翻页，每页 10 根、end 取上一页最早日期的前一天。
+   pages=1 是日常：历史在 bin 里，增量只要最近 10 天；pages=16 只在
+   state 里没有这只票（新建仓/换标的）时用。 */
+async function emEUPaged(sid, pages = 1) {
   const out = [];
   let end = '20500101';
-  for (let page = 0; page < 16 && out.length < BARS; page++) {
+  for (let page = 0; page < pages && out.length < BARS; page++) {
     const u = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + sid
       + '&klt=101&fqt=0&lmt=10&end=' + end
       + '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57';
@@ -242,7 +244,8 @@ async function fromEastmoney(sym) {
   const fqt = (IDX_SECID[sym] || isEU(sym)) ? 0 : 1;
   for (const sid of secids(sym)) {
     if (isEU(sym)) {
-      const bars = await emEUPaged(sid);
+      /* 有 state 就只抓最近 10 根（日常增量）；没有才翻满 16 页建历史。 */
+      const bars = await emEUPaged(sid, STATE_S[sym] ? 1 : 16);
       if (bars && bars.length) return bars;
       continue;
     }
