@@ -696,7 +696,7 @@ async function main() {
      会成片超时（2026-12-08 22:03 那轮 40 只 0 成功，而 3 只 8 并发一次过）。
      每只本来就要翻 9 页，2 并发已经够快。 */
   const euList = list.length > 0 && list.every((x) => isEU(x.s));
-  const euHeavy = euList && process.env.EU_REBUILD === '1';
+  const euHeavy = euList;   // 欧股一律分批：只要有一只翻页，一轮就能打满配额
   const drain = async (queue, conc, deadline = Infinity) => {
     let j = 0, euDone = 0;
     const still = [];
