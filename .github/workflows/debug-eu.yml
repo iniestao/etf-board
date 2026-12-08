@@ -1,5 +1,5 @@
 name: debug-eu
-# 临时探测：东财欧股日线到底卡在哪个参数（lmt / Referer）。
+# 临时探测：东财欧股日线的 lmt 上限与分页。
 on:
   workflow_dispatch:
 
@@ -8,23 +8,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: 组合探测
+      - name: lmt 阶梯
         run: |
           set +e
-          B="https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=186.ACA&klt=101&fqt=0&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57"
-          echo "=== lmt=520 UA-only ==="
-          curl -s --max-time 20 -A "Mozilla/5.0" -o /tmp/a.txt -w "HTTP=%{http_code} size=%{size_download}\n" "$B&lmt=520"; head -c 260 /tmp/a.txt; echo
-          echo "=== lmt=100 UA-only ==="
-          curl -s --max-time 20 -A "Mozilla/5.0" -o /tmp/b.txt -w "HTTP=%{http_code} size=%{size_download}\n" "$B&lmt=100"; head -c 260 /tmp/b.txt; echo
-          echo "=== lmt=520 新浪 Referer ==="
-          curl -s --max-time 20 -A "Mozilla/5.0" -e "https://finance.sina.com.cn/" -o /tmp/c.txt -w "HTTP=%{http_code} size=%{size_download}\n" "$B&lmt=520"; head -c 260 /tmp/c.txt; echo
-          echo "=== lmt=100 新浪 Referer ==="
-          curl -s --max-time 20 -A "Mozilla/5.0" -e "https://finance.sina.com.cn/" -o /tmp/d.txt -w "HTTP=%{http_code} size=%{size_download}\n" "$B&lmt=100"; head -c 260 /tmp/d.txt; echo
-          echo "=== lmt=0 ==="
-          curl -s --max-time 20 -A "Mozilla/5.0" -o /tmp/e.txt -w "HTTP=%{http_code} size=%{size_download}\n" "$B&lmt=0"; head -c 200 /tmp/e.txt; echo
-          echo "=== node fetch 复现（同 gen 的 headers） ==="
-          node -e '
-          const u="https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=186.ACA&klt=101&fqt=0&lmt=520&end=20500101&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57";
-          const h={"User-Agent":"Mozilla/5.0","Referer":"https://finance.sina.com.cn/"};
-          fetch(u,{headers:h}).then(async r=>{const t=await r.text();console.log("status",r.status,"len",t.length);console.log(t.slice(0,300));}).catch(e=>console.log("ERR",e.message));
-          '
+          for n in 3 5 10 20 30 50 70 93 120; do
+            B="https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=186.ACA&klt=101&fqt=0&end=20500101&lmt=$n&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57"
+            R=$(curl -s --max-time 12 -A "Mozilla/5.0" -o /tmp/a.txt -w "%{http_code} %{size_download}" "$B")
+            N=$(python3 -c "import json;k=(json.load(open('/tmp/a.txt')).get('data') or {}).get('klines') or [];print(len(k), (k[0].split(',')[0] if k else '-'), (k[-1].split(',')[0] if k else '-'))" 2>/dev/null || echo ERR)
+            echo "lmt=$n -> HTTP/size $R klines=$N"
+          done
+          echo "=== end 分页 ==="
+          curl -s --max-time 12 -A "Mozilla/5.0" -o /tmp/p.txt -w "HTTP=%{http_code} size=%{size_download}\n" \
+            "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=186.ACA&klt=101&fqt=0&end=20261201&lmt=50&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57"
+          python3 -c "import json;k=(json.load(open('/tmp/p.txt')).get('data') or {}).get('klines') or [];print(len(k), (k[0].split(',')[0] if k else '-'), (k[-1].split(',')[0] if k else '-'))" 2>/dev/null || head -c 200 /tmp/p.txt
