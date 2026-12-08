@@ -709,7 +709,10 @@ async function main() {
             console.log('  ' + ok + '/' + list.length + '  ' + ((Date.now() - t0) / 1000).toFixed(0) + 's');
           }
         } else { still.push(s); }
-        await sleep(GAP);
+        /* 欧股：东财 185/186 对「快速切换不同标的」比翻页还敏感。
+           同一只连翻 9 页 150ms 间隔没问题，40 只 60ms 轮转反而成片超时
+           （2026-12-08 22:11 实测 12/40）。间隔拉到 600ms。 */
+        await sleep(euList ? 600 : GAP);
       }
     }));
     return still;
