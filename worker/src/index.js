@@ -1692,6 +1692,10 @@ async function ovSnapGet(env, sid) {
      2) 1D 窗口是最近 24 小时，日经/韩股这种带午休的市场会带回前一个交易日的尾巴，
         所以从最后一根往前回溯，遇到大于 3 小时的间隔就停，切出「当前这一场」。 */
 const CNBC_MIN = { '100.N225': '.N225', '100.KS11': '.KS11', '251.SOX': '.SOX' };
+/* CNBC 的 tradeTime 是「美东时区表达的绝对时刻」，前端横轴却按**市场当地钟点**
+   铺格（jp/kr 540–930、us 570–960）。必须换算到各自市场，否则日经会落进
+   540 之前的格子里被压到左边界、SOX 的北京时间 22:30 会全部堆到右边界。 */
+const CNBC_TZ = { '100.N225': 'Asia/Tokyo', '100.KS11': 'Asia/Seoul', '251.SOX': 'America/New_York' };
 
 /* 美股指数的 1D 会带盘前盘后：11-19 实测 bar 一直拖到 17:15，而指数在 16:00
    收盘后价格不再变，尾巴是一长串同一个价。图上看着像「尾盘横盘一小时」，
@@ -1699,6 +1703,32 @@ const CNBC_MIN = { '100.N225': '.N225', '100.KS11': '.KS11', '251.SOX': '.SOX' }
    日经/韩国不进这张表：它们的 1D 只有本国时段，靠「间隔 > 3 小时」切段就够，
    而它们的「常规时段」换算成美东是个跨午夜的区间，用同一套截断反而会切错。 */
 const CNBC_REGULAR = { '.SOX': [930, 1600] };
+
+/* tradeTime 是**美东钟点**，不是 UTC：SOX 的 09:30 就写 093000，
+   日经 09:00（东京）写成前一日 19:00。先按美东折成真正的 UTC 毫秒，
+   再格式化到目标市场时区——直接当 UTC 用会整体偏 4~5 小时。 */
+function cnbcClock(ts, tz) {
+  const s = String(ts || '');
+  if (!/^\d{14}$/.test(s)) return '';
+  const y = +s.slice(0, 4), mo = +s.slice(4, 6), da = +s.slice(6, 8);
+  const utc = Date.UTC(y, mo - 1, da, +s.slice(8, 10), +s.slice(10, 12), +s.slice(12, 14))
+    + (usDst(y, mo, da) ? 4 : 5) * 3600e3;
+  return hhmmTz(utc, tz);
+}
+
+/* UTC 毫秒 → 指定时区的 'HH:MM'。分时横轴只认钟点，日期由前端按市场决定。 */
+function hhmmTz(ms, tz) {
+  const f = new Intl.DateTimeFormat('en-GB', {
+    timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: false,
+  });
+  let hh = '', mm = '';
+  for (const p of f.formatToParts(new Date(ms))) {
+    if (p.type === 'hour') hh = p.value;
+    else if (p.type === 'minute') mm = p.value;
+  }
+  if (hh === '24') hh = '00';
+  return (hh && mm) ? hh + ':' + mm : '';
+}
 
 function cnbcMs(ts) {
   const s = String(ts || '');
@@ -1739,9 +1769,9 @@ async function fetchCnbcMin(sid) {
   let i = rows.length - 1;
   while (i > 0 && rows[i].ms - rows[i - 1].ms <= 180 * 60000) i--;
   const pts = [];
+  const tz = CNBC_TZ[sid] || 'Asia/Shanghai';
   for (let k = i; k < rows.length; k++) {
-    const s = rows[k].s;
-    pts.push([etClockToBj(s.slice(0, 8), +s.slice(8, 10), +s.slice(10, 12)), rows[k].px]);
+    pts.push([cnbcClock(rows[k].s, tz), rows[k].px, 0, 0]);
   }
   if (pts.length < 10) throw new Error('CNBC 分时解析为空');
 
