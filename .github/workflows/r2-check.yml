@@ -1,0 +1,25 @@
+name: R2 体检（临时）
+
+# 只为回答一件事：现有的 CLOUDFLARE_API_TOKEN 有没有 R2 权限、
+# bucket 叫什么、里面 stk/ 前缀下有多少对象。查完就删。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 列 R2 桶
+        env:
+          T: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          A: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -x
+          echo "account=${A:0:6}..."
+          curl -s -H "Authorization: Bearer $T" \
+            "https://api.cloudflare.com/client/v4/accounts/$A/r2/buckets" | head -c 3000
+          echo

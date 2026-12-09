@@ -4030,54 +4030,96 @@ function bjToLocal(s, tz) {
   return (hh && mm) ? hh + ':' + mm : '';
 }
 
-/* 东财 trends2：时刻(北京), 价格, 累计量, 均价。
-   和腾讯那两份的差别是**这里自带均价**（f58），不用自己拿累计额除累计量——
-   美股指数和期货那份腾讯根本没有，所以只能走这条。 */
-async function fetchMinIdx(code) {
-  const meta = IDX_META[code];
-  const qs = new URLSearchParams({
-    secid: meta.sid,
-    ut: 'fa5fd1943c7b386f172d6893dbfba10b',
-    fields1: 'f1,f2,f3,f4,f5,f6,f7,f8',
-    fields2: 'f51,f53,f56,f58',
-    iscr: '0', ndays: '1',
+/* 指数/期货分时：2026-12-09 起完全不碰东财。
+   那天东财 trends2 对 Cloudflare 出口一律 90~170ms 内断连——push2his /
+   push2delay / push2 三个域全挂，换一个出口打同一个 URL 又能拿到完整 240 根，
+   所以不是东财服务坏了，是它拒绝 Worker 的出口 IP（和欧股 185/186 同一个模式）。
+   改走三家：A 股/港股/美股 NDX-SPX-DJI 用腾讯 minute（和港美个股同一条路），
+   SOX/N225/KS11 用 CNBC（fetchCnbcMin 早就写好，一直没接线），期货用新浪。 */
+const IDX_TX = {
+  ix_sh: 'sh000001', ix_kc50: 'sh000688', ix_cyb: 'sz399006',
+  ix_hstech: 'hkHSTECH',
+  ix_ndx: 'usNDX', ix_spx: 'usINX', ix_dji: 'usDJI',
+};
+
+/* 40 只欧股（德国/法国 ETF 成分）。它们的 ticker 大量与美国公司重名，
+   腾讯 usMinute 只认美股代码——gb_dte 会画出 DTE Energy、gb_alv 会画出
+   Autoliv、gb_ai 会画出 C3.ai，全是另一家公司，比空图更容易误导。 */
+const EU_SYMS = new Set([
+  'gb_ads', 'gb_alv', 'gb_bas', 'gb_bnr', 'gb_cbk', 'gb_con', 'gb_dte', 'gb_dtg',
+  'gb_enr', 'gb_hei', 'gb_hot', 'gb_mbg', 'gb_mrk', 'gb_mtx', 'gb_sap',
+  'gb_ac', 'gb_aca', 'gb_ai', 'gb_air', 'gb_bn', 'gb_ca', 'gb_cap', 'gb_cs',
+  'gb_dg', 'gb_dsy', 'gb_el', 'gb_enx', 'gb_erf', 'gb_gle', 'gb_mc', 'gb_ml',
+  'gb_mt', 'gb_or', 'gb_ora', 'gb_pub', 'gb_saf', 'gb_san', 'gb_su', 'gb_tte',
+  'gb_vie',
+]);
+
+/* 腾讯分钟线，和 fetchMinOversea 同一套响应结构。指数这一档有的带累计成交额
+   （A 股/港股）、有的只有累计量（美股），解析按列数自适应。 */
+async function fetchTxIdxMin(tc) {
+  const us = tc.slice(0, 2) === 'us';
+  /* 域名必须是 proxy.finance.qq.com：同一套路径放在 ifzq.gtimg.cn 上会被
+     腾讯 WAF 拦成 501（和 fetchTxMin 里记的是同一个坑）。 */
+  const url = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/'
+    + (us ? 'usMinute' : 'minute') + '/query?code=' + tc;
+  const r = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://gu.qq.com/' },
+    signal: AbortSignal.timeout(7000),
   });
-  const r = await fetch('https://push2delay.eastmoney.com/api/qt/stock/trends2/get?' + qs, {
-    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!r.ok) throw new Error('EM HTTP ' + r.status);
+  if (!r.ok) throw new Error('TX HTTP ' + r.status);
   const j = await r.json();
-  const d = j && j.data;
-  const arr = d && Array.isArray(d.trends) ? d.trends : null;
-  if (!arr || !arr.length) throw new Error('MIN empty');
+  const node = j && j.data && j.data[tc];
+  const arr = node && node.data && node.data.data;
+  if (!Array.isArray(arr) || !arr.length) throw new Error('TX MIN empty');
+  /* qt 第 4 位是昨收：指数没有 /api/sq 快照，涨跌幅基准只能从这里拿 */
+  const ql = node && node.qt && node.qt[tc];
+  const pre = Array.isArray(ql) && +ql[4] > 0 ? +ql[4] : 0;
 
   const pts = [];
-  let cumV = 0;
+  let cumV = 0, cumA = 0;
   for (const s of arr) {
-    const a = String(s).split(',');
-    if (a.length < 2) continue;
-    const t = bjToLocal(a[0], meta.tz);
+    const a = String(s).trim().split(/\s+/);
+    if (a.length < 3) continue;
+    const hh = a[0];
+    if (!/^\d{4}$/.test(hh)) continue;
     const p = +a[1];
-    if (!t || !isFinite(p) || p <= 0) continue;
-    const v = +a[2], avg = +a[3];
+    if (!isFinite(p) || p <= 0) continue;
+    const t = hh.slice(0, 2) + ':' + hh.slice(2);
+    const v = +a[2], amt = +a[3];
     const dv = isFinite(v) && v > cumV ? v - cumV : 0;
     if (isFinite(v) && v > cumV) cumV = v;
-    /* 均价那列个别标的（纳指期货、日经）是 0，前端对 avg<=0 不画线，不会掉到 0 轴 */
-    pts.push([t, p, (isFinite(avg) && avg > 0) ? avg : 0, dv]);
+    if (isFinite(amt) && amt > cumA) cumA = amt;
+    /* 指数不画均价线：腾讯这两列对指数不是「股数/金额」口径，算出来不是
+       点位均价，画上去只会多一条谁也解释不了的线。 */
+    pts.push([t, p, 0, dv]);
   }
-  if (!pts.length) throw new Error('MIN empty');
-  /* 尾部零量的重复价：半日市收盘后上游会把收盘价一路铺满整个时段 */
+  if (!pts.length) throw new Error('TX MIN empty');
+  /* 半日市/收盘后上游会把收盘价一路铺满剩余时段，尾部零量同价砍掉 */
   while (pts.length > 1) {
     const last = pts[pts.length - 1], prev = pts[pts.length - 2];
     if (last[3] > 0 || last[1] !== prev[1]) break;
     pts.pop();
   }
-  /* preClose 一并带出去：指数/期货没有 /api/sq 那条快照（东财 ulist 对
-     secid 的支持不如 trends2 全），而涨跌幅基准必须有数，缺了整条线会被
-     读成「从开盘算」。趋势接口本来就返回它，白拿。 */
-  const pre = +(d.preClose || 0);
-  return { pts, pre: isFinite(pre) && pre > 0 ? pre : 0 };
+  return { pts, pre };
+}
+
+async function fetchMinIdx(code) {
+  const meta = IDX_META[code];
+  /* 期货：新浪 GlobalFutures（东财 101~104 号段本来就不给 trends2） */
+  if (meta.mkt === 'ft') {
+    const f = await fetchSinaFutMin(meta.sid);
+    if (f) return f;
+    throw new Error('期货分时取不到');
+  }
+  const tc = IDX_TX[code];
+  if (tc) {
+    try {
+      return await fetchTxIdxMin(tc);
+    } catch (e) { /* 腾讯空包就落 CNBC：SOX 在腾讯是空壳，N225/KS11 没有代码 */ }
+  }
+  const c = await fetchCnbcMin(meta.sid);
+  if (c) return c;
+  throw new Error('指数分时上游都取不到（腾讯/CNBC）');
 }
 
 async function fetchMin(code) {
@@ -7627,6 +7669,11 @@ export default {
       if (/^(?:hk\d{5}|gb_[a-z][a-z0-9_]{0,7}|ix_[a-z0-9]{2,10}|ft_[a-z0-9]{2,10})$/.test(rawc)) {
         if ((rawc.startsWith('ix_') || rawc.startsWith('ft_')) && !IDX_META[rawc]) {
           return json({ ok: false, code: 'BAD_SYM', error: '没有这个指数或期货' });
+        }
+        /* 欧股没有分时可用：腾讯 usMinute 只认美股代码，gb_dte 会画出 DTE Energy，
+           是另一家公司。宁可空着也不画错线。 */
+        if (EU_SYMS.has(rawc)) {
+          return json({ ok: false, code: 'NO_MIN', error: '欧股没有分时（上游只覆盖 A 股/港股/美股）' });
         }
         return serveMin(ctx, rawc);
       }
