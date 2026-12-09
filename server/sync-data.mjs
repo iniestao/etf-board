@@ -262,8 +262,12 @@ async function pullStk(repo, dist, log, incDays = 0) {
     await fsp.mkdir(dir, { recursive: true });
     log('  下载个股日线 ' + man.files.length + ' 个 bin（基线 ' + base + '，约 190MB）…');
     const t0 = Date.now();
-    const r = await pool(man.files, 16, (sym) => fetchOne(
-      [raw + '/stk/' + sym + '.bin', cdn + '/stk/' + sym + '.bin'],
+    /* 路径是**分支根目录**：stk-data 分支是 mktemp + git init 推上去的，
+       bin 全在根（sh600519.bin），不在 stk/ 子目录。2026-12-09 之前这里写成
+       raw + '/stk/' + sym，7000 个请求全是 404，而失败率上限 2% 又把整轮
+       判成失败、不写 .ready——本地基线于是一直停在 11-30，没人发现。 */
+    const r = await pool(man.files, 12, (sym) => fetchOne(
+      [cdn + '/' + sym + '.bin', raw + '/' + sym + '.bin'],
       path.join(dir, sym + '.bin'),
     ), (done, total) => {
       if (done % 1000 === 0) log('    ' + done + '/' + total + '  ' + ((Date.now() - t0) / 1000).toFixed(0) + 's');
