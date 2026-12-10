@@ -519,14 +519,22 @@ async function grab(sym) {
      注定是同名美股（DTE Energy / C3.ai / 雅诗兰黛），写进去就是整段错。
      宁可贵这轮空着，等东财恢复。 */
   const euOnly = isEU(sym);
+  /* 美股指数（标普/道指/纳指/费半）先走新浪，东财退到第二位。
+     2026-12-10 补 12-09 那轮实测：同样的 secid 组合下 100.NDX100 / 251.SOX
+     已经切到 12-09，100.SPX / 100.DJI 还停在 12-08；而东财只要"有返回"
+     就算成功，外层不会换源，于是标普和道指的日线每天悄悄停在昨天——覆盖率
+     报表还是 14/14 满分。新浪 US_MinKService 对这四个 .INX/.NDX/.DJI/.SOX
+     收盘价与东财逐个吻合（12-08 SPX 7257.08 两家一模一样），直接当主源。 */
+  const sinaIdx = !!IDX_SINA_US[sym];
   const tries = [
+    ...(sinaIdx ? [{ f: () => fromSinaUS(sym), n: 2, gap: 300, check: false }] : []),
     ...(SKIP_EM ? [] : [{ f: () => fromEastmoney(sym), n: emTries, gap: 300, check: euOnly }]),
     ...(euOnly ? [] : [
       { f: () => fromTencent(sym), n: 1, gap: 0 },
       /* 美股走新浪专用接口，不是 A 股那个（域名、字段名、symbol 规则全不同）。
          只有这个源要做同名校验——它是唯一可能拿回「同名不同股」的。 */
       {
-        f: () => ((sym.startsWith('gb_') || IDX_SINA_US[sym]) ? fromSinaUS(sym) : fromSina(sym)),
+        f: () => (sym.startsWith('gb_') ? fromSinaUS(sym) : fromSina(sym)),
         n: 1,
         gap: 0,
         check: sym.startsWith('gb_'),
