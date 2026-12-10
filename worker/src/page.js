@@ -2131,6 +2131,10 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
       <span class="sg" id="hOv">
         <b data-o="ma" class="on">均线</b><b data-o="boll">布林</b>
       </span>
+      <span class="lb">口径</span>
+      <span class="sg" id="hAdjSel">
+        <b data-a="1" class="on">复权</b><b data-a="0">原始</b>
+      </span>
     </div>
     <canvas id="histCv"></canvas>
     <div class="hhold" id="hHold">
@@ -6306,7 +6310,9 @@ function hcTheme(){
 }
 
 var H = {
-  code:'', name:'', d:null, range:250, hover:-1, ok:false,
+  code:'', name:'', d:null, range:250, hover:-1, ok:false, adj:true,
+  /* 复权视图缓存：hBarView 按 (d, adj) 惰性重建，避免每帧重算 4 条 OHLC */
+  _v:null, _vD:null, _vAdj:null,
   sub:'rsi', ov:{ ma:true, boll:false },
   cv:null, ctx:null, off:null, octx:null,
   W:0, Ht:0, dpr:1, geo:null,
@@ -6320,6 +6326,8 @@ var H = {
 try {
   var _hmode = localStorage.getItem('etf_hmode');
   if (_hmode === 'k' || _hmode === 'min' || _hmode === 'hold' || _hmode === 'val') H.mode = _hmode;
+  /* 口径也记住：习惯看真实成交价的人不用每次点开都切一遍 */
+  if (localStorage.getItem('etf_hadj') === '0') H.adj = false;
 } catch (e) { /* 隐私模式下 localStorage 会抛 */ }
 
 /* TypedArray 要求 byteOffset 是元素大小的整数倍，而 JSON header 长度不固定。
@@ -6422,9 +6430,13 @@ function hCalcLast(d, it){
   var n = d.n, N = n + 1, i, p = it.p;
   var C = new Float64Array(N), Hh = new Float64Array(N),
       Ll = new Float64Array(N), V = new Float64Array(N);
+  /* 指标按复权价算：ETF 的 close 是原始价，折算日那根 -66% 的假跳空
+     会把 MA/RSI/ATR 全部带偏，也会和 bin 里已有的复权口径指标接不上。 */
+  var ar0 = d.col.adj_ratio;
   for (i = 0; i < n; i++){
-    C[i] = d.col.close[i]; Hh[i] = d.col.high[i];
-    Ll[i] = d.col.low[i];  V[i] = d.col.volume[i];
+    var k0 = (ar0 && isFinite(ar0[i]) && ar0[i] > 0) ? ar0[i] : 1;
+    C[i] = d.col.close[i] * k0; Hh[i] = d.col.high[i] * k0;
+    Ll[i] = d.col.low[i] * k0;  V[i] = d.col.volume[i];
   }
   C[n] = p;
   Hh[n] = (it.hi > 0) ? it.hi : p;
@@ -8308,6 +8320,61 @@ function hLegendMin(idx){
         : '全市场快照口径');
 }
 
+/* 前复权视图。
+   ETF 的 close 存的是原始成交价（为了和券商软件对得上），adj_ratio 是
+   「相对最新日」的复权比率——折算日会出现 1:3 的假断崖（588200 在
+   2026-07-21 折算，3.539 → 1.349，看图像 -62%，实际 +12.2%）。
+   股票源本身就是前复权（东财 fqt=1 / 腾讯 qfq），adj_ratio 恒为 1，
+   乘不乘都一样。这里统一乘，K 线 / 涨跌 / 区间统计全部走复权口径；
+   均线、布林、RSI 在数据层本来就是复权价算的，不再重复乘。
+   H.adj=false 时原样返回 d.col（看当日真实成交价）。 */
+function hBarView(d){
+  if (H._vD === d && H._vAdj === H.adj) return H._v;
+  var c = d.col, n = d.n, a = c.adj_ratio, v = c, j;
+  if (!H.adj || !a){
+    v = c;
+    /* 原始口径下均线/布林也得换回原始价重算：数据层那两列是复权口径，
+       588200 折算前 K 线在 5.2、均线却画在 0.88，等于两条线各说各的。 */
+    if (!H.adj && a){
+      var m20 = new Float32Array(n), m60 = new Float32Array(n),
+          bu0 = new Float32Array(n), bl0 = new Float32Array(n);
+      for (j = 0; j < n; j++){
+        m20[j] = hMeanEnd(c.close, j, 20);
+        m60[j] = hMeanEnd(c.close, j, 60);
+        var sd0 = hStdEnd(c.close, j, 20);
+        bu0[j] = (isFinite(m20[j]) && isFinite(sd0)) ? m20[j] + 2 * sd0 : NaN;
+        bl0[j] = (isFinite(m20[j]) && isFinite(sd0)) ? m20[j] - 2 * sd0 : NaN;
+      }
+      v = {
+        open:c.open, high:c.high, low:c.low, close:c.close,
+        volume:c.volume, amount:c.amount, adj_ratio:a,
+        ma20:m20, ma60:m60, rsi14:c.rsi14,
+        macd_dif:c.macd_dif, macd_dea:c.macd_dea,
+        boll_up:bu0, boll_low:bl0,
+        atr14:c.atr14, hvol20:c.hvol20, vol_ratio5:c.vol_ratio5,
+      };
+    }
+  } else {
+    var o = new Float32Array(n), h = new Float32Array(n),
+        l = new Float32Array(n), cl = new Float32Array(n), i, k;
+    for (i = 0; i < n; i++){
+      k = (isFinite(a[i]) && a[i] > 0) ? a[i] : 1;
+      o[i] = c.open[i] * k; h[i] = c.high[i] * k;
+      l[i] = c.low[i] * k;  cl[i] = c.close[i] * k;
+    }
+    v = {
+      open:o, high:h, low:l, close:cl,
+      volume:c.volume, amount:c.amount, adj_ratio:a,
+      ma20:c.ma20, ma60:c.ma60, rsi14:c.rsi14,
+      macd_dif:c.macd_dif, macd_dea:c.macd_dea,
+      boll_up:c.boll_up, boll_low:c.boll_low,
+      atr14:c.atr14, hvol20:c.hvol20, vol_ratio5:c.vol_ratio5,
+    };
+  }
+  H._v = v; H._vD = d; H._vAdj = H.adj;
+  return v;
+}
+
 function hDraw(){
   hcTheme();
   if (H.mode === 'min') return hDrawMin();
@@ -8336,7 +8403,7 @@ function hDraw(){
   var hR = bodyH - hP - hV - 14;
   var yP = padT, yV = padT + hP + 6, yR = yV + hV + 8;
 
-  var c = d.col;
+  var c = hBarView(d);
   var o = c.open, hi = c.high, lo = c.low, cl = c.close, vol = c.volume;
   var m20 = c.ma20, m60 = c.ma60, bu = c.boll_up, bl = c.boll_low;
 
@@ -8473,7 +8540,7 @@ function hCross(idx){
   ctx.drawImage(H.off, 0, 0, H.W, H.Ht);
 
   var x = g.padL + (idx - i0 + 0.5) * g.bw;
-  var c = d.col;
+  var c = hBarView(d);
   var yTop = g.yP, yBot = g.yR + g.hR;
   ctx.strokeStyle = HC.cross; ctx.lineWidth = 1; ctx.setLineDash([3,3]);
   ctx.beginPath();
@@ -8501,7 +8568,7 @@ function hLegend(idx){
   if (!d){ document.getElementById('hInd').innerHTML = ''; return; }
   hInd(idx);
   var leg = document.getElementById('hLeg');
-  var c = d.col, n = d.n;
+  var c = hBarView(d), n = d.n;
 
   if (idx < 0){
     // 区间概览
@@ -8512,17 +8579,28 @@ function hLegend(idx){
       if (c.high[i] > hi) hi = c.high[i];
       if (c.low[i] < lo) lo = c.low[i];
     }
+    /* first/last 取自复权视图，ret 已经是复权口径；原始口径按
+       原始收益 = (1+复权收益) × a0/a1 - 1 反推。159922 曾因把折算
+       算成暴跌显示 -56%，实际复权后是正收益，两个口径都要能看到。 */
     var ret = (isFinite(first) && first > 0) ? (last / first - 1) * 100 : NaN;
-    /* 有分红/折算时，原始价的「累计涨跌」会把折算算成暴跌——159922 曾因此
-       显示 -56%，实际复权后是正收益。所以这里同时给复权口径。 */
     var ar = c.adj_ratio, r0 = ar ? ar[i0] : 1, r1 = ar ? ar[n - 1] : 1;
-    var retAdj = (isFinite(r0) && r0 > 0 && isFinite(r1) && isFinite(ret))
-      ? ((1 + ret / 100) * r1 / r0 - 1) * 100 : NaN;
+    /* ret 跟随视图口径（复权模式下是复权收益，原始模式下是原始收益），
+       另一口径按「(1+r)×系数」换算：复权→原始乘 a0/a1，原始→复权乘 a1/a0。
+       之前固定用 a0/a1，切到原始后把两侧算成了同一个方向，图例出现
+       「-85.21% 原始 / -56.44% 复权」两个都比真实值偏——正确是 -56.44 / +28.24。 */
+    var ret2 = (isFinite(ret) && isFinite(r0) && r0 > 0 && isFinite(r1) && r1 > 0)
+      ? ((1 + ret / 100) * (H.adj ? (r0 / r1) : (r1 / r0)) - 1) * 100 : NaN;
     var adjSpan = (isFinite(r0) && r0 > 0 && isFinite(r1)) ? Math.abs(r0 / r1 - 1) * 100 : 0;
-    var retHtml = adjSpan >= 0.5
-      ? '<span>累计 <b class="' + cc(retAdj) + '">' + fpc(retAdj) + '</b> 复权'
-        + '<span style="color:var(--txt3)"> / ' + fpc(ret) + ' 原始</span></span>'
-      : '<span>累计 <b class="' + cc(ret) + '">' + fpc(ret) + '</b></span>';
+    var retHtml;
+    if (adjSpan >= 0.5 && isFinite(ret2)){
+      retHtml = H.adj
+        ? '<span>累计 <b class="' + cc(ret) + '">' + fpc(ret) + '</b> 复权'
+          + '<span style="color:var(--txt3)"> / ' + fpc(ret2) + ' 原始</span></span>'
+        : '<span>累计 <b class="' + cc(ret) + '">' + fpc(ret) + '</b> 原始'
+          + '<span style="color:var(--txt3)"> / ' + fpc(ret2) + ' 复权</span></span>';
+    } else {
+      retHtml = '<span>累计 <b class="' + cc(ret) + '">' + fpc(ret) + '</b></span>';
+    }
     leg.innerHTML =
       '<span>区间 <b>' + (n - i0) + '</b> 个交易日</span>'
       + retHtml
@@ -8560,7 +8638,7 @@ function hInd(idx){
   var el = document.getElementById('hInd');
   var d = H.d;
   if (!d){ el.innerHTML = ''; return; }
-  var c = d.col, n = d.n;
+  var c = hBarView(d), n = d.n;
   var i = (idx >= 0 && idx < n) ? idx : n - 1;
   var px = c.close[i];
 
@@ -8635,8 +8713,11 @@ function hAdjNote(){
   if (!isFinite(r0) || !isFinite(r1) || r0 <= 0) return '';
   var adj = (r0 / r1 - 1) * 100;
   if (Math.abs(adj) < 0.5) return '';
-  return '本区间内有分红或份额折算，原始价存在跳空；按复权口径计算的累计调整约 '
-    + (adj > 0 ? '+' : '') + adj.toFixed(2) + '%。';
+  var sp = (adj > 0 ? '+' : '') + adj.toFixed(2) + '%';
+  return H.adj
+    ? '本区间内有分红或份额折算，累计调整 ' + sp + '；K 线已按前复权绘制，'
+      + '折算日不构成涨跌（切「原始」可看当日真实成交价）。'
+    : '本区间内有分红或份额折算，原始价存在跳空；按复权口径计算的累计调整约 ' + sp + '。';
 }
 
 /* ---------- 因子研究面板 ----------
@@ -9156,6 +9237,30 @@ document.getElementById('hOv').onclick = function(e){
   b.classList.toggle('on', !!H.ov[k]);
   if (H.d){ hDraw(); hLegend(H.hover); }
 };
+/* 口径切换：复权（默认）/ 原始。ETF 折算日原始价有 1:3 的假断崖，
+   默认复权能让区间收益和均线对得上；要看当天真实成交价时切原始。 */
+document.getElementById('hAdjSel').onclick = function(e){
+  var b = e.target;
+  if (!b || b.tagName !== 'B') return;
+  var on = b.getAttribute('data-a') === '1';
+  if (on === H.adj) return;
+  H.adj = on;
+  var kids = this.getElementsByTagName('b');
+  for (var i = 0; i < kids.length; i++) kids[i].classList.toggle('on', kids[i] === b);
+  try { localStorage.setItem('etf_hadj', on ? '1' : '0'); } catch (err) {}
+  if (H.d){
+    hDraw(); hLegend(H.hover);
+    /* 底部说明跟着口径走：hDraw 不管它，不主动刷新就会留着上一次的文案 */
+    var nt = hAdjNote();
+    if (H.ext) nt = (nt ? nt + ' ' : '') + hExtNote();
+    document.getElementById('hNote').textContent = (nt ? nt + ' ' : '') + HK_ZOOM_TIP;
+  }
+};
+(function(){
+  var kids = document.getElementById('hAdjSel').getElementsByTagName('b');
+  for (var i = 0; i < kids.length; i++)
+    kids[i].classList.toggle('on', (kids[i].getAttribute('data-a') === '1') === H.adj);
+})();
 
 document.getElementById('hClose').onclick = function(e){
   // 拦住冒泡：document 上挂着「点空白关抽屉」，不拦的话关掉 K 线顺手把抽屉也关了，
