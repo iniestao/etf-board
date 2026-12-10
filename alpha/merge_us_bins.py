@@ -129,14 +129,21 @@ def main() -> None:
             for ds, vs in chunks:
                 ds = [int(x) for x in ds]
                 cl = [float(vs[i, FIELDS.index('close')]) for i in range(len(ds))]
-                if frontier is not None:
-                    if ds[-1] >= frontier:
+                if frontier is None:
+                    add = range(len(ds))
+                else:
+                    # 这份分片里最接近 frontier 的那天，用它做接缝校验。
+                    # 整段都比已拼的新（重建轮只抓到几页时就是这样）就跳过。
+                    j = len(ds) - 1
+                    while j >= 0 and ds[j] >= frontier:
+                        j -= 1
+                    if j < 0:
                         continue
-                    if frontier_close > 0 and abs(cl[-1] / frontier_close - 1) > 0.05:
+                    if frontier_close > 0 and abs(cl[j] / frontier_close - 1) > 0.05:
                         break
-                for i, d in enumerate(ds):
-                    if frontier is None or d < frontier:
-                        data[d] = {f: float(vs[i, j]) for j, f in enumerate(FIELDS)}
+                    add = range(0, j + 1)
+                for i in add:
+                    data[ds[i]] = {f: float(vs[i, k]) for k, f in enumerate(FIELDS)}
                 frontier = ds[0]
                 frontier_close = cl[0]
             keep = sorted(data)[-ROWS:]
