@@ -86,6 +86,10 @@ jobs:
         run: node pipeline/gen_stk_hist.mjs --market eu
 
       - name: 合并进增量分片
+        env:
+          # 欧股重建轮要整段写：state 里已有这些日期，按「只写新日期」判会一根
+          # 都不落，基线重建时 bin 又只剩最近的几根。
+          EU_REBUILD: ${{ inputs.eu_rebuild && '1' || '0' }}
         run: python3 alpha/compute_stk.py --inc "$(TZ=Asia/Shanghai date +%Y%m%d)" --market us
 
       - name: 发布到 data 分支

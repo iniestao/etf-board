@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import struct
 import sys
@@ -184,6 +185,18 @@ def main() -> None:
         new_state: dict[str, list] = {}
         prev_state = state.get('s', {})
         n_add = n_full = n_skip = 0
+        # EU_REBUILD=1：欧股抓的是翻满 16 页的全量（约 90 根），但 state 里
+        # 已经有这些日期，按 dates > pdate 判就一根都不写，基线重建时 bin 只剩
+        # 最近几天。这个开关让欧股一律整段写入——欧股接口总共只给 ~93 根，
+        # 一份分片装得下，也让 merge_us_bins 能重建出完整曲线。
+        eu_rebuild = os.environ.get('EU_REBUILD') == '1'
+        if eu_rebuild:
+            try:
+                EU_SET = set(json.loads(Path('pipeline/eu_syms.json').read_text())['syms'])
+            except Exception:
+                EU_SET = set()
+        else:
+            EU_SET = set()
         last_seen = 0
         tails: list[int] = []
         for sym in syms:
@@ -214,8 +227,9 @@ def main() -> None:
             hit = np.where(dates == pdate)[0]
             shifted = bool(len(hit)) and pclose > 0 and abs(
                 float(vals[hit[0], HIST_FIELDS.index('close')]) / pclose - 1) > SHIFT_TOL
-            if shifted:
-                # 基座变了（分红送转）：整段替换，否则补上去的一根会和历史接不上
+            if shifted or (sym in EU_SET):
+                # 基座变了（分红送转）：整段替换，否则补上去的一根会和历史接不上。
+                # 欧股在 EU_REBUILD 轮同样整段写，理由见上面 eu_rebuild 那段。
                 keep = np.ones(len(dates), dtype=bool)
                 n_full += 1
             else:

@@ -117,10 +117,28 @@ def main() -> None:
             continue
         p = bin_dir / (sym + '.bin')
         if sym in EU:
-            data = {}
-            for ds, vs in rows[sym]:
+            # 增量里不止一份：12-04 那份还留着同名美股的整段（gb_dte 的 500 根
+            # DTE Energy，08-05 收 139.66），12-07 之后才是欧股（08-06 起 29.15）。
+            # 直接按日期并集拼，就会把两家公司的历史接成一条 -79% 的断崖。
+            # 按分片时间倒序往回接，接缝处收盘差 >5% 就停——欧股与同名美股差
+            # 一个量级，这个判据不会误伤（gb_dte 379%、gb_or 1100%+）。
+            chunks = sorted(rows[sym], key=lambda r: int(r[0][-1]), reverse=True)
+            data: dict[int, dict[str, float]] = {}
+            frontier = None       # 已拼部分的最早日期
+            frontier_close = 0.0  # 该日的收盘
+            for ds, vs in chunks:
+                ds = [int(x) for x in ds]
+                cl = [float(vs[i, FIELDS.index('close')]) for i in range(len(ds))]
+                if frontier is not None:
+                    if ds[-1] >= frontier:
+                        continue
+                    if frontier_close > 0 and abs(cl[-1] / frontier_close - 1) > 0.05:
+                        break
                 for i, d in enumerate(ds):
-                    data[int(d)] = {f: vs[i, j] for j, f in enumerate(FIELDS)}
+                    if frontier is None or d < frontier:
+                        data[d] = {f: float(vs[i, j]) for j, f in enumerate(FIELDS)}
+                frontier = ds[0]
+                frontier_close = cl[0]
             keep = sorted(data)[-ROWS:]
             if not keep:
                 continue
