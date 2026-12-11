@@ -249,6 +249,33 @@ async function emEUPaged(sid, sym, maxPages = 16) {
   return out.length ? out : null;
 }
 
+/* CNBC 欧股日线（欧股主源，2026-12-11 起）。
+   charts/1Y.json 一只一次请求返回约 505~510 根（不是 520，够画 500 根 K 线），
+   字段 tradeTime 是 YYYYMMDD000000，日期取前 8 位即可——它按交易所本地日切，
+   不像分钟接口那样带时区偏移。没有成交额列，用 收×量 估算（欧元计），
+   与东财的 amount 同量级，只影响副图柱子高度，不影响价格。
+   失败就返回 null，由调用方回落到东财 185/186。 */
+async function fromCNBC(sym) {
+  const c = EU_CNBC[sym];
+  if (!c) return null;
+  const u = 'https://ts-api.cnbc.com/harmony/app/charts/1Y.json?symbol=' + encodeURIComponent(c);
+  let r;
+  try {
+    r = await fetch(u, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(15000) });
+  } catch (e) { return null; }
+  if (!r.ok) return null;
+  let j;
+  try { j = await r.json(); } catch (e) { return null; }
+  const bars = (j && j.barData && j.barData.priceBars) || [];
+  if (bars.length < 5) return null;
+  const out = bars.map((b) => {
+    const d = String(b.tradeTime || '').slice(0, 8);
+    const o = +b.open, h = +b.high, l = +b.low, c2 = +b.close, v = +b.volume || 0;
+    return [+d, o, h, l, c2, v, Math.round(c2 * v)];
+  }).filter((b) => b[0] > 0 && b[1] > 0 && b[4] > 0);
+  return out.length >= 5 ? out : null;
+}
+
 /* 东财：日期,开,收,高,低,量,额,振幅,涨跌幅,涨跌额,换手 */
 async function fromEastmoney(sym) {
   /* 指数/期货 fqt=0：没有复权概念，传 1 会拿到空包。
@@ -409,6 +436,17 @@ const EU_SYMS = (() => {
 })();
 const isEU = (sym) => EU_SYMS.has(sym);
 
+/* 欧股 → CNBC 符号（-FR 巴黎 / -DE 法兰克福 / -NL 阿姆斯特丹）。2026-12-11
+   换源：东财 185/186 当天两轮覆盖率只有 17.5% 和 10%（40 只里成 7 只、4 只），
+   而 CNBC charts/1Y.json 一只一次请求就给 500 根，12-10 的收盘逐个对得上
+   （ACA 15.64、SAP 186.60、DG 118.25）。清单见 pipeline/eu_cnbc.json。 */
+const EU_CNBC = (() => {
+  try {
+    const j = JSON.parse(readFileSync('pipeline/eu_cnbc.json', 'utf8'));
+    return j.map || {};
+  } catch (e) { return {}; }
+})();
+
 /* 美股 ticker 是全球唯一性最差的一批：ACA 在纽交所是 Arcosa（149 美元），
    在巴黎是法农信贷（15.59 欧元）；BAS 在美股是 Basic Energy，在法兰克福是
    巴斯夫。这些跨境 ETF 成分走的是东财 185/186（德交所/欧交所），一旦东财挂了
@@ -528,7 +566,11 @@ async function grab(sym) {
   const sinaIdx = !!IDX_SINA_US[sym];
   const tries = [
     ...(sinaIdx ? [{ f: () => fromSinaUS(sym), n: 2, gap: 300, check: false }] : []),
-    ...(SKIP_EM ? [] : [{ f: () => fromEastmoney(sym), n: emTries, gap: 300, check: euOnly }]),
+    /* 欧股先走 CNBC：东财 185/186 的限流按分钟计，40 只一轮就能打满，
+       12-10 的数据因此两轮只补进 7 只和 4 只。CNBC 每只只发 1 个请求，
+       两轮重试仍失败才回东财。 */
+    ...(euOnly && EU_CNBC[sym] ? [{ f: () => fromCNBC(sym), n: 2, gap: 800, check: euOnly }] : []),
+    ...(SKIP_EM ? [] : [{ f: () => fromEastmoney(sym), n: euOnly ? 1 : emTries, gap: 300, check: euOnly }]),
     ...(euOnly ? [] : [
       { f: () => fromTencent(sym), n: 1, gap: 0 },
       /* 美股走新浪专用接口，不是 A 股那个（域名、字段名、symbol 规则全不同）。
@@ -704,7 +746,10 @@ async function main() {
      会成片超时（2026-12-08 22:03 那轮 40 只 0 成功，而 3 只 8 并发一次过）。
      每只本来就要翻 9 页，2 并发已经够快。 */
   const euList = list.length > 0 && list.every((x) => isEU(x.s));
-  const euHeavy = euList;   // 欧股一律分批：只要有一只翻页，一轮就能打满配额
+  /* 60 秒停一次只针对东财翻页（EU_REBUILD 会翻满 16 页，40 只 × 16 页必被
+     限流）。日常增量走 CNBC，每只 1 个请求，不需要停——2026-12-11 换源前
+     这里写的是 euList，导致 40 只 CNBC 也要陪跑 8 分钟。 */
+  const euHeavy = euList && process.env.EU_REBUILD === '1';
   const drain = async (queue, conc, deadline = Infinity) => {
     let j = 0, euDone = 0;
     const still = [];
