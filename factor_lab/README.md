@@ -387,3 +387,30 @@ Rank IC −0.0946（t −48.6），IC 为正的天数只占 15.5%，**11 个年�
 - `LIMIT20` 口径：9.5% 一刀切漏掉创业板/科创板的 20% 涨停，按板块真实涨跌停价重算应该更强
 - 没做 20 日内的衰减曲线（1 天 / 5 天 / 20 天哪个最强）
 - 没做行业中性化。如果涨停集中在券商/次新/AI，这个因子可能带着行业择时
+
+---
+
+## 第九轮（2026-12-14）：AlphaPROBE 四步 —— 因子图、检索器、准入、状态门控
+
+把 8 轮结论从「散落的 README + CSV」变成一张可检索的图；细节与全部数字见
+`graph/README.md`，图在 `graph/factor_graph.jsonl`（247 节点）。
+
+```bash
+python3 graph.py       # 建图：201 因子 + 19 假设 + 19 根
+python3 retriever.py   # 贝叶斯检索器（Q=净超额t，新颖度=max|ρ|）→ out_retriever.csv
+python3 admission.py   # A/B 通道 + 成本/单调/deflated t/FDR → out_admission.csv
+python3 gate.py        # 状态门控（滚动分位）→ out_gate.csv
+python3 pilot.py       # 最小试点：随机/启发式/贝叶斯 同预算 100 候选 → out_pilot.csv
+```
+
+四条结论：
+
+1. **准入极严之后没剩东西**：15 个过 OOS t≥1.5，B 通道（maxcorr<0.5）只剩 4 个
+   （PE / SHADOW / RV_RATIO / a028）；deflated t（3.05）与 BH-FDR 都是 0 通过。
+   `admitted 0 / watch 4 / rejected 197`。
+2. **检索器不提高通过率**：试点 100 候选/策略，通过 14 / 9 / 14（bayes / heuristic / random），
+   「通过且 maxcorr<0.5」5 vs 4 vs 4——噪声内，按事先标准**不算通过**。
+   但它把重复率从 48–57% 降到 29%、maxcorr 中位 0.84→0.67：**是省重复的记账本，不是 alpha 制造机**。
+3. **状态门控只有一条活着**：`MOM20 × 1[vol20 滚动分位 ≤0.3]`，OOS t 1.34→3.30（off 0.21），
+   高波动对照 on −0.54 方向一致；`PE × trend低` in 4.98 → out 1.38，又一次样本内外反转。
+4. **试点里低波动门控变异通过率最高**（14/75 vs 高波动 3/75），与第 3 条互相印证。
