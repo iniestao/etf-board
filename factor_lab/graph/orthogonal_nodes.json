@@ -1,0 +1,530 @@
+[
+ {
+  "id": "SH_CHG",
+  "kind": "factor",
+  "source": "orth",
+  "family": "份额",
+  "desc": "份额环比变动（季度）",
+  "parents": [
+   "ROOT_DATA_SHARES"
+  ],
+  "edge_type": "family",
+  "depth": 1,
+  "created_at": "2026-12-14",
+  "universe": "etf_index_468",
+  "horizon": 5,
+  "status": "rejected",
+  "uses": 0,
+  "metrics": {
+   "wf": true,
+   "freq": "quarterly",
+   "in": {
+    "net_ann": 0.0068,
+    "gross_ann": 0.0124,
+    "t_net": 0.33,
+    "t_gross": 0.59,
+    "to": 5.59,
+    "be_bp": 11.1,
+    "mdd": -0.083,
+    "n": 16
+   },
+   "out": {
+    "net_ann": -0.0344,
+    "gross_ann": -0.0285,
+    "t_net": -2.19,
+    "t_gross": -1.82,
+    "to": 5.92,
+    "be_bp": -24.1,
+    "mdd": -0.087,
+    "n": 11
+   },
+   "ic_in": 0.0018,
+   "ic_out": 0.023
+  },
+  "notes": "季度自然频率（季末+45 天披露滞后），全池排序（不分组），方向 -1；每期 top20% 持有到下一披露日，t 为季度独立样本 t（in n=16, out n=11）"
+ },
+ {
+  "id": "SH_CHG2",
+  "kind": "factor",
+  "source": "orth",
+  "family": "份额",
+  "desc": "份额两季累计变动",
+  "parents": [
+   "ROOT_DATA_SHARES"
+  ],
+  "edge_type": "family",
+  "depth": 1,
+  "created_at": "2026-12-14",
+  "universe": "etf_index_468",
+  "horizon": 5,
+  "status": "rejected",
+  "uses": 0,
+  "metrics": {
+   "wf": true,
+   "freq": "quarterly",
+   "in": {
+    "net_ann": 0.0243,
+    "gross_ann": 0.0287,
+    "t_net": 1.03,
+    "t_gross": 1.22,
+    "to": 4.43,
+    "be_bp": 32.4,
+    "mdd": -0.053,
+    "n": 16
+   },
+   "out": {
+    "net_ann": -0.0104,
+    "gross_ann": -0.0062,
+    "t_net": -0.43,
+    "t_gross": -0.26,
+    "to": 4.24,
+    "be_bp": -7.3,
+    "mdd": -0.054,
+    "n": 11
+   },
+   "ic_in": 0.0272,
+   "ic_out": 0.035
+  },
+  "notes": "季度自然频率（季末+45 天披露滞后），全池排序（不分组），方向 -1；每期 top20% 持有到下一披露日，t 为季度独立样本 t（in n=16, out n=11）"
+ },
+ {
+  "id": "SH_CHG_YOY",
+  "kind": "factor",
+  "source": "orth",
+  "family": "份额",
+  "desc": "份额同比变动（备忘录点名的叶子）",
+  "parents": [
+   "ROOT_DATA_SHARES"
+  ],
+  "edge_type": "family",
+  "depth": 1,
+  "created_at": "2026-12-14",
+  "universe": "etf_index_468",
+  "horizon": 5,
+  "status": "rejected",
+  "uses": 0,
+  "metrics": {
+   "wf": true,
+   "freq": "quarterly",
+   "in": {
+    "net_ann": 0.0201,
+    "gross_ann": 0.0233,
+    "t_net": 1.19,
+    "t_gross": 1.37,
+    "to": 3.15,
+    "be_bp": 36.9,
+    "mdd": -0.026,
+    "n": 16
+   },
+   "out": {
+    "net_ann": -0.008,
+    "gross_ann": -0.005,
+    "t_net": -0.25,
+    "t_gross": -0.15,
+    "to": 3.03,
+    "be_bp": -8.2,
+    "mdd": -0.072,
+    "n": 11
+   },
+   "ic_in": 0.046,
+   "ic_out": 0.0423
+  },
+  "notes": "季度自然频率（季末+45 天披露滞后），全池排序（不分组），方向 -1；每期 top20% 持有到下一披露日，t 为季度独立样本 t（in n=16, out n=11）"
+ },
+ {
+  "id": "SH_ACCEL",
+  "kind": "factor",
+  "source": "orth",
+  "family": "份额",
+  "desc": "份额变动加速度（本季 − 上季）",
+  "parents": [
+   "ROOT_DATA_SHARES"
+  ],
+  "edge_type": "family",
+  "depth": 1,
+  "created_at": "2026-12-14",
+  "universe": "etf_index_468",
+  "horizon": 5,
+  "status": "rejected",
+  "uses": 0,
+  "metrics": {
+   "wf": true,
+   "freq": "quarterly",
+   "in": {
+    "net_ann": -0.005,
+    "gross_ann": 0.0018,
+    "t_net": -0.29,
+    "t_gross": 0.1,
+    "to": 6.74,
+    "be_bp": 1.3,
+    "mdd": -0.047,
+    "n": 16
+   },
+   "out": {
+    "net_ann": -0.0147,
+    "gross_ann": -0.0078,
+    "t_net": -0.59,
+    "t_gross": -0.31,
+    "to": 6.88,
+    "be_bp": -5.7,
+    "mdd": -0.075,
+    "n": 11
+   },
+   "ic_in": 0.0055,
+   "ic_out": -0.0192
+  },
+  "notes": "季度自然频率（季末+45 天披露滞后），全池排序（不分组），方向 -1；每期 top20% 持有到下一披露日，t 为季度独立样本 t（in n=16, out n=11）"
+ },
+ {
+  "id": "SH_DIVERG",
+  "kind": "factor",
+  "source": "orth",
+  "family": "份额",
+  "desc": "份额 vs 价格背离（份额 rank − 季收益 rank）",
+  "parents": [
+   "ROOT_DATA_SHARES"
+  ],
+  "edge_type": "family",
+  "depth": 1,
+  "created_at": "2026-12-14",
+  "universe": "etf_index_468",
+  "horizon": 5,
+  "status": "rejected",
+  "uses": 0,
+  "metrics": {
+   "wf": true,
+   "freq": "quarterly",
+   "in": {
+    "net_ann": 0.0203,
+    "gross_ann": 0.0263,
+    "t_net": 0.52,
+    "t_gross": 0.68,
+    "to": 6.02,
+    "be_bp": 21.9,
+    "mdd": -0.151,
+    "n": 16
+   },
+   "out": {
+    "net_ann": -0.0427,
+    "gross_ann": -0.0367,
+    "t_net": -0.97,
+    "t_gross": -0.83,
+    "to": 6.03,
+    "be_bp": -30.4,
+    "mdd": -0.114,
+    "n": 11
+   },
+   "ic_in": 0.0029,
+   "ic_out": -0.0517
+  },
+  "notes": "季度自然频率（季末+45 天披露滞后），全池排序（不分组），方向 -1；每期 top20% 持有到下一披露日，t 为季度独立样本 t（in n=16, out n=11）"
+ },
+ {
+  "id": "PREM_NAV",
+  "kind": "factor",
+  "source": "orth",
+  "family": "折溢价",
+  "desc": "官方净值折溢价（PCF 月频，5 日 IC t −4.64 的原始口径）",
+  "parents": [
+   "ROOT_DATA_PREM"
+  ],
+  "edge_type": "family",
+  "depth": 1,
+  "created_at": "2026-12-14",
+  "universe": "etf_pcf_156",
+  "horizon": 5,
+  "status": "probation",
+  "uses": 0,
+  "metrics": {
+   "wf": true,
+   "freq": "monthly",
+   "in": {
+    "net_ann": 0.0079,
+    "gross_ann": 0.0221,
+    "t_net": 0.31,
+    "t_gross": 0.87,
+    "to": 14.15,
+    "be_bp": 7.8,
+    "mdd": -0.074,
+    "n": 48
+   },
+   "out": {
+    "net_ann": 0.011,
+    "gross_ann": 0.0277,
+    "t_net": 0.53,
+    "t_gross": 1.33,
+    "to": 16.73,
+    "be_bp": 8.3,
+    "mdd": -0.054,
+    "n": 34
+   },
+   "ic_in": 0.0635,
+   "ic_out": 0.0287
+  },
+  "notes": "PCF 月频 95 期（2019-01 起），ETF 全池排序（与 pcf_ic 一致，不按 fund_type 分组），方向 -1；每期 top20% 持有到下个 PCF 日，t 为月频独立样本 t（in n=48, out n=34）"
+ },
+ {
+  "id": "PREM_NAV_MA2",
+  "kind": "factor",
+  "source": "orth",
+  "family": "折溢价",
+  "desc": "官方折溢价 2 期均值",
+  "parents": [
+   "ROOT_DATA_PREM"
+  ],
+  "edge_type": "family",
+  "depth": 1,
+  "created_at": "2026-12-14",
+  "universe": "etf_pcf_156",
+  "horizon": 5,
+  "status": "probation",
+  "uses": 0,
+  "metrics": {
+   "wf": true,
+   "freq": "monthly",
+   "in": {
+    "net_ann": -0.0084,
+    "gross_ann": 0.0013,
+    "t_net": -0.37,
+    "t_gross": 0.06,
+    "to": 9.71,
+    "be_bp": 0.7,
+    "mdd": -0.107,
+    "n": 48
+   },
+   "out": {
+    "net_ann": 0.0174,
+    "gross_ann": 0.0291,
+    "t_net": 0.62,
+    "t_gross": 1.04,
+    "to": 11.71,
+    "be_bp": 12.4,
+    "mdd": -0.058,
+    "n": 34
+   },
+   "ic_in": 0.0232,
+   "ic_out": 0.0135
+  },
+  "notes": "PCF 月频 95 期（2019-01 起），ETF 全池排序（与 pcf_ic 一致，不按 fund_type 分组），方向 -1；每期 top20% 持有到下个 PCF 日，t 为月频独立样本 t（in n=48, out n=34）"
+ },
+ {
+  "id": "PREM_NAV_CHG",
+  "kind": "factor",
+  "source": "orth",
+  "family": "折溢价",
+  "desc": "官方折溢价环比变化（溢价走阔 vs 收敛）",
+  "parents": [
+   "ROOT_DATA_PREM"
+  ],
+  "edge_type": "family",
+  "depth": 1,
+  "created_at": "2026-12-14",
+  "universe": "etf_pcf_156",
+  "horizon": 5,
+  "status": "rejected",
+  "uses": 0,
+  "metrics": {
+   "wf": true,
+   "freq": "monthly",
+   "in": {
+    "net_ann": 0.0169,
+    "gross_ann": 0.0372,
+    "t_net": 0.85,
+    "t_gross": 1.87,
+    "to": 20.32,
+    "be_bp": 9.2,
+    "mdd": -0.072,
+    "n": 48
+   },
+   "out": {
+    "net_ann": 0.0125,
+    "gross_ann": 0.0336,
+    "t_net": 0.49,
+    "t_gross": 1.31,
+    "to": 21.09,
+    "be_bp": 8.0,
+    "mdd": -0.067,
+    "n": 34
+   },
+   "ic_in": 0.0606,
+   "ic_out": 0.0257
+  },
+  "notes": "PCF 月频 95 期（2019-01 起），ETF 全池排序（与 pcf_ic 一致，不按 fund_type 分组），方向 -1；每期 top20% 持有到下个 PCF 日，t 为月频独立样本 t（in n=48, out n=34）"
+ },
+ {
+  "id": "PREM_NAV_Z12",
+  "kind": "factor",
+  "source": "orth",
+  "family": "折溢价",
+  "desc": "官方折溢价自身 12 期 z-score（剔除结构性溢价漂移）",
+  "parents": [
+   "ROOT_DATA_PREM"
+  ],
+  "edge_type": "family",
+  "depth": 1,
+  "created_at": "2026-12-14",
+  "universe": "etf_pcf_156",
+  "horizon": 5,
+  "status": "pool",
+  "uses": 0,
+  "metrics": {
+   "wf": true,
+   "freq": "monthly",
+   "in": {
+    "net_ann": 0.006,
+    "gross_ann": 0.0228,
+    "t_net": 0.27,
+    "t_gross": 1.05,
+    "to": 16.82,
+    "be_bp": 6.8,
+    "mdd": -0.069,
+    "n": 48
+   },
+   "out": {
+    "net_ann": 0.0581,
+    "gross_ann": 0.0757,
+    "t_net": 2.01,
+    "t_gross": 2.62,
+    "to": 17.61,
+    "be_bp": 21.5,
+    "mdd": -0.033,
+    "n": 34
+   },
+   "ic_in": 0.0516,
+   "ic_out": 0.0373
+  },
+  "notes": "PCF 月频 95 期（2019-01 起），ETF 全池排序（与 pcf_ic 一致，不按 fund_type 分组），方向 -1；每期 top20% 持有到下个 PCF 日，t 为月频独立样本 t（in n=48, out n=34）"
+ },
+ {
+  "id": "PREM_IOPV",
+  "kind": "factor",
+  "source": "orth",
+  "family": "折溢价",
+  "desc": "盘中重算 IOPV 折溢价（日频，2023-07-31 起，不平滑）",
+  "parents": [
+   "ROOT_DATA_PREM"
+  ],
+  "edge_type": "family",
+  "depth": 1,
+  "created_at": "2026-12-14",
+  "universe": "etf_pcf_156",
+  "horizon": 5,
+  "status": "probation",
+  "uses": 0,
+  "metrics": {
+   "wf": true,
+   "freq": "daily",
+   "in": {
+    "net_ann": -0.0205,
+    "gross_ann": 0.0031,
+    "t_net": -1.11,
+    "t_gross": 0.17,
+    "to": 23.57,
+    "be_bp": 0.7,
+    "mdd": -0.019,
+    "n": 104
+   },
+   "out": {
+    "net_ann": 0.0094,
+    "gross_ann": 0.044,
+    "t_net": 0.62,
+    "t_gross": 2.88,
+    "to": 34.56,
+    "be_bp": 6.4,
+    "mdd": -0.046,
+    "n": 683
+   },
+   "ic_in": -0.0101,
+   "ic_out": 0.0226
+  },
+  "notes": "ETF 全池日频（2023-07-31 起，仅 787 天有效），方向 -1；**不平滑**（EMA10 会把 5 日 IC 从 −0.023 打到 −0.004），换手 34.56×/年，成本已按实际换手扣"
+ },
+ {
+  "id": "PREM_IOPV_MA5",
+  "kind": "factor",
+  "source": "orth",
+  "family": "折溢价",
+  "desc": "IOPV 折溢价 5 日均值",
+  "parents": [
+   "ROOT_DATA_PREM"
+  ],
+  "edge_type": "family",
+  "depth": 1,
+  "created_at": "2026-12-14",
+  "universe": "etf_pcf_156",
+  "horizon": 5,
+  "status": "probation",
+  "uses": 0,
+  "metrics": {
+   "wf": true,
+   "freq": "daily",
+   "in": {
+    "net_ann": -0.0337,
+    "gross_ann": -0.0128,
+    "t_net": -1.92,
+    "t_gross": -0.73,
+    "to": 20.9,
+    "be_bp": -3.1,
+    "mdd": -0.02,
+    "n": 100
+   },
+   "out": {
+    "net_ann": 0.0091,
+    "gross_ann": 0.0407,
+    "t_net": 0.6,
+    "t_gross": 2.68,
+    "to": 31.59,
+    "be_bp": 6.4,
+    "mdd": -0.053,
+    "n": 678
+   },
+   "ic_in": -0.0272,
+   "ic_out": 0.0169
+  },
+  "notes": "ETF 全池日频（2023-07-31 起，仅 778 天有效），方向 -1；**不平滑**（EMA10 会把 5 日 IC 从 −0.023 打到 −0.004），换手 31.59×/年，成本已按实际换手扣"
+ },
+ {
+  "id": "PREM_IOPV_CHG5",
+  "kind": "factor",
+  "source": "orth",
+  "family": "折溢价",
+  "desc": "IOPV 折溢价 5 日变化",
+  "parents": [
+   "ROOT_DATA_PREM"
+  ],
+  "edge_type": "family",
+  "depth": 1,
+  "created_at": "2026-12-14",
+  "universe": "etf_pcf_156",
+  "horizon": 5,
+  "status": "rejected",
+  "uses": 0,
+  "metrics": {
+   "wf": true,
+   "freq": "daily",
+   "in": {
+    "net_ann": -0.0173,
+    "gross_ann": 0.0691,
+    "t_net": -0.69,
+    "t_gross": 2.74,
+    "to": 86.43,
+    "be_bp": 4.0,
+    "mdd": -0.014,
+    "n": 99
+   },
+   "out": {
+    "net_ann": -0.054,
+    "gross_ann": 0.0322,
+    "t_net": -3.32,
+    "t_gross": 1.98,
+    "to": 86.12,
+    "be_bp": 1.9,
+    "mdd": -0.143,
+    "n": 681
+   },
+   "ic_in": 0.0516,
+   "ic_out": 0.0112
+  },
+  "notes": "ETF 全池日频（2023-07-31 起，仅 780 天有效），方向 -1；**不平滑**（EMA10 会把 5 日 IC 从 −0.023 打到 −0.004），换手 86.12×/年，成本已按实际换手扣"
+ }
+]

@@ -75,6 +75,10 @@ def main():
     fs = compute_all(P, verbose=False)
     dirs = {k: v['direction'] for k, v in FACTORS.items()}
     mono = monotonicity(fs, P, dirs).set_index('id')
+    om = HERE / 'out_orthogonal_mono.csv'
+    if om.exists():
+        mo = pd.read_csv(om).set_index('id')
+        mono = pd.concat([mono, mo[['mono_spearman', 'd5_d1']]])
 
     t_star = _deflated_t()
     rows = []

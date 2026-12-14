@@ -55,11 +55,13 @@ def main():
     nav = (1 + S.mkt.fillna(0)).cumprod()
     trend = nav / nav.rolling(200, min_periods=MINP).mean()
     q_trend = trend.rolling(WIN, min_periods=MINP).rank(pct=True).shift(1)
+    q_basis = S.basis_avg.rolling(WIN, min_periods=MINP).rank(pct=True).shift(1)
 
     STATES = {
         'STATE_VOL20': dict(desc='20 日已实现波动率滚动 252 日分位（shift 1）', q=q_vol),
         'STATE_MOM20': dict(desc='宽基等权 20 日收益滚动分位', q=q_mom),
         'STATE_TREND': dict(desc='宽基净值 / MA200，滚动 252 日分位', q=q_trend),
+        'STATE_BASIS': dict(desc='股指期货年化基差（IF/IC/IM/IH 均值，贴水为负）滚动 252 日分位', q=q_basis),
     }
 
     GATES = [
@@ -73,6 +75,10 @@ def main():
              why='trend 高位 PE 掉负 → PE 是防守型，只在趋势弱时用'),
         dict(id='GATE_PE_VOLHIGH', parent='PE', state='STATE_VOL20', op='>=', thr=0.70,
              why='PE 防守属性是否只在高波动时生效'),
+        dict(id='GATE_MOM20_BASISLOW', parent='MOM20', state='STATE_BASIS', op='<=', thr=0.30,
+             why='基差贴水深处（情绪悲观）动量是否更有效（正交数据：股指期货基差）'),
+        dict(id='GATE_MOM20_BASISHIGH', parent='MOM20', state='STATE_BASIS', op='>=', thr=0.70,
+             why='对照：基差升水 / 情绪热时的动量（正交数据：股指期货基差）'),
     ]
 
     # 先把每个 parent 的日超额序列算出来

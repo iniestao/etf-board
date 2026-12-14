@@ -59,7 +59,13 @@ def build_corr(G_df: pd.DataFrame) -> pd.DataFrame:
     C = pd.DataFrame(np.nan, index=ids, columns=ids)
 
     w = pd.read_parquet(HERE / WF).loc[G.IS_WIN[0]:G.IS_WIN[1]]
-    ex = w[ids].corr().abs()
+    orth = HERE / 'orth_ex.parquet'
+    if orth.exists():
+        o = pd.read_parquet(orth).reindex(w.index)
+        panel = pd.concat([w, o], axis=1)
+    else:
+        panel = w
+    ex = panel.reindex(columns=ids).corr().abs()
     C.loc[:, :] = ex.values
 
     oc = pd.read_csv(HERE / 'out_corr.csv', index_col=0).abs()
@@ -89,7 +95,8 @@ def retrieve(verbose: bool = True) -> pd.DataFrame:
     maxcorr.name = 'maxcorr'
 
     # 结构相似：描述文本 bigram Jaccard 的均值（对全部候选）
-    descs = {i: _bigrams(r.desc) for i, r in cand.iterrows() if str(r.source) == 'new'}
+    descs = {i: _bigrams(r.desc) for i, r in cand.iterrows()
+             if str(r.source) in ('new', 'orth')}
     struct = {}
     for i in cand.index:
         if i not in descs:

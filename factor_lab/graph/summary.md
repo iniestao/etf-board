@@ -1,20 +1,19 @@
 # 因子图摘要
 
-节点 257 个；类型 {'root': 19, 'factor': 201, 'hypothesis': 19, 'state': 3, 'gate': 5, 'mutation': 10}；状态 {'root': 22, 'rejected': 225, 'watch': 4, 'probation': 3, 'pool': 2, 'candidate': 1}
+节点 262 个；类型 {'root': 19, 'factor': 213, 'hypothesis': 19, 'state': 4, 'gate': 7}；状态 {'root': 23, 'rejected': 229, 'watch': 4, 'probation': 3, 'pool': 2, 'candidate': 1}
 
 | 类型 | 数量 |
 |---|---|
 | root | 19 |
-| factor | 201 |
+| factor | 213 |
 | hypothesis | 19 |
-| state | 3 |
-| gate | 5 |
-| mutation | 10 |
+| state | 4 |
+| gate | 7 |
 
 | 状态 | 数量 |
 |---|---|
-| root | 22 |
-| rejected | 225 |
+| root | 23 |
+| rejected | 229 |
 | watch | 4 |
 | probation | 3 |
 | pool | 2 |
@@ -38,21 +37,25 @@
 | GATE_REV10_MOMHIGH | 1[STATE_MOM20 >= 0.7] | -1.72/-3.41/0.06 | -0.85/-0.63/-0.64 | rejected |
 | GATE_PE_TRENDLOW | 1[STATE_TREND <= 0.5] | 3.68/1.38/3.72 | 2.86/4.98/-1.79 | rejected |
 | GATE_PE_VOLHIGH | 1[STATE_VOL20 >= 0.7] | 3.68/3.94/1.5 | 2.86/3.7/1.33 | rejected |
+| GATE_MOM20_BASISLOW | 1[STATE_BASIS <= 0.3] | 1.34/-1.06/2.94 | 0.72/1.91/-0.04 | rejected |
+| GATE_MOM20_BASISHIGH | 1[STATE_BASIS >= 0.7] | 1.34/1.49/0.84 | 0.72/-1.02/1.36 | rejected |
 
-## PE 同父变异（pe_siblings.py）
+## 正交数据叶子（份额 / 折溢价，orthogonal.py）
 
-| 节点 | in t | out t | Δout t | max|ρ| | 单调 | 判定 |
-|---|---|---|---|---|---|---|
-| PEVAR_PE10 | 0.26 | 1.45 | -1.16 | 0.724 | 1.0 | reject |
-| PEVAR_PE30 | 1.59 | 2.72 | 0.11 | 0.786 | 0.7 | reject |
-| PEVAR_PE60 | -0.01 | -0.62 | -3.23 | 0.784 | 0.3 | reject |
-| PEVAR_PE_STD | 0.84 | 2.55 | -0.06 | 0.969 | 0.9 | reject |
-| PEVAR_PE_SIGNED | -0.26 | 1.32 | -1.29 | 0.926 | 1.0 | reject |
-| PEVAR_PE_RANK60 | -3.32 | 2.66 | 0.05 | 0.762 | 1.0 | reject |
-| PEVAR_PE_TSZ60 | -3.06 | 2.97 | 0.36 | 0.778 | 1.0 | reject |
-| PEVAR_PE_SMOOTH5 | 0.83 | 2.68 | 0.07 | 0.949 | 0.7 | reject |
-| PEVAR_PE_VOLLOW | 0.35 | -1.42 | -4.03 | 0.592 | -0.7 | reject |
-| PEVAR_PE_VOLHIGH | 2.22 | 3.53 | 0.92 | 0.695 | 1.0 | reject |
+| 因子 | 家族 | 频率 | in t | out t | out 净超额 | 换手 | 盈亏平衡 bp | max|ρ| | 单调 | 状态 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| SH_CHG | 份额 | quarterly | 0.33 | -2.19 | -0.0344 | 5.92 | -24.1 | 0.634 | fail | rejected |
+| SH_CHG2 | 份额 | quarterly | 1.03 | -0.43 | -0.0104 | 4.24 | -7.3 | 0.634 | fail | rejected |
+| SH_CHG_YOY | 份额 | quarterly | 1.19 | -0.25 | -0.008 | 3.03 | -8.2 | 0.457 | fail | rejected |
+| SH_ACCEL | 份额 | quarterly | -0.29 | -0.59 | -0.0147 | 6.88 | -5.7 | 0.332 | fail | rejected |
+| SH_DIVERG | 份额 | quarterly | 0.52 | -0.97 | -0.0427 | 6.03 | -30.4 | 0.573 | fail | rejected |
+| PREM_NAV | 折溢价 | monthly | 0.31 | 0.53 | 0.011 | 16.73 | 8.3 | 0.605 | pass | rejected |
+| PREM_NAV_MA2 | 折溢价 | monthly | -0.37 | 0.62 | 0.0174 | 11.71 | 12.4 | 0.605 | pass | rejected |
+| PREM_NAV_CHG | 折溢价 | monthly | 0.85 | 0.49 | 0.0125 | 21.09 | 8.0 | 0.372 | fail | rejected |
+| PREM_NAV_Z12 | 折溢价 | monthly | 0.27 | 2.01 | 0.0581 | 17.61 | 21.5 | 0.504 | fail | rejected |
+| PREM_IOPV | 折溢价 | daily | -1.11 | 0.62 | 0.0094 | 34.56 | 6.4 | 0.879 | pass | rejected |
+| PREM_IOPV_MA5 | 折溢价 | daily | -1.92 | 0.6 | 0.0091 | 31.59 | 6.4 | 0.879 | pass | rejected |
+| PREM_IOPV_CHG5 | 折溢价 | daily | -0.69 | -3.32 | -0.054 | 86.12 | 1.9 | 0.327 | pass | rejected |
 
 ## 历史假设 / 失败方向
 

@@ -165,11 +165,13 @@ HYPOTHESES = [
     dict(id='SIGNAL_SH_CHG_YOY', parents=['ROOT_DATA_SHARES'], status='probation',
          claim='份额同比变动 SH_CHG_YOY',
          notes='IC −0.043、t −2.00、胜率 65%；与 184 个量价因子 IC 相关中位仅 0.047（唯一正交新信息）；'
-               '但只有 29 个季度截面、中间组不单调，不能单独用。'),
+               '但只有 29 个季度截面、中间组不单调，不能单独用。'
+               '（第十轮同口径复核：季度独立 out t −0.25、净 −0.8%/年；见因子节点 SH_CHG_YOY，已 rejected）'),
     dict(id='SIGNAL_PREM_NAV', parents=['ROOT_DATA_PREM'], status='probation',
          claim='折溢价（官方净值口径）PREM_NAV',
          notes='5 日 IC −0.066 / t −4.64 / 94 期；1 日只有 t −2.41。口径关键：值用净值日价格、'
-               '落点改到 PCF 发布日；按 T−1 一刀切会把当日涨跌算进溢价。'),
+               '落点改到 PCF 发布日；按 T−1 一刀切会把当日涨跌算进溢价。'
+               '（第十轮同口径复核：月频独立 out t 0.53、换手 16.7×/年、盈亏平衡 8.3bp<10bp；见 PREM_NAV，已 rejected）'),
     dict(id='SIGNAL_XB_PREM', parents=['ROOT_DATA_PREM'], status='probation',
          claim='跨境溢价持续性',
          notes='自相关 0.557（本市场 0.152）；P90 +2.60% vs 本市场 +0.23%，是 QDII 额度约束的制度性差异。'),
@@ -270,6 +272,14 @@ def build() -> pd.DataFrame:
             parents=h['parents'], edge_type='evidence', depth=1, uses=1,
             desc=h['claim'], notes=h['notes'], metrics={'reported': True})
 
+    # 5) 正交数据叶子节点（orthogonal.py 产出：份额 / 折溢价）
+    orth_file = GRAPH_DIR / 'orthogonal_nodes.json'
+    if orth_file.exists():
+        have = {n['id'] for n in nodes}
+        for rec in json.loads(orth_file.read_text(encoding='utf-8')):
+            if rec['id'] not in have:
+                nodes.append(rec)
+
     G = pd.DataFrame(nodes)
     # depth 一致性：按 parents 迭代松弛（窗口链最长 4 层）
     for _ in range(6):
@@ -315,6 +325,25 @@ def write_summary():
         for _, r in gates.iterrows():
             m = r.metrics
             lines.append(f"| {r.id} | {r.desc.split('×')[-1].strip()} | {m.get('out_t_all')}/{m.get('out_t_on')}/{m.get('out_t_off')} | {m.get('in_t_all')}/{m.get('in_t_on')}/{m.get('in_t_off')} | {r.status} |")
+    muts = G[G.kind == 'mutation']
+    if len(muts):
+        lines += ['', '## PE 同父变异（pe_siblings.py）', '', '| 节点 | in t | out t | Δout t | max|ρ| | 单调 | 判定 |', '|---|---|---|---|---|---|---|']
+        for _, r in muts.iterrows():
+            m = r.metrics
+            lines.append(f"| {r.id} | {m.get('in_t', '—')} | {m.get('out_t', '—')} | {m.get('delta_t_out', '—')} | {m.get('maxcorr', '—')} | {m.get('mono_out', '—')} | {m.get('verdict', '—')} |")
+    orth = fac[fac.source == 'orth']
+    if len(orth):
+        lines += ['', '## 正交数据叶子（份额 / 折溢价，orthogonal.py）', '',
+                  '| 因子 | 家族 | 频率 | in t | out t | out 净超额 | 换手 | 盈亏平衡 bp | max|ρ| | 单调 | 状态 |',
+                  '|---|---|---|---|---|---|---|---|---|---|---|']
+        for _, r in orth.iterrows():
+            i_ = r.metrics.get('in') or {}
+            o_ = r.metrics.get('out') or {}
+            ad = r.get('admission') or {}
+            lines.append(
+                f"| {r.id} | {r.family} | {r.metrics.get('freq', '—')} | {i_.get('t_net', '—')} | "
+                f"{o_.get('t_net', '—')} | {o_.get('net_ann', '—')} | {o_.get('to', '—')} | "
+                f"{o_.get('be_bp', '—')} | {ad.get('maxcorr', '—')} | {ad.get('mono', '—')} | {r.status} |")
     lines += ['', '## 历史假设 / 失败方向', '', '| 节点 | 状态 | 说明 |', '|---|---|---|']
     for _, r in G[G.kind == 'hypothesis'].iterrows():
         lines.append(f"| {r.id} | {r.status} | {str(r.desc)[:60]} |")

@@ -425,3 +425,15 @@ python3 pilot.py       # 最小试点：随机/启发式/贝叶斯 同预算 100
 - `gate_scan.py`：90 因子 × 6 状态门控 540 格，in 选 31 格 → out 通过率 32% vs 基础 24%（提升很小）；
   `vol_low` 是一族（in 选中的 9 格里 6 格 out t>2：AMTRET/CORR_RV20/CORR_RV60/MOM20/MA_SLOPE20/OBV_SLOPE），
   但全池平均无提升——只对趋势/量价类成立。
+
+### 第九轮后续（二）：正交数据叶子（2026-12-14）
+
+- `orthogonal.py`：份额（季度 5 因子）、折溢价（月频 NAV 4 + 日频 IOPV 3 因子）、
+  基差（市场状态）接进图；`graph/orthogonal_nodes.json` + `orth_ex.parquet` 让
+  graph / retriever / admission 直接支持；`gate.py` 加 `STATE_BASIS` 与两个基差 gate。
+- 结果：12 个叶子全部 rejected；检索器 top15 里 5 个是正交叶子（max|ρ| 0.33–0.50
+  拿到探索预算），但 out t 中位 −0.25；准入仍 admitted 0 / watch 4。
+- 教训：① 份额 SH_CHG_YOY in 1.19 → out −0.25，2024 后失效；
+  ② 折溢价是快信号，EMA10 把 5 日 IC 从 −0.023 打到 −0.004，不平滑则换手 35×/年、
+  盈亏平衡 6.4bp 被成本否决；③ 基差 IC 符号 in/out 一致但条件收益随行情翻转，
+  不能当 MOM20 的 gate（加了 STATE_BASIS 后 gate.py 共 4 state × 7 gate）。
