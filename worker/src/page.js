@@ -8001,9 +8001,9 @@ function minNote(){
   var m = H.m;
   if (!m) return '';
   var s = '共 ' + m.pts.length + ' 个分钟点，';
-  // 美股那份分钟数据不带累计成交额，算不出 VWAP，先说清楚，别让人等一条不会出现的线
-  /* 腾讯那份美股数据没有成交额列，算不出 VWAP；东财指数那份自带均价，照画 */
-  s += (MIN_MKT === 'us' && m.pts.length && !m.pts.some(function (x) { return x[2] > 0; }))
+  /* 均价线只在第 3 列有值时才画：腾讯美股/CNBC 那几路都不带成交额，
+     A 股新浪那路带。按数据判断，别按市场猜。 */
+  s += (m.pts.length && !m.pts.some(function (x) { return x[2] > 0; }))
     ? '该源不含成交额，不画均价线；' : '均价线是当日成交额加权（VWAP）；';
   if (m.guess) s += '昨收未取到，基准用当日首个价格代替，涨跌幅仅供参考；';
   /* 周末/假期：日经、KOSPI、费半的最新分时其实是最近一个交易日的。
