@@ -190,3 +190,26 @@ max|ρ| 0.33–0.50 —— 叶子确实拿到了探索预算。但它们的 out 
 三条可复用的教训：① 份额「正交」但 2024 后失效，季度样本的 in 期好不代表 out；
 ② 折溢价信号半衰期只有几天，和量价那套 HL=10 平滑不兼容，不平滑则被成本否决；
 ③ 基差与未来收益的符号 in/out 一致，但只配当情绪状态，不能当 MOM20 的 gate。
+
+---
+
+## 审计修正（2026-12-14 晚）：wf_ex 没有按 direction 翻向
+
+**问题**：`wf.py` 生成 `wf_ex.parquet` 时直接用原始因子值算 top20% 多头超额，没有乘
+`FACTORS[...]['direction']`；`graph.factor_metrics()` 又直接读 wf_ex，于是 100 个新因子中
+有 36 个 `direction=-1` 的因子在因子图里的 in/out 指标与 `out_cross.csv` 相反。
+例：SHADOW 图上 `t_net +2.22 / 净 +4.64%`，按定义方向重算是 `t_net -2.81 / 净 -4.85%`；
+RV_RATIO 图上 `+2.53 / +6.36%`，重算 `-3.52 / -6.18%`。之前的 watch 名单里这两个是假阳性。
+
+**修正**：`fix_wf_dir.py` 只重算这 36 列的「翻向因子」top20% 超额（不能把 ex 直接取负——
+只多 top20% 与 bottom20% 不对称），原文件备份 `wf_ex.raw.parquet`，然后重跑 graph →
+retriever → admission。
+
+**修正后**（图 251 节点）：
+- admission：`watch 2`（**PE、a028**），`rejected 211`，`admitted 0`；deflated t（3.05）与
+  BH-FDR 仍 0 通过。SHADOW、RV_RATIO 移出 watch。
+- 检索器 top15 重排：CRASHP、LIQ_BETA、PREM_NAV_CHG、SH_ACCEL、PE…；top15 out 净 t 中位
+  **-0.83**（全池 -1.74），out t>1.5 比例 **13%**（全池 7%）——仍不支持检索器提高通过率。
+
+> 注：`wf_ex.parquet` 现已定向；老的 `out_cross.csv` 生成于 11-05，个别因子（如 a028）
+> 当前重算与缓存符号不一致，引用时以重算为准。

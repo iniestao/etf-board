@@ -1,44 +1,27 @@
 # 因子图摘要
 
-节点 262 个；类型 {'root': 19, 'factor': 213, 'hypothesis': 19, 'state': 4, 'gate': 7}；状态 {'root': 23, 'rejected': 229, 'watch': 4, 'probation': 3, 'pool': 2, 'candidate': 1}
+节点 251 个；类型 {'root': 19, 'factor': 213, 'hypothesis': 19}；状态 {'root': 19, 'rejected': 225, 'watch': 2, 'probation': 3, 'pool': 2}
 
 | 类型 | 数量 |
 |---|---|
 | root | 19 |
 | factor | 213 |
 | hypothesis | 19 |
-| state | 4 |
-| gate | 7 |
 
 | 状态 | 数量 |
 |---|---|
-| root | 23 |
-| rejected | 229 |
-| watch | 4 |
+| root | 19 |
+| rejected | 225 |
+| watch | 2 |
 | probation | 3 |
 | pool | 2 |
-| candidate | 1 |
 
-## watch / admitted 因子（4）
+## watch / admitted 因子（2）
 
 | 因子 | 家族 | t_net_out | net_ann_out | be_bp | max|ρ| | 单调性 | 原因 |
 |---|---|---|---|---|---|---|---|
 | PE | G 路径形态 | 1.98 | 0.0462 | 13.4 | 0.403 | pass | 未过 deflated t（3.05）；未过 BH-FDR |
-| RV_RATIO | C 波动结构 | 2.53 | 0.0636 | 14.6 | 0.411 | fail | 单调性 -0.7 < 0.6；未过 deflated t（3.05）；未过 BH-FDR |
-| SHADOW | G 路径形态 | 2.22 | 0.0464 | 16.5 | 0.477 | fail | 单调性 -0.9 < 0.6；未过 deflated t（3.05）；未过 BH-FDR |
 | a028 | Alpha101 | 2.81 | 0.0471 | 10.9 | 0.465 | unchecked | 未过 deflated t（3.05）；未过 BH-FDR |
-
-## 状态门控（第 4 步）
-
-| gate | 规则 | out t(all/on/off) | in t(all/on/off) | 状态 |
-|---|---|---|---|---|
-| GATE_MOM20_VOLLOW | 1[STATE_VOL20 <= 0.3] | 1.34/3.3/0.21 | 0.72/2.8/-1.58 | candidate |
-| GATE_MOM20_VOLHIGH | 1[STATE_VOL20 >= 0.7] | 1.34/-0.54/2.67 | 0.72/-0.64/1.2 | rejected |
-| GATE_REV10_MOMHIGH | 1[STATE_MOM20 >= 0.7] | -1.72/-3.41/0.06 | -0.85/-0.63/-0.64 | rejected |
-| GATE_PE_TRENDLOW | 1[STATE_TREND <= 0.5] | 3.68/1.38/3.72 | 2.86/4.98/-1.79 | rejected |
-| GATE_PE_VOLHIGH | 1[STATE_VOL20 >= 0.7] | 3.68/3.94/1.5 | 2.86/3.7/1.33 | rejected |
-| GATE_MOM20_BASISLOW | 1[STATE_BASIS <= 0.3] | 1.34/-1.06/2.94 | 0.72/1.91/-0.04 | rejected |
-| GATE_MOM20_BASISHIGH | 1[STATE_BASIS >= 0.7] | 1.34/1.49/0.84 | 0.72/-1.02/1.36 | rejected |
 
 ## 正交数据叶子（份额 / 折溢价，orthogonal.py）
 

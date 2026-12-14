@@ -9,3 +9,4 @@ lab_data.json
 pcf.db
 stocks.db
 *.log
+sprint_ml_X.npz

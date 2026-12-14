@@ -437,3 +437,51 @@ python3 pilot.py       # 最小试点：随机/启发式/贝叶斯 同预算 100
   ② 折溢价是快信号，EMA10 把 5 日 IC 从 −0.023 打到 −0.004，不平滑则换手 35×/年、
   盈亏平衡 6.4bp 被成本否决；③ 基差 IC 符号 in/out 一致但条件收益随行情翻转，
   不能当 MOM20 的 gate（加了 STATE_BASIS 后 gate.py 共 4 state × 7 gate）。
+
+---
+
+## 第十一轮（2026-12-14 晚）：连续挖因子 —— 19 个方向，0 个新因子通过
+
+统一口径在 `sprint_lib.py`（与 wf 同：EMA10、mask、组内 rank min_n=4、top20% 多头超额、
+双段独立换手/成本，方向只用 in 期决定，maxcorr 对 184+12 因子）。逐条结果见
+`out_sprint_all.csv`（62 个候选/组合）与 `sprint_ledger.csv`（29 个登记节点）。
+
+**先修了一个审计 bug**（详见 `graph/README.md`）：`wf_ex` 有 36 列没按 direction 翻向，
+修正后 watch 从 4 个变 2 个（PE、a028）；SHADOW / RV_RATIO 是「反着用」的假阳性。
+
+| # | 方向 | 脚本 | 结果（t_in → t_out） | 判定 |
+|---|---|---|---|---|
+| 1 | 规模/年龄/换手 | `sprint_size.py` | SIZE 0.80→-0.16；AGE -3.58→-0.66；NEW_ETF 0.49→-0.52；N_ETF -1.69→-1.13；**AMT_AUM 4.27→-1.98** | 全 rejected（AMT_AUM 是样本内→样本外反转） |
+| 2 | PCF 持仓结构 | `sprint_pcf.py` | HHI 0.55→0.07；TOP5 0.63→-0.22；NHOLD 0.92→0.30；TURN 0.02→-1.82；NEWW 0.39→-0.03；CASH 0.89→-0.04 | 全 rejected；与量价 maxcorr 0.4–0.55 但无 alpha |
+| 3 | 风险调整动量/一致性/加速/季节性 | `sprint_mom.py` | MOM20_RISK -0.32→1.75（maxcorr .95）；MOM_ACCEL -0.94→2.85（年度不稳定）；SEASON_12 -0.23→5.28（shift/窗口敏感，是 lag13 特例） | rejected |
+| 4 | 日历效应 | `sprint_calendar.py` | TOM in t 1.94→out 0.64（策略净 3%/年 t 0.45）；月初 2.11→1.43；季末 2.06→0.89；交割周 -0.90；星期/长假全无 | rejected |
+| 5 | 分红除权事件 | `sprint_dividend.py` | 786 事件：ex 日 AR -0.07%（t -2.03）；前 10 日 +0.20%（t 1.54）；后 5 日 -0.01% | rejected（幅度 < 成本） |
+| 6 | 机器学习组合 199 因子 | `sprint_ml.py` | 2024-01..2026-09（32 月）：Ridge -3.95%/年（t -0.66）、HGB -4.85%（t -0.73）、等权全因子 -3.57%（t -1.31） | 线性/非线性组合都不能救 |
+| 7 | 指数 PE 估值 + 质量 | `sprint_val.py` / `out_sprint_valq.csv` | VAL_PE 0.17→1.12（净 5%）；PCT1Y 2.37→-2.19；PCT3Y 2.63→-2.10；PCT5Y 2.33→-1.36；CHG1Y 2.84→-1.46；PE_VOL3Y -1.03→-1.11；SLOPE3Y -0.07→-2.22；DD3Y 1.43→-2.04；价值+动量 0.34→0.26 | rejected（估值只在 2020-23 有效，2024-26 反了） |
+| 8 | 成交额结构 | `sprint_vol.py` | **VOL_CHASE60 -3.17→4.65**（窗口/年度不稳）；AMT_WRET20 -0.69→0.62；CLV20 0.39→-1.25（corr .90）；AMT_HHI60 -0.73→-2.42（corr .81）；UP_AMT20 2.22→-3.81 | rejected |
+| 9 | 持仓相似度/拥挤 | `sprint_crowd.py` | CROWD_GRP 1.45→-0.62；CROWD_ALL 1.66→-0.76；CROWD_MAX 0.11→0.21 | rejected |
+| 10 | 新 ETF 上市事件 | `out_sprint_listing.csv` | 1355 只流动性达标次新：上市后 20 日相对同类 **-0.36%（t -2.59）**，胜率 45%；1 日 -0.03%；21-60 日 -0.25%；61-120 日 -0.19% | **可落地排除规则：次新 ETF 上市首月不追** |
+| 11 | 技术指标 RSI/BOLL/MACD/KDJ | `out_sprint_tech.csv` | RSI14 -0.18→1.58（corr .93）；BOLL 0.79→1.42（.88）；MACD -0.86→0.85；KDJ 1.09→0.65 | rejected（全是动量马甲） |
+| 12 | 组内相对反转 | `out_sprint_rel.csv` | REL 5/10/20 日 out t 1.03/1.17/0.78，maxcorr 0.86–0.99 | rejected |
+| 13 | 下行/上行相关 | `out_sprint_tailcorr.csv` | DCORR120 2.05→-1.93；UCORR120 1.72→-1.32；下行−上行 -0.46→-2.25 | rejected（样本外反向） |
+| 14 | 份额×动量交互 | `out_sprint_flowx.csv` | FLOWxMOM 1.73→0.16；FLOW_REV -1.64→-1.61 | rejected |
+| 15 | 月度滞后/同月季节性 | 见正文 | 1–24 月滞后扫描只有 **lag13** 有 out t -2.82（in -1.24），相邻 lag 全噪声；月度同月季节性方向为「反着选」也不稳定 | rejected（多重检验 + 无机制） |
+| 16 | 估值/基差动量择时 | `out_sprint_timing2.csv` | 估值分位 IC in 0.172→out -0.057；基差 IC -0.109→-0.102 但分位差方向翻转 | rejected |
+| 17 | watch 组合（PE/a028/IMPACT_ELAST/VR20/a064） | `out_sprint_watch5.csv` | PE+a028 raw out t 3.84 净 10.3%（但 in -1.06）；5 因子组合 out t 2.90 净 17%（换手 53×/年、in 0.85） | 事后筛选，仅作 forward watch，不入池 |
+| 18 | 月频持有期重估 199 因子 | `out_sprint_monthly.csv` | out t>1.5 且净>0 仅 8 个；两期都过仅 ILLIQ20（1.80→1.66，净 1.95%）；PE 月频 in 2.67→out 1.43 净 9.3%（be 30bp）；a028 0.45→2.09 净 8.1% | 换月频也不出现新因子 |
+| 19 | PE 深度复核 | 见正文 | 年度 t：-0.72/+1.66/+5.1/-1.45/+0.23/+1.57/+4.25（5/7 正）；月频 in 2.54/out 1.49 净 9.8%/年（be 35.7bp）；maxcorr 除自身外 ≤0.41 | 唯一 watch 候选，但过不了 deflated t |
+
+**四条结论**
+
+1. **本轮没有新因子通过准入**。唯一值得留的是一条排除规则：**次新 ETF 上市首月平均跑输同类
+   0.36%（t -2.6）**，能不碰就不碰。
+2. **能看的还是 PE**（路径效率）：日频/月频/分年度都还行，月频净 9.8%/年、盈亏平衡 35.7bp，
+   但 out t 1.5–2.5、过不了 deflated t 3.05；没有兄弟姐妹（pe_siblings 0 个升级）。
+3. **一个贯穿全轮的 meta 现象：样本内→样本外符号反转**。AMT_AUM（4.27→-1.98）、
+   UP_AMT20（2.22→-3.81）、VOL_CHASE60（-3.17→4.65）、DCORR120（2.05→-1.93）、
+   VAL_PCT3Y（2.63→-2.10）……这些「out 很强」的因子在 in 期是反的，本质是 2024–2026 的
+   主题/趋势 regime 与 2020–2023 不同；把它们写进池子就是 regime 赌博，不是因子。
+4. **真正正交的信息源（规模、持仓结构、持仓相似度、指数估值、份额、折溢价）全都测试过，
+   低相关（maxcorr 0.2–0.6）但预测力为 0**。低相关只说明「没重复」，不等于「有效」。
+
+复跑：按表里的脚本直接跑即可；`sprint_ml.py` 首次会生成 `sprint_ml_X.npz` 缓存（约 61s），随后复用。
