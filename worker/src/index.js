@@ -1740,15 +1740,24 @@ function cnbcMs(ts) {
 async function fetchCnbcMin(sid) {
   const sym = CNBC_MIN[sid];
   if (!sym) return null;
-  const r = await fetch('https://ts-api.cnbc.com/harmony/app/charts/1D.json?symbol='
-    + encodeURIComponent(sym), {
-    headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!r.ok) throw new Error('CNBC 分时 HTTP ' + r.status);
-  const j = await r.json();
-  const bars = j && j.barData && j.barData.priceBars;
-  if (!Array.isArray(bars) || bars.length < 10) throw new Error('CNBC 分时为空');
+  const grab = async (win) => {
+    const r = await fetch('https://ts-api.cnbc.com/harmony/app/charts/' + win + '.json?symbol='
+      + encodeURIComponent(sym), {
+      headers: { 'User-Agent': UA, Referer: 'https://www.cnbc.com/' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!r.ok) throw new Error('CNBC 分时 HTTP ' + r.status);
+    const j = await r.json();
+    const b = j && j.barData && j.barData.priceBars;
+    return Array.isArray(b) ? b : [];
+  };
+  /* 1D 是「最近 24 小时」窗口，周末整段是空的：SOX 周五 16:00 收完，
+     周六再来查，窗口从周五 20:20 起算，一根都没有（.N225/.KS11 是期货
+     连续交易，周末仍有 bar，所以以前只有费半暴露这个坑）。
+     1D 空就回落 5D——它含最近 5 个交易日，切最后一场即可。 */
+  let bars = await grab('1D');
+  if (bars.length < 10) bars = await grab('5D');
+  if (bars.length < 10) throw new Error('CNBC 分时为空');
 
   /* 先按常规时段筛，再切「当前这一场」——顺序反了的话盘后那段平线会被当成
      连续行情的一部分，回溯停在盘前，横轴上就多出一截收盘后几小时的空走。 */
