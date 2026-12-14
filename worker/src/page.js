@@ -2841,7 +2841,7 @@ function repaintSenti(){
 
 function loadSenti(force){
   if (SENTI_REQ) return;
-  if (force){ SENTI = null; SENTI_REQ = false; SENTI_CV_REQ = false; repaintSenti(); }
+  if (force){ SENTI = null; SENTI_REQ = false; SENTI_CV_REQ = false; SENTI_CV_TRY = 0; repaintSenti(); }
   SENTI_REQ = true;
   // 不走浏览器缓存：盘中是 30 秒一变，被缓存 120 秒就等于不刷新了。
   // 服务端的 Cache-Control 仍然生效（那是给边缘节点的），这里只挡浏览器。
@@ -2876,19 +2876,28 @@ window.addEventListener('resize', function(){
 
 /* 当日曲线单独取。慢（服务端要打两次 push2ex，CF 出口实测 3.5 秒），
    所以不并进 /api/senti：卡片上那些数字不需要等池子，等它就意味着首屏空 3.5 秒。
-   收盘态不用发这个请求——后端已经把基准表里那一天的整条序列带回来了。 */
+   收盘态不用发这个请求——后端已经把基准表里那一天的整条序列带回来了。
+   失败重试两次（间隔 3 秒）：push2ex 偶发超时，而卡片 30 秒才重画一次，
+   不自己重试的话这一格要空到下一个周期，看起来就是「老是读不出来」。 */
+var SENTI_CV_TRY = 0;
 function loadSentiCurve(){
   if (SENTI_CV_REQ || !SENTI || !SENTI.ok || SENTI.curve) return;
   SENTI_CV_REQ = true;
   var q = (SENTI.touch > 0 ? '?touch=' + SENTI.touch : '');
+  function again(){
+    if (SENTI_CV_TRY >= 2) return;
+    SENTI_CV_TRY++;
+    setTimeout(function(){ loadSentiCurve(); }, 3000);
+  }
   fetch('/api/senti/curve' + q, { cache: 'no-store' })
     .then(function(r){ return r.json(); })
     .then(function(j){
       SENTI_CV_REQ = false;
       // 失败就不画：空着比画一条错的强，反正下面的文字指标都还在
-      if (j && j.ok && j.curve){ SENTI.curve = j.curve; repaintSenti(); }
+      if (j && j.ok && j.curve){ SENTI_CV_TRY = 0; SENTI.curve = j.curve; repaintSenti(); }
+      else again();
     })
-    .catch(function(){ SENTI_CV_REQ = false; });
+    .catch(function(){ SENTI_CV_REQ = false; again(); });
 }
 
 /* 情绪卡。四行，读法从「已定局」到「还在动」：

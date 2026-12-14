@@ -2542,9 +2542,24 @@ async function fetchAAll() {
 
   const rows = [];
   const t0 = Date.now();
+  /* 新浪 WAF 会随机拦掉某一批：整批回 403，还要拖 5 秒才响应，但紧挨着的下一批
+     正常，隔几百毫秒重试同一批也正常（2026-12-14 实测 16 批里 1 批被拦，重试即过）。
+     原来只重试一次、没有间隔，又要求「任一批失败整份丢弃」，于是一次随机拦截
+     就把 /api/senti 打回昨天的历史日档，页面写「截至 12-11 收盘」。
+     这里给每批 3 次机会、退避 400/800ms：最坏多花 1.2 秒，换来几乎不会整份丢。 */
+  const fetchOne = async (b) => {
+    for (let k = 0; ; k++) {
+      try {
+        return await mktSinaBatch(b);
+      } catch (e) {
+        if (k >= 2) throw e;
+        await new Promise((res) => setTimeout(res, 400 * (k + 1)));
+      }
+    }
+  };
   for (let i = 0; i < batches.length; i += MKT_CONC) {
     const part = await Promise.all(batches.slice(i, i + MKT_CONC).map((b) =>
-      mktSinaBatch(b).catch(() => mktSinaBatch(b).catch(() => null))));
+      fetchOne(b).catch(() => null)));
     const bad = part.findIndex((x) => !x || !x.rows.length);
     if (bad >= 0) {
       const err = new Error('批量报价缺第 ' + (i + bad + 1) + '/' + batches.length + ' 组'
