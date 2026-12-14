@@ -1704,23 +1704,43 @@ const CNBC_TZ = { '100.N225': 'Asia/Tokyo', '100.KS11': 'Asia/Seoul', '251.SOX':
    而它们的「常规时段」换算成美东是个跨午夜的区间，用同一套截断反而会切错。 */
 const CNBC_REGULAR = { '.SOX': [930, 1600] };
 
+/* 日经/KOSPI 的分钟线里混着盘后与期货夜盘的 bar：KS11 实测一天拖到 20:25
+   （首尔），周末还有 1~7 根零散报价（12-12 18:35、12-13 00:30~01:45 之类）。
+   这些点落在 09:00–15:30 的格子外，被前端压到右边界，看着像「尾盘突然
+   一堆横线」。按现货时段筛掉，周末查就自然落到最近一个交易日。
+   两个市场收盘竞价都到 15:45 前后，留 15 分钟容错。 */
+const CNBC_CASH = {
+  '100.N225': { tz: 'Asia/Tokyo', open: '09:00', close: '15:45' },
+  '100.KS11': { tz: 'Asia/Seoul', open: '09:00', close: '15:45' },
+};
+
 /* tradeTime 是**美东钟点**，不是 UTC：SOX 的 09:30 就写 093000，
    日经 09:00（东京）写成前一日 19:00。先按美东折成真正的 UTC 毫秒，
    再格式化到目标市场时区——直接当 UTC 用会整体偏 4~5 小时。 */
 function cnbcClock(ts, tz) {
-  const s = String(ts || '');
-  if (!/^\d{14}$/.test(s)) return '';
-  const y = +s.slice(0, 4), mo = +s.slice(4, 6), da = +s.slice(6, 8);
-  const utc = Date.UTC(y, mo - 1, da, +s.slice(8, 10), +s.slice(10, 12), +s.slice(12, 14))
-    + (usDst(y, mo, da) ? 4 : 5) * 3600e3;
-  return hhmmTz(utc, tz);
+  const utc = cnbcUtc(ts);
+  return utc ? hhmmTz(utc, tz) : '';
 }
 
-/* UTC 毫秒 → 指定时区的 'HH:MM'。分时横轴只认钟点，日期由前端按市场决定。 */
+/* 美东钟点 → 真正的 UTC 毫秒（冬令时 +5、夏令时 +4）。 */
+function cnbcUtc(ts) {
+  const s = String(ts || '');
+  if (!/^\d{14}$/.test(s)) return 0;
+  const y = +s.slice(0, 4), mo = +s.slice(4, 6), da = +s.slice(6, 8);
+  return Date.UTC(y, mo - 1, da, +s.slice(8, 10), +s.slice(10, 12), +s.slice(12, 14))
+    + (usDst(y, mo, da) ? 4 : 5) * 3600e3;
+}
+
+/* UTC 毫秒 → 指定时区的 'HH:MM'。分时横轴只认钟点，日期由前端按市场决定。
+   一只指数一屏要格式化三四百根，Intl 实例按 tz 缓存，别每根都新建。 */
+const _tzFmt = {};
 function hhmmTz(ms, tz) {
-  const f = new Intl.DateTimeFormat('en-GB', {
-    timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: false,
-  });
+  let f = _tzFmt[tz];
+  if (!f) {
+    f = _tzFmt[tz] = new Intl.DateTimeFormat('en-GB', {
+      timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: false,
+    });
+  }
   let hh = '', mm = '';
   for (const p of f.formatToParts(new Date(ms))) {
     if (p.type === 'hour') hh = p.value;
@@ -1728,6 +1748,18 @@ function hhmmTz(ms, tz) {
   }
   if (hh === '24') hh = '00';
   return (hh && mm) ? hh + ':' + mm : '';
+}
+
+/* UTC 毫秒 → 指定时区的 'YYYY-MM-DD'。分时最后一根落在哪个交易日用它标。 */
+const _tzDay = {};
+function ymdTz(ms, tz) {
+  let f = _tzDay[tz];
+  if (!f) {
+    f = _tzDay[tz] = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
+    });
+  }
+  return f.format(new Date(ms));
 }
 
 function cnbcMs(ts) {
@@ -1755,24 +1787,35 @@ async function fetchCnbcMin(sid) {
      周六再来查，窗口从周五 20:20 起算，一根都没有（.N225/.KS11 是期货
      连续交易，周末仍有 bar，所以以前只有费半暴露这个坑）。
      1D 空就回落 5D——它含最近 5 个交易日，切最后一场即可。 */
-  let bars = await grab('1D');
-  if (bars.length < 10) bars = await grab('5D');
-  if (bars.length < 10) throw new Error('CNBC 分时为空');
-
+  const reg = CNBC_REGULAR[sym];
+  const cash = CNBC_CASH[sid];
   /* 先按常规时段筛，再切「当前这一场」——顺序反了的话盘后那段平线会被当成
      连续行情的一部分，回溯停在盘前，横轴上就多出一截收盘后几小时的空走。 */
-  const reg = CNBC_REGULAR[sym];
-  const rows = [];
-  for (const b of bars) {
-    const s = String((b && b.tradeTime) || '');
-    const px = +b.close;
-    if (!/^\d{14}$/.test(s) || !(px > 0)) continue;
-    if (reg) {
-      const hm = +s.slice(8, 10) * 100 + +s.slice(10, 12);
-      if (hm < reg[0] || hm > reg[1]) continue;
+  const build = (bars) => {
+    const rows = [];
+    for (const b of bars) {
+      const s = String((b && b.tradeTime) || '');
+      const px = +b.close;
+      if (!/^\d{14}$/.test(s) || !(px > 0)) continue;
+      if (reg) {
+        const hm = +s.slice(8, 10) * 100 + +s.slice(10, 12);
+        if (hm < reg[0] || hm > reg[1]) continue;
+      }
+      if (cash) {
+        const hm = cnbcClock(s, cash.tz);
+        if (!hm || hm < cash.open || hm > cash.close) continue;
+      }
+      rows.push({ s, px, ms: cnbcMs(s) });
     }
-    rows.push({ s, px, ms: cnbcMs(s) });
-  }
+    return rows;
+  };
+
+  /* 1D 是滚动窗口（实测约 48 小时），周末整段是空的：SOX 周五 16:00 收完，
+     周六再来查一根都没有；日经/KOSPI 只剩夜盘的零星报价，筛完现货时段也
+     凑不够十根。两种都回落 5D——它含最近 5 个交易日，切最后一场就是最近
+     一个现货交易日。 */
+  let rows = build(await grab('1D'));
+  if (rows.length < 10) rows = build(await grab('5D'));
   if (rows.length < 10) throw new Error('CNBC 分时为空（筛常规时段后）');
 
   let i = rows.length - 1;
@@ -1783,6 +1826,9 @@ async function fetchCnbcMin(sid) {
     pts.push([cnbcClock(rows[k].s, tz), rows[k].px, 0, 0]);
   }
   if (pts.length < 10) throw new Error('CNBC 分时解析为空');
+  /* 最后一根落在市场当地的哪个交易日：周末/假期查，前端据此提示「显示的是
+     最近一个交易时段」，不然会被当成今天的分时读。 */
+  const day = ymdTz(cnbcUtc(rows[rows.length - 1].s), tz);
 
   // 昨收：CNBC 报价接口里的 previous_day_closing，和分时同一套数据源
   let pre = 0;
@@ -1811,7 +1857,7 @@ async function fetchCnbcMin(sid) {
   if (pre > 0 && lastPx > 0 && Math.abs(pre / lastPx - 1) < 1e-4) pre = 0;
   if (!pre && i > 0) pre = rows[i - 1].px;
 
-  return { pre, pts };
+  return { pre, pts, day };
 }
 
 /* 北京日期（YYYY-MM-DD）。CNBC 的 tradeTime 一律是「美东时区表达的绝对时刻」，
@@ -4333,7 +4379,10 @@ async function serveMin(ctx, code) {
     const out = await fetchMin(code);
     const pts = Array.isArray(out) ? out : out.pts;
     const pre = Array.isArray(out) ? 0 : (out.pre || 0);
-    const res = json({ ok: true, code, n: pts.length, pts, pre, src: 'sina' }, 30);
+    /* day：分时最后一根落在市场当地的哪个交易日。周末/假期查日经、KOSPI、
+       费半时，前端靠它提示「这是最近一个交易时段」，而不是今天的分时。 */
+    const day = Array.isArray(out) ? '' : (out.day || '');
+    const res = json({ ok: true, code, n: pts.length, pts, pre, src: 'sina', day }, 30);
     if (cache && ctx && typeof ctx.waitUntil === 'function') {
       try { ctx.waitUntil(cache.put(key, res.clone())); } catch (e) { /* 忽略 */ }
     }

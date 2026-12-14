@@ -7961,7 +7961,7 @@ function fetchMinOnce(code, first){
         : ((H.view === 'stk' && H.stk && H.stk.pre > 0) ? H.stk.pre : 0));
     var guess = !pre;
     if (!pre) pre = j.pts[0][1];
-    H.m = { code:code, pre:pre, pts:j.pts, guess:guess, src:j.src };
+    H.m = { code:code, pre:pre, pts:j.pts, guess:guess, src:j.src, day:j.day || '' };
     H.hover = -1;
     // 面板顶部那个现价是打开时的快照，分时每 35 秒会重拉，顺手把它带上——
     // 否则盘中会出现「图走到 4.21 了，顶栏还写着 4.19」的错位
@@ -8006,6 +8006,19 @@ function minNote(){
   s += (MIN_MKT === 'us' && m.pts.length && !m.pts.some(function (x) { return x[2] > 0; }))
     ? '该源不含成交额，不画均价线；' : '均价线是当日成交额加权（VWAP）；';
   if (m.guess) s += '昨收未取到，基准用当日首个价格代替，涨跌幅仅供参考；';
+  /* 周末/假期：日经、KOSPI、费半的最新分时其实是最近一个交易日的。
+     不提示的话会被当成今天的分时读——横轴刻度一样，只有日期不同。 */
+  if (m.day) {
+    var tz = MIN_MKT === 'jp' ? 'Asia/Tokyo'
+      : MIN_MKT === 'kr' ? 'Asia/Seoul'
+      : MIN_MKT === 'us' ? 'America/New_York'
+      : MIN_MKT === 'hk' ? 'Asia/Hong_Kong' : 'Asia/Shanghai';
+    var today = '';
+    try { today = new Date().toLocaleDateString('en-CA', { timeZone: tz }); } catch (e) {}
+    if (today && m.day !== today) {
+      s += '图上是最近交易日 ' + m.day.slice(5).replace('-', '/') + ' 的分时，今日休市；';
+    }
+  }
   if (MIN_MKT === 'ft'){
     s += '期货一天连续二十多小时，横轴按点等距铺开，刻度是实际时刻。';
     return s;
