@@ -2471,7 +2471,10 @@ async function mktClist(host, fs, pz) {
    900 只 URL 顶到 8.1KB 直接被新浪回 431，所以 700 是稳的上界。
    8 批 3 并发，约 4~5 秒。 */
 const MKT_BATCH = 700;
-const MKT_CONC = 3;
+/* 并发必须为 1：2026-12-14 09:45 实测，并发 3 时新浪对整批回 403（耗时 5 秒），
+   8 批里 4 批失败，fetchAAll 整份丢弃 → /api/senti 退回昨天的历史日档，页面上
+   是「截至 12-11 收盘」。串行 8 批每批 30~140ms，合计不到 1 秒，没有并发的理由。 */
+const MKT_CONC = 1;
 
 /** 一次批量报价。返回 {rows, day}，rows 的形状与东财 clist 对齐（f12/f3/f6/f124），
  *  下游 aggLive 不用区分来源。
@@ -3122,7 +3125,7 @@ function sentiRef(mins) {
  * 「t 时刻是否封住」重建不出来。涨停家数的当日轨迹交给前端采样（page.js 的
  * SENTI_SAMPLES），两者量纲都是「家」，所以能同轴叠在一张图上。
  *
- * 两条线必须共用一组横坐标。今日曲线用基准那份 AT（17 档 15 分钟）+ 末尾一个
+ * 两条线必须共用一组横坐标。今日曲线用基准那份 AT（49 档 5 分钟）+ 末尾一个
  * 「此刻」，历史那条只在这些档上有值——插值出来的「今天在历史之上」是画出来的
  * 错觉，不是数据。
  */
@@ -3215,7 +3218,11 @@ async function sentiCurve(day, touchNow, mins, isLive) {
   const at = [];
   for (const t of B.at) if (isLive ? t < nowT : t <= nowT) at.push(t);
   if (isLive && (!at.length || at[at.length - 1] < nowT)) at.push(nowT);
-  if (at.length < 3) return null;
+  /* 两个点就画。原来要求 3 个，配合 15 分钟档位的后果是：09:30 到 10:00 之间
+     最多只有「09:35 + 此刻」两点，曲线每天开盘半小时都是空白，而那正是短线
+     最需要看的一段。档位已改 5 分钟（见 gen_senti_base.mjs），09:31 就有两点，
+     一条从开盘拉到此刻的斜线，至少能读出「已经堆了几家」。 */
+  if (at.length < 2) return null;
 
   const today = at.map((t) => cumAt(t));
   /* 末点用现算的曾触板覆盖：行情快照是秒级的，池子接口有几十秒的刷新延迟。
@@ -3227,19 +3234,22 @@ async function sentiCurve(day, touchNow, mins, isLive) {
   if (!base) return null;
 
   /* 近 15 分钟新增：历史同一档的前后差，与今日同一个窗口对比。
-     「此刻 31 家」说不出是刚加速完还是已经停下，加速度要说这件事。 */
+     「此刻 31 家」说不出是刚加速完还是已经停下，加速度要说这件事。
+     档位是 5 分钟一格，所以「15 分钟前」必须按时间找档，不能用 j-1——
+     那样算出来的是 5 分钟增量，和历史对比时会把今天高估三倍。 */
   const t15 = Math.max(93000, hhmmssOf(Math.max(570, mins - 15)));
   const v15 = cumAt(nowT) - cumAt(t15);
   let v15med = null;
   {
     const pk = (t) => { let j = -1; for (let k = 0; k < B.at.length; k++) if (B.at[k] <= t) j = k; return j; };
     const j = pk(nowT);
-    if (j > 0) {
+    const j15 = pk(t15);
+    if (j > 0 && j15 >= 0 && j > j15) {
       const ds = [];
       const k1 = flatDay(day);
       for (let i = 0; i < B.days.length; i++) {
         if (flatDay(B.days[i]) === k1 || !Array.isArray(B.touch[i])) continue;
-        ds.push(B.touch[i][j] - B.touch[i][j - 1]);
+        ds.push(B.touch[i][j] - B.touch[i][j15]);
       }
       ds.sort((a, b) => a - b);
       if (ds.length >= 5) v15med = ds[(ds.length - 1) >> 1];
@@ -3273,15 +3283,22 @@ function sentiCurveStatic(day, touchNow) {
   const gap = now - today[today.length - 1];
   today[today.length - 1] = now;
   /* v15 用池值算，不用对齐后的末点：那 4 家是口径差，不是尾盘真的又封了 4 家，
-     拿它算增量会造出一个不存在的「尾盘偷袭」。 */
+     拿它算增量会造出一个不存在的「尾盘偷袭」。
+     收盘那一档是 15:00，「15 分钟前」按时间回溯到 14:45，不能直接用 n-2：
+     档位改成 5 分钟一格之后 n-2 是 14:55，只差 5 分钟，v15 会被砍到三分之一。 */
   const n = row.length;
-  const v15 = n >= 2 ? row[n - 1] - row[n - 2] : null;
+  const minsOf = (t) => Math.floor(t / 10000) * 60 + Math.floor((t % 10000) / 100);
+  const lastT = B.at[B.at.length - 1];
+  const t15 = hhmmssOf(minsOf(lastT) - 15);
+  let j15 = n - 1;
+  while (j15 > 0 && B.at[j15] > t15) j15--;
+  const v15 = (j15 < n - 1) ? row[n - 1] - row[j15] : null;
   let v15med = null;
   {
     const ds = [];
     for (let j = 0; j < B.days.length; j++) {
       if (flatDay(B.days[j]) === k || !Array.isArray(B.touch[j])) continue;
-      ds.push(B.touch[j][n - 1] - B.touch[j][n - 2]);
+      ds.push(B.touch[j][n - 1] - B.touch[j][j15]);
     }
     ds.sort((a2, b2) => a2 - b2);
     if (ds.length >= 5) v15med = ds[(ds.length - 1) >> 1];
@@ -3701,8 +3718,9 @@ async function serveSenti(env, ctx, url) {
  *  而 CF 出口到那里的实测延迟是 3.5 秒。内联进主接口就等于让卡片本身也等 3.5 秒，
  *  而卡片上那些数字（涨停家数、封板率、承接）根本不需要池子。
  *
- *  缓存按 2 分钟分档：曲线每 15 分钟才多一档（AT 是 15 分钟粒度），唯一会变的是
- *  末尾那个「此刻」点和 v15。2 分钟足够新鲜，又能挡住同一个人反复点重算。
+ *  缓存按 2 分钟分档：档位是 5 分钟一格，2 分钟缓存的曲线最多比页面慢半格，
+ *  而且唯一会变的是末尾那个「此刻」点和 v15。2 分钟足够新鲜，又能挡住同一个
+ *  人反复点重算。
  *  touch= 由主接口带过来：池子回算的收盘值与快照判定的曾触板可能差几家
  *  （11-13 实测 58 vs 62，北交所和 ST 的口径差），末点必须与卡片对齐，
  *  否则图上一个 58、上面写 62，看起来像两个数据源打架。 */
