@@ -21,9 +21,16 @@
  * 「中证 PE-TTM（总股本口径，绝对值较官方表低约 5%）」。
  *
  * ---- 为什么要限速 ----
- * 实测并发拉一千多次会被中证 WAF 拦成 403，之后连正常请求也拒。所以这里
- * 串行骨架 + 小并发（默认 3）+ 每请求间隔，且失败按指数退避重试，不整体重跑。
+ * 并发拉一千多次会被中证 WAF 拦成 403，之后连正常请求也拒。所以这里串行
+ * 骨架 + 每请求间隔 + 失败退避重试，不整体重跑。
  * 单指数 11 年响应约 0.6~1.0MB（带 OHLC 等用不上的字段），483 个约 300MB。
+ *
+ * ---- 2026-12 复测：403 是短时限流，不是整段封禁 ----
+ * 之前按「403 = IP 级封禁」处理：遇到就抛、20s/40s 不重试，还设了连续 30 个
+ * 403 熔断整批。12-12 实测 2s 间隔单并发 20/20 全成功，偶发 403 隔 6~10s
+ * 也能恢复——所谓「熔断」只是把自己的退路先断了，导致 12-02 起连续断更。
+ * 现在改为：默认单并发 + 2.2s 间隔，403/网络错误统一退避 6~10s 重试 3 次，
+ * 熔断阈值抬到连续 10 只指数「重试完仍 403」才触发（只防真封 IP 白跑）。
  *
  * ---- 为什么原始响应要缓存 ----
  * 抓一轮 8~15 分钟，改分位算法或改输出格式时不该重抓。缓存放
@@ -49,8 +56,10 @@ const has = k => argv.includes(k);
 
 const MAP = argOf('--map', 'pipeline/etf_idx_map.json');
 const START = argOf('--start', '20150101');     // 11 年，够算 10 年窗口还有余量
-const CONC = Number(argOf('--conc', '3'));
-const GAP = Number(argOf('--gap', '260'));      // ms，每个请求之间的最小间隔
+const CONC = Number(argOf('--conc', '1'));
+const GAP = Number(argOf('--gap', '2200'));     // ms，每个请求之间的最小间隔
+const MAX_RETRY = Number(argOf('--retry', '3')); // 403/网络错误最多重试次数
+const ABORT_AFTER = Number(argOf('--abort', '10')); // 连续多少只「重试完仍 403」才熔断
 const RAW = argOf('--raw', '/tmp/idxpe_raw');
 const OUT = argOf('--out', 'dist/idx_pe.json');
 const CURVE = argOf('--curve', 'dist/idxpe');
@@ -59,7 +68,7 @@ const FRESH = has('--fresh');
 // 每日 Actions 用它把 15 分钟压到 3~5 分钟——PE 一天只变一次，没必要每天
 // 重下 300MB 的二十年历史。
 const DAILY = has('--daily');
-const DAYS = Number(argOf('--days', '10'));
+const DAYS = Number(argOf('--days', '20'));
 const ONLY = (argOf('--only', '') || '').split(',').filter(Boolean);
 
 const END = argOf('--end', new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10).replace(/-/g, ''));
@@ -102,14 +111,11 @@ async function fetchOne(code, start = START, attempt = 0) {
     }
     return data;
   } catch (e) {
-    /* WAF 403 不重试：那是 IP 级封禁，等 20s、40s 再来一次只会把封禁拖得更久。
-       2026-12-01 实测 476 个指数里大半是 403，每个退避 60 秒，60 分钟只走了
-       100 个，把整条流水线的 90 分钟上限吃光——后面的发布一步没跑。
-       直接抛，交给上层「沿用上一版」。 */
-    if (e.waf) throw e;
-    if (attempt >= 2) throw e;
-    const wait = 1500 * Math.pow(2, attempt);
-    console.error(`  ${code} ${e.message}，${wait / 1000}s 后重试（第 ${attempt + 1} 次）`);
+    /* 403 与网络错误一样退避重试：403 是短时限流，隔 6~10s 基本能过。
+       之前「403 不重试」是把它当 IP 级封禁了，结果偶发 403 直接变永久失败。 */
+    if (attempt >= MAX_RETRY) throw e;
+    const wait = 6000 + attempt * 2000 + Math.floor(Math.random() * 2000);
+    console.error(`  ${code} ${e.message}，${(wait / 1000).toFixed(1)}s 后重试（第 ${attempt + 1}/${MAX_RETRY} 次）`);
     await sleep(wait);
     return fetchOne(code, start, attempt + 1);
   }
@@ -214,9 +220,10 @@ async function main() {
   const items = [];
   const curves = new Map();
   let ok = 0, blank = 0, fail = 0, i = 0;
-  /* 熔断：连续 30 个 403 就认定中证把整个出口封了，不再一个个试。
-     不设这个，476 个指数 × 每个一次请求也要白跑十几分钟，而这十几分钟正是
-     整条流水线最缺的。 */
+  /* 熔断：连续 ${ABORT_AFTER} 只指数「重试 3 次后仍 403」才认定中证把整个出口封了。
+     阈值从 30 降到 10，是因为每只现在真的会退避重试 3 次（约 20s），连续 10 只
+     扛完重试还被拒就是真封了，继续白跑只会吃光流水线时限；偶发 403 在重试层
+     已经消化掉，不会走到这里。 */
   let wafStreak = 0, aborted = false;
 
   async function worker(slot) {
@@ -234,9 +241,9 @@ async function main() {
         fail++;
         if (e.waf) {
           wafStreak++;
-          if (wafStreak >= 30 && !aborted) {
+          if (wafStreak >= ABORT_AFTER && !aborted) {
             aborted = true;
-            console.error(`  连续 ${wafStreak} 个 403，判定中证 WAF 整段封禁，`
+            console.error(`  连续 ${wafStreak} 只指数重试后仍 403，判定中证 WAF 整段封禁，`
               + '本批中止（已抓到的照常出表，其余沿用上一版）');
           }
         } else {
