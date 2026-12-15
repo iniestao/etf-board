@@ -13,3 +13,7 @@ sprint_ml_X.npz
 fe_cache.npz
 fe_preds.npz
 fe_pred_*.npy
+stk_fe_X.bin
+stk_fe_X.tmp.npy
+stk_fe_meta.npz
+stk_fe_preds.npz
