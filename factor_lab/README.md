@@ -67,7 +67,7 @@ ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 16 轮。
 | 数据/面板 | `panel.py`（ETF→指数面板）、`fetch_stocks.mjs` `import_stocks.py`（个股）、`fetch_pcf.py` `fetch_pcf_sse.py` `pcf_daily.py` `pcf_ic.py`（PCF）、`fetch_shares.py`、`fetch_basis.py`、`export_increment.py` `merge_increments.py`（备份增量）、`universe*.txt`、`idx_groups.json` |
 | 评估底座 | `factors.py`（100 因子）、`evaluate.py`、`sprint_lib.py`（统一 Ctx 口径）、`wf.py`、`portfolio.py`、`alpha_on_index.py` `alpha_stats.py`、`build_state.py`、`export_lab.py` |
 | AlphaPROBE | `graph.py` → `graph/factor_graph.jsonl`（251 节点）、`retriever.py`、`admission.py`、`gate.py` `gate_robust.py` `gate_scan.py` `pe_siblings.py`、`pilot.py`、`orthogonal.py`、`fix_wf_dir.py` |
-| 第 11 轮挖掘 | `sprint_{size,pcf,mom,calendar,dividend,ml,val,vol,crowd}.py`、`sprint_ledger.csv`、`out_sprint_all.csv` 等 |
+| 第 11 轮挖掘 | `sprint_{size,pcf,mom,calendar,dividend,ml,val,vol,crowd}.py`、`sprint_ledger.csv` |
 | arXiv | `arxiv_fetch.py` `arxiv_map.py` `arxiv_map2.py` `arxiv_try.py` `arxiv_try2.py` `arxiv_diag2.py` `arxiv_vr_check.py`、`arxiv_factor_map.csv` / `arxiv_selected100.csv` / `arxiv_papers.csv` |
 | 第 14-16 轮 | `sprint_fe.py` `sprint_fe_models.py` `sprint_fe_seq.py`；`sprint_fe_stk.py` `sprint_fe_stk_models.py` `sprint_fe_stk_extra.py`；`sprint_hold_stk.py` `sprint_hold_stk_extra.py`；`build_fe_report.py` `build_fe_stk_report.py` `build_hold_report.py` |
 | 数据 | `stocks.db`（1.1GB，4,348 只日线）、`pcf.db`、`shares.db`、`futures.db`、`wf_ex.parquet`、`state.parquet`、`orth_ex.parquet`、`alpha101_index.parquet` |
@@ -96,3 +96,4 @@ python3 sprint_hold_stk.py && python3 sprint_hold_stk_extra.py
 - 删除 **58 个未跟踪旧产物/缓存**：`out_*` 旧中间表、`fe_cache.npz`、`stk_fe_X.bin`（3.5GB）等。
 - 保留：数据源文件、主线研究脚本、`graph/` 档案、第 11-16 轮结果 CSV 与最后三份报告生成器。
 - 所有删除都在 git 历史里：需要旧脚本时 `git checkout <commit> -- factor_lab/<file>` 即可找回。
+- 同日第二轮「产物清理」：删除 79 个运行产物（73 个 `out_*.csv`、4 个 parquet：`alpha101_index` / `wf_ex` / `orth_ex` / `state`、`lab_data.json`），共约 211MB；`out_pcf_daily.csv`（53MB）也删。这些文件本就在 `.gitignore` 里、不在 git 历史，结果已固化为 `../*报告.html`，需要时按上面「复跑」重跑即可再生。保留 4 个数据库（`stocks.db` / `pcf.db` / `shares.db` / `futures.db`）、全部脚本、`graph/` 档案与 `sprint_ledger.csv`。
