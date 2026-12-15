@@ -285,8 +285,18 @@ async function main() {
 
   await Promise.all(Array.from({ length: CONC }, (_, s) => worker(s)));
 
-  // 未抓到的（--only 模式）保留旧条目，保证汇总表始终是全量
-  if (ONLY.length) {
+  /* 本轮一条都没成功（典型：GitHub Actions 出口 IP 被中证整段 403，熔断中止）：
+     这时候写出去的是一张缺了几百条的残表——12-15 那轮就把 data 分支的
+     idx_pe.json 从 476 条打成了 37 条。宁可这轮不更新：dist 里仍是「取回上一版」
+     的完整旧表，发布时原样发回去。 */
+  if (aborted || ok === 0) {
+    console.error(`本轮有效更新为 0（${aborted ? '熔断中止' : '全部失败或空表'}），不覆盖已有 idx_pe.json 与曲线`);
+    process.exitCode = 1;
+    return;
+  }
+
+  // 未抓到的（--only 模式 / 熔断提前结束）保留旧条目，保证汇总表始终是全量
+  {
     const got = new Set(items.map(x => x.c));
     for (const x of old.items || []) if (!got.has(x.c)) items.push(x);
   }

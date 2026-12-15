@@ -288,11 +288,12 @@ jobs:
           # 它决定清单里「板块」那一列显示什么；失败就沿用上一版，worker 侧还有
           # 30 只现场补查兜底，不会整列空掉。
           node pipeline/gen_concept_map.mjs --days 10 || echo "::warning::概念映射刷新失败，沿用上一次发布的那份"
-          # 指数 PE 分位（弹窗里的「估值」tab）。增量：上一版的曲线已在 dist/idxpe，
-          # 这里只补最近 20 个自然日（约 14 个交易日）再合并，323 个指数约 14 分钟；
-          # 没有历史（首次 / data 分支丢了）的指数会自动退回全量。
-          # 中证官网 403 是短时限流：脚本默认单并发 + 2.2s 间隔，403 退避 6~10s 重试 3 次。
-          node pipeline/gen_idx_pe.mjs --daily --days 20 || echo "::warning::指数估值刷新失败，沿用上一版"
+          # 指数 PE 分位（弹窗里的「估值」tab）。2026-12-15 起这步在 Actions 里停用：
+          # GitHub runner 的出口 IP 被中证 WAF 整段 403（不是短时限流，每只重试 3 次
+          # 仍是 403，10 只后熔断），本地跑同一脚本 476 只 23 分钟能全补完。
+          # 估值表改由本地跑 pipeline/gen_idx_pe.mjs 后手工写 data 分支，这里不再调用
+          # ——否则每天一轮「0 成功」会把上一版完整表覆盖成残表。
+          # node pipeline/gen_idx_pe.mjs --daily --days 20 || echo "::warning::指数估值刷新失败，沿用上一版"
           python3 - <<'PY'
           import json, pathlib
           d = json.loads(pathlib.Path('dist/sec_daily.json').read_text())
