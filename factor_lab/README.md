@@ -1,6 +1,6 @@
 # 因子实验室（factor_lab）
 
-ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 16 轮。
+ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 17 轮。
 **统一总览见 `/workspace/因子研究总览.html`（精简版）**；逐轮详细报告在 `../*.html`。
 2026-12-15 做过一次清理：一次性探索脚本与中间缓存已删，保留主线代码与最终结果（见文末）。
 
@@ -14,6 +14,9 @@ ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 16 轮。
   最好的模型（ExtraTrees，仅 74 个基础 rank）净 +3.5~4.2%，仍输给单因子 `+ILLIQ20`（8.6%）。
 - **持有期与换手约束比模型重要**：月频 20 日 + top10% 把 `+ILLIQ20` 做到净 **11.70%/年**
   （t 1.88，换手 8.9×，盈亏平衡 81bp）。瓶颈已从成本转为**样本外衰减**（out t 1.3~1.9 vs in 4.5~5.5）。
+- **第 17 轮（文献调研 R17）中性化检验**：ILLIQ20 与 log 市值 Spearman −0.755；行业+市值中性化后
+  out 净 **7.31%/t 2.29**（仅行业 11.71%、仅市值 6.76%），但**五分位不单调**（仅 q5 +7.4% 显著），
+  且对口径敏感（对 log(ILLIQ) 中性化仅 0.98%/t 0.97）→ 未过事前门槛，**否决**。
 - **arXiv 100 篇**：61 个可测试信号里只有 `ARX_VR20_60_W120`（方差比多尺度差）过全部门槛
   （out 净 10.24%/年，t 4.82，maxcorr 0.317）；但因 2026 贡献约一半超额，仍按候选/watch 跟踪。
 - **当前准入：admitted 0，watch 2（PE、a028）**；另加 watch 候选 `ARX_VR20_60_W120`。
@@ -47,7 +50,8 @@ ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 16 轮。
 | 13 | arXiv 剩余 74 篇：22 新信号 | 最高 t_out 0.94，全部未过；100 篇最终 tested 16 / proxy 40 / method 35 / no_data 9 | 准入不变 |
 | 14 | 灵均 Kaggle 复盘落地（一）：ETF 指数 | 199 因子×7 变换=1369 特征；消融只有 +z 略好（t 0.36→0.86）；7 模型 out t −1.4~+0.2；融合 t −0.43 | 特征/模型/融合均无增量 |
 | 15 | 灵均复盘（二）：4,348 只 A 股 | 77 因子×7 变换=525 特征；ET 仅 rk：IC 0.0952（t_IC 5.94）、净 3.49%（平滑 4.19%）；单因子 ILLIQ20 净 8.55%、AMT20 7.69%；特征加得越多越差 | 模型打不过单因子 |
-| 16 | 持有期 × 换手约束（组合层） | 20 日持有 IC +30~50%、换手 −30~50%；+ILLIQ20 月频 top10% 净 **11.70%/t 1.88**、AMT20 8.87%、comp4 6.27%、ET 5.64% | 当前最优可执行配置 |
+| 16 | 持有期 × 换手约束（组合层） | 20 日持有 IC +30~50%、换手 −30~50%；+ILLIQ20 月频 top10% 净 **11.70%/t 1.88**、AMT20 8.87%、comp4 6.27%、ET 5.64% | 当前最优可执行配置（R17 后降级） |
+| 17 | 文献调研 R17：ILLIQ20 行业+市值中性化（`sprint_r17_neutral.py`） | 中性化后 out 净 7.31%/t 2.29、IC 0.035，但五分位 −0.6/−0.2/−3.5/−3.0/+7.4 不单调；仅行业 11.71%、仅市值 6.76%、log 口径 0.98%；与 size 相关 −0.755 | 未过门槛，否决（非纯 size beta） |
 
 ## 当前保留的"活着"的东西
 
@@ -56,7 +60,7 @@ ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 16 轮。
 | `PE`（净涨幅 ÷ 路径长度） | out t 1.98、净 4.62%/年、BE 13.4bp、maxcorr 0.403、单调 pass | watch（未过 deflated t） |
 | `a028`（Alpha101） | out t 2.81、净 4.71%/年、BE 10.9bp、maxcorr 0.465 | watch（未过 deflated t） |
 | `ARX_VR20_60_W120` | out 净 10.24%/年、t 4.82、IC 0.0209、换手 12.3×、BE 46.5bp、maxcorr 0.317、单调 0.90 | watch 候选（未入 graph） |
-| `+ILLIQ20` 月频 20 日 top10% | 净 11.70%/年、t 1.88、换手 8.9×、BE 81bp | 个股最优组合，样本外衰减待观察 |
+| `+ILLIQ20` 月频 20 日 top10% | 净 11.70%/年、t 1.88、换手 8.9×、BE 81bp；R17 中性化后 7.31%/t 2.29 但五分位不单调 | 第 17 轮未过门槛 → 否决 |
 | `MOM20 × 1[vol20 滚动分位≤0.3]` | on 期 out t 3.30；21% 时间在场，全期净 1.84%/t 3.21 | 权重开关，不是独立策略 |
 | 排除规则 | 次新 ETF 首月跑输 −0.36%（t −2.59）；个股近 20 日涨停过不碰 | 可直接用 |
 
@@ -69,7 +73,7 @@ ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 16 轮。
 | AlphaPROBE | `graph.py` → `graph/factor_graph.jsonl`（251 节点）、`retriever.py`、`admission.py`、`gate.py` `gate_robust.py` `gate_scan.py` `pe_siblings.py`、`pilot.py`、`orthogonal.py`、`fix_wf_dir.py` |
 | 第 11 轮挖掘 | `sprint_{size,pcf,mom,calendar,dividend,ml,val,vol,crowd}.py`、`sprint_ledger.csv` |
 | arXiv | `arxiv_fetch.py` `arxiv_map.py` `arxiv_map2.py` `arxiv_try.py` `arxiv_try2.py` `arxiv_diag2.py` `arxiv_vr_check.py`、`arxiv_factor_map.csv` / `arxiv_selected100.csv` / `arxiv_papers.csv` |
-| 第 14-16 轮 | `sprint_fe.py` `sprint_fe_models.py` `sprint_fe_seq.py`；`sprint_fe_stk.py` `sprint_fe_stk_models.py` `sprint_fe_stk_extra.py`；`sprint_hold_stk.py` `sprint_hold_stk_extra.py`；`build_fe_report.py` `build_fe_stk_report.py` `build_hold_report.py` |
+| 第 14-17 轮 | `sprint_fe.py` `sprint_fe_models.py` `sprint_fe_seq.py`；`sprint_fe_stk.py` `sprint_fe_stk_models.py` `sprint_fe_stk_extra.py`；`sprint_hold_stk.py` `sprint_hold_stk_extra.py`；`build_fe_report.py` `build_fe_stk_report.py` `build_hold_report.py`；`fetch_stk_meta.py`（申万行业+总市值快照 → `stock_meta.csv`）、`sprint_r17_neutral.py`（R17 中性化检验） |
 | 文献调研 | `lit_review/lit.py`（三态台账 + arXiv/S2/Crossref 检索）、`lit_review/ledger.csv`、`lit_review/rounds/<id>/`（brief + candidates） |
 | 数据 | `stocks.db`（1.1GB，4,348 只日线）、`pcf.db`、`shares.db`、`futures.db`、`wf_ex.parquet`、`state.parquet`、`orth_ex.parquet`、`alpha101_index.parquet` |
 
@@ -87,6 +91,8 @@ python3 sprint_fe.py && python3 sprint_fe_models.py && python3 sprint_fe_seq.py
 python3 sprint_fe_stk.py && python3 sprint_fe_stk_models.py && python3 sprint_fe_stk_extra.py
 # 4) 第 16 轮（持有期×换手，依赖第 15 轮产物）
 python3 sprint_hold_stk.py && python3 sprint_hold_stk_extra.py
+# 5) 第 17 轮（R17 中性化检验，独立于 15/16 的缓存，约 25s）
+python3 fetch_stk_meta.py && python3 sprint_r17_neutral.py
 ```
 
 第 14-16 轮的大型 npz/bin 缓存（`fe_cache.npz`、`stk_fe_X.bin` 等）已删，按上面顺序重跑即可再生（14 轮 57s / 15 轮约 11 分钟 / 16 轮约 1 分钟）。
