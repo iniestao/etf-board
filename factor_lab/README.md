@@ -70,6 +70,7 @@ ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 16 轮。
 | 第 11 轮挖掘 | `sprint_{size,pcf,mom,calendar,dividend,ml,val,vol,crowd}.py`、`sprint_ledger.csv` |
 | arXiv | `arxiv_fetch.py` `arxiv_map.py` `arxiv_map2.py` `arxiv_try.py` `arxiv_try2.py` `arxiv_diag2.py` `arxiv_vr_check.py`、`arxiv_factor_map.csv` / `arxiv_selected100.csv` / `arxiv_papers.csv` |
 | 第 14-16 轮 | `sprint_fe.py` `sprint_fe_models.py` `sprint_fe_seq.py`；`sprint_fe_stk.py` `sprint_fe_stk_models.py` `sprint_fe_stk_extra.py`；`sprint_hold_stk.py` `sprint_hold_stk_extra.py`；`build_fe_report.py` `build_fe_stk_report.py` `build_hold_report.py` |
+| 文献调研 | `lit_review/lit.py`（三态台账 + arXiv/S2/Crossref 检索）、`lit_review/ledger.csv`、`lit_review/rounds/<id>/`（brief + candidates） |
 | 数据 | `stocks.db`（1.1GB，4,348 只日线）、`pcf.db`、`shares.db`、`futures.db`、`wf_ex.parquet`、`state.parquet`、`orth_ex.parquet`、`alpha101_index.parquet` |
 
 ## 复跑
@@ -89,6 +90,19 @@ python3 sprint_hold_stk.py && python3 sprint_hold_stk_extra.py
 ```
 
 第 14-16 轮的大型 npz/bin 缓存（`fe_cache.npz`、`stk_fe_X.bin` 等）已删，按上面顺序重跑即可再生（14 轮 57s / 15 轮约 11 分钟 / 16 轮约 1 分钟）。
+
+## 文献调研模板（lit_review/）
+
+照 Auto-Quant 的 quant-literature 固化：每轮一个单一假设 → 多源检索（arXiv / Semantic Scholar / Crossref；中文研报手工 `add`）→ 三态台账（`题录→摘要→全文`）→ `adopt` 必须全文且每轮 ≤1 条。
+```bash
+PY="python3 factor_lab/lit_review/lit.py"
+$PY new --id R17 --hypothesis "..." --diagnosis "..." --query "amihud illiquidity"
+$PY search --round R17          # 检索词缺省读 brief.md
+$PY add --round R17 --source 研报 --title "..." --venue 国金金工 --year 2026 --url "..."
+$PY status <ref_id> --status 全文 --decision adopt --finding "..."
+$PY check --round R17 && $PY show --round R17
+```
+详细字段与调用方式见 `lit_review/README.md`；`rounds/R17_illiq_neutral/` 已按下一轮议题预建。
 
 ## 2026-12-15 清理说明
 
