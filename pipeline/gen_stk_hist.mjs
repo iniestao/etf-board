@@ -365,6 +365,15 @@ async function patchLastFromTencent(sym, bars) {
   const bj = new Date(Date.now() + 8 * 3600 * 1000);
   const today = bj.getUTCFullYear() * 10000 + (bj.getUTCMonth() + 1) * 100 + bj.getUTCDate();
   if (t[0] >= today) return bars;
+  /* 北京 05:00（冬令时收盘）之前，美东还在交易：t[0] == 北京昨天 = 美东今天
+     那根，可能是盘中快照。dropUnclosed 已经把它剔掉，这里不能再补回来
+     （2026-12-15 16:12 那轮就是这么把 T 日盘中价写进分片的）。 */
+  const hhmm = bj.getUTCHours() * 100 + bj.getUTCMinutes();
+  if (hhmm < 500) {
+    const y = new Date(bj.getTime() - 24 * 3600 * 1000);
+    const ymd = y.getUTCFullYear() * 10000 + (y.getUTCMonth() + 1) * 100 + y.getUTCDate();
+    if (t[0] === ymd) return bars;
+  }
   bars.push(t);
   return bars;
 }
@@ -493,7 +502,7 @@ function dropUnclosed(sym, bars) {
   if (FT_NEVER_CLOSED.test(sym)) closeAt = 2400;
   else if (sym.startsWith('gb_')) {
     /* 美股 K 线的日期是**美东**日期，套不进「日期 == 北京今天」那套判断。
-       北京 05:30（冬令时 05:00 收盘 + 半小时缓冲）之前，美东还停在昨天，
+       北京 05:00（冬令时收盘）之前，美东还停在昨天，
        最后一根若是「北京昨天」就是盘中快照。18:00 的 cron 本来碰不到，
        但 GitHub 的 schedule 在这个仓库能晚十几个小时，凌晨那轮正好落在
        美股盘中——12-01 那根 10:40 的指数价就是这么写进去的，同一个坑。
@@ -509,7 +518,7 @@ function dropUnclosed(sym, bars) {
     if (cut) bars = bars.slice(0, bars.length - cut);
     if (!bars.length) return bars;
     const hhmm = bj.getUTCHours() * 100 + bj.getUTCMinutes();
-    if (hhmm >= 530) return bars;
+    if (hhmm >= 500) return bars;
     const y = new Date(bj.getTime() - 24 * 3600 * 1000);
     const ymd = y.getUTCFullYear() * 10000 + (y.getUTCMonth() + 1) * 100 + y.getUTCDate();
     if (bars.length && bars[bars.length - 1][0] === ymd) {
@@ -669,10 +678,10 @@ async function main() {
     list = raw.split(',').filter(Boolean).map((s) => ({ s: s.trim(), n: s.trim() }));
   } else if (ARGV.includes('--market')) {
     /* 只抓一个市场。存在的理由：美股收盘是北京 05:00（冬令时）/ 04:00（夏令时），
-       白天 18:00 那轮永远抓不到当天，所以另开一条 06:40 的流水线只跑美股
+       白天 18:00 那轮永远抓不到当天，所以另开一条 05:00 的流水线只跑美股
        （见 .github/workflows/update-us.yml）。排序仍按 state 里的 pdate
        从旧到新：东财对美股有每轮约 460 只的配额，欠账最久的先抓。
-       eu 单独一档：欧洲收盘是北京 00:30，也在 06:40 这批里跑，但走 186/185，
+       eu 单独一档：欧洲收盘是北京 00:30，也在 05:00 这批里跑，但走 186/185，
        不能和美股混在一个 secid 空间里抓。 */
     const m = (ARGV[ARGV.indexOf('--market') + 1] || '').toLowerCase();
     if (!['a', 'hk', 'us', 'eu'].includes(m)) throw new Error('--market 只支持 a / hk / us / eu');
@@ -719,7 +728,7 @@ async function main() {
       ...stale(u.a || []),
     ];
   }
-  /* 美股只归 06:40 的 update-us。这条线在北京 18:00 跑（美东 05:00 盘前），
+  /* 美股只归 05:00 的 update-us。这条线在北京 18:00 跑（美东 05:00 盘前），
      而 GitHub 的 schedule 经常延迟几个小时——2026-12-04 那轮延迟 8h27m，
      实际跑到美东 14:47 盘中，把辉瑞 28.77 的盘中价写进了当日分片；次日
      收盘价 28.86 对不上（差 0.31% > SHIFT_TOL），直接触发 516 只整段替换、
