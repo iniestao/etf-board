@@ -3,8 +3,8 @@
 来源：国金证券 Auto-Quant 的 `quant-literature` 一节（《量化研究员Skills与策略自主迭代Agent》1.3 / 1.5）。
 核心：**文献只提供「待检验的候选假设」，去留由训练期数据决定**；检验段不参与选模。
 
-> 已装成 Skill：`~/.codebuddy/skills/lit-review/SKILL.md`（本目录 `SKILL.md` 是同一份，随仓库版本化）。
-> 以后直接说「开一轮文献调研：假设=……，检索词=……」即可自动触发，不用记命令。
+> Skill 入口：`~/.codebuddy/skills/lit-review/SKILL.md`（只有 frontmatter + 指针）。
+> **本文件是唯一正文**：改流程/字段/触发词只改这里并提交，不要往 skill 里抄一份。
 
 ## 规则（写死在 `check` 里）
 
@@ -12,6 +12,18 @@
 2. 一轮只有**一个核心假设**，`adopt` 最多 1 条；`adopt` 必须 `全文`；`reject` 必须写 `reject_reason`。
 3. 逐条记方法与口径：`method` / `metric_def` / `sample_period` / `market` / `finding` / `reproducible`。
 4. 拿不到全文（或限流）也保留题录，不丢：arXiv + Semantic Scholar + Crossref 逐级兜底。
+
+## 工作流（Agent 照此执行）
+
+1. **开轮**：`new --id Rxx --hypothesis "<单一可检验假设>" --diagnosis "<训练期诊断>" --query "<2-4 个英文检索词>" [--threshold "<事前门槛>"]`；已有 brief 先 Read 再 Edit，不要重复 `new`。
+2. **检索**：`search --round Rxx --max 8`（缺省三源；检索词缺省读 brief.md）。结果写 `rounds/Rxx/candidates.csv`（带摘要），新条目在台账里记为 `题录`，按 ref_id / 规范化标题去重。
+3. **读候选**：Read `candidates.csv` 的摘要，要全文再抓 PDF；逐条 `status <ref_id> --status 摘要|全文 ...`。**没读内容不许标「全文」/ adopt**，摘要说不清就停在「摘要」。
+4. **决定**：每轮最多 1 条 `adopt`（必须全文）；其余 `reject --reason "..."` 或 `watch`。
+5. **校验**：`check --round Rxx` 不通过必须修正，然后 `show --round Rxx`。
+6. **汇报**：候选表（ref_id / 年 / 来源 / 状态 / 决定 / 标题）+ 建议精读的 2-3 篇 + 下一步，不要只报「找到 N 篇」。
+7. **中文研报无公开接口**：`add --round Rxx --source 研报 --title "..." --venue "..." --year ... --url "..."`。
+
+红线：不手改 `ledger.csv` 列顺序、不跳过 CLI 手写；不用检验段结果反过来参与本轮选模或改假设。
 
 ## 两种调用方式
 
