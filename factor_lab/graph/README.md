@@ -2,6 +2,9 @@
 
 > 2026-12-14。来源：`/workspace/AlphaPROBE_论文研读与因子研究借鉴.md`（arXiv:2602.11917）。
 > 全部离线、不接 LLM，可用现有 ETF 面板（`data/etf.db`）直接重跑。
+>
+> **可视化**：直接打开 `graph/factor_graph.html`（离线单文件，`build_graph_html.py` 从 jsonl 生成）：
+> 可搜索/缩放/点节点看指标，默认高亮 watch/probation/pool。
 
 ## 跑的顺序
 
