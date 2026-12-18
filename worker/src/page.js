@@ -1935,7 +1935,6 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
 <div class="cards">
   <div class="card"><div class="k">全市场 ETF</div><div class="v" id="cTotal">-</div><div class="s" id="cUni">-</div></div>
   <div class="card"><div class="k">涨 / 跌</div><div class="v" id="cUD">-</div><div class="s" id="cUDs">-</div></div>
-  <div class="card"><div class="k">全市场成交额</div><div class="v" id="cAmt">-</div><div class="s">合计</div></div>
   <div class="card"><div class="k">A 股成交额</div><div class="v" id="cAamt">-</div><div class="s" id="cAamts">沪深全 A</div></div>
 </div>
 
@@ -5303,7 +5302,6 @@ function renderCards(){
     document.getElementById('cUD').innerHTML =
       '<span class="up">'+STATS.up+'</span> / <span class="down">'+STATS.down+'</span>';
     document.getElementById('cUDs').textContent = '平 ' + STATS.flat;
-    document.getElementById('cAmt').textContent = famt(STATS.amt);
   }
   // 分类标签上的数量
   ['all','broad','cross','industry','bond','money','commodity'].forEach(function(k){

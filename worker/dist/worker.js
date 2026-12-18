@@ -2019,7 +2019,6 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
 <div class="cards">
   <div class="card"><div class="k">全市场 ETF</div><div class="v" id="cTotal">-</div><div class="s" id="cUni">-</div></div>
   <div class="card"><div class="k">涨 / 跌</div><div class="v" id="cUD">-</div><div class="s" id="cUDs">-</div></div>
-  <div class="card"><div class="k">全市场成交额</div><div class="v" id="cAmt">-</div><div class="s">合计</div></div>
   <div class="card"><div class="k">A 股成交额</div><div class="v" id="cAamt">-</div><div class="s" id="cAamts">沪深全 A</div></div>
 </div>
 
@@ -5387,7 +5386,6 @@ function renderCards(){
     document.getElementById('cUD').innerHTML =
       '<span class="up">'+STATS.up+'</span> / <span class="down">'+STATS.down+'</span>';
     document.getElementById('cUDs').textContent = '平 ' + STATS.flat;
-    document.getElementById('cAmt').textContent = famt(STATS.amt);
   }
   // 分类标签上的数量
   ['all','broad','cross','industry','bond','money','commodity'].forEach(function(k){
@@ -18953,7 +18951,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-12-18T08:48:42Z fa9bba46-dirty';
+const INLINE_BUILD = '2026-12-18T09:30:58Z 1eef5ada-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;
