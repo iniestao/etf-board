@@ -1936,7 +1936,7 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
   <div class="card"><div class="k">全市场 ETF</div><div class="v" id="cTotal">-</div><div class="s" id="cUni">-</div></div>
   <div class="card"><div class="k">涨 / 跌</div><div class="v" id="cUD">-</div><div class="s" id="cUDs">-</div></div>
   <div class="card"><div class="k">全市场成交额</div><div class="v" id="cAmt">-</div><div class="s">合计</div></div>
-  <div class="card"><div class="k">今日诊断信号</div><div class="v" id="cSig">-</div><div class="s" id="cSigs">按位置 × 量能给标签</div></div>
+  <div class="card"><div class="k">A 股成交额</div><div class="v" id="cAamt">-</div><div class="s" id="cAamts">沪深全 A</div></div>
 </div>
 
 
@@ -2341,7 +2341,7 @@ var g = 'all', limit = 100, kw = '';
    上次点了「按最低价升序」第二天打开还是那个顺序，反而要手动改回来。 */
 var SORT = { k: 'amt', d: -1 };
 var DATA_SRC = '', DATA_TS = 0;
-var lastP = {}, timerSlow = null, timerFast = null, timerSpd = null, timerT3 = null, retryTimer = null;
+var lastP = {}, timerSlow = null, timerFast = null, timerSpd = null, timerT3 = null, timerMkt = null, retryTimer = null;
 var timerFut = null;
 
 /* ---------- 分类（浏览器端，带缓存；Worker 端做会吃掉 10ms CPU 预算） ---------- */
@@ -2483,6 +2483,13 @@ function fp(v){ return (v==null||!isFinite(v))?'-':Number(v).toFixed(3); }
 function fpc(v){ if(v==null||!isFinite(v)) return '-'; return (v>0?'+':'')+Number(v).toFixed(2)+'%'; }
 function famt(v){ if(!v||!isFinite(v)) return '-'; if(v>=1e8) return (v/1e8).toFixed(2)+' 亿';
   if(v>=1e4) return (v/1e4).toFixed(0)+' 万'; return String(Math.round(v)); }
+/* 全 A 成交额在接口里是「亿元整数」（mkt.hist.a 和 /api/mkt 的 amt 同口径）。
+   famt 是元口径，直接套会把 2 万亿写成 20000.00 亿，所以单独写一个。 */
+function fyamt(v){
+  if (!(v > 0) || !isFinite(v)) return '-';
+  if (v >= 10000) return (v / 10000).toFixed(2) + ' 万亿';
+  return Math.round(v).toLocaleString('en-US') + ' 亿';
+}
 function cc(v){ return v>0?'up':(v<0?'down':'flat'); }
 /* 因子公式里有 < > 这类符号，直接塞进 innerHTML 会被当成标签咬掉半截 */
 function esc(s){
@@ -2805,7 +2812,7 @@ function loadSecBase(){
    注意它不再是「盘中实时」：集中度要逐只个股按行业加总，Worker 端翻不完 56 页
    个股列表，所以由管线在收盘后算一次，接口只读结果。盘中看到的是昨晚那根，
    卡片上的日期标签会如实写成「11-12 收盘」。 */
-var MKT_REQ = false, MKT_RETRY = null;
+var MKT_REQ = false, MKT_RETRY = null, MKT_AT = 0;
 
 /* 情绪卡：与四象限同频（30 秒），但两者互不依赖——/api/senti 挂了不该让
    集中度卡片跟着停，所以是各自加载、各自 replaceChild。 */
@@ -3704,9 +3711,44 @@ function repaintQuad(){
   if (nw && nw.className && nw.className.indexOf('scq') >= 0) el.parentNode.replaceChild(nw, el);
 }
 
+/* 统计卡「A 股成交额」。
+   数据：/api/mkt 的 amt（沪深全 A 个股成交额，亿元整数）与 hist.a 同口径。
+   盘中 live 模式的 hist 已切掉今天，「昨」就是 hist.a 最后一条；
+   收盘静态模式下 hist 最后一天就是今天，要退一格。按日期比而不是按下标硬退，
+   是因为接口失败/节假日时最后一条不一定正好是昨天。 */
+function paintAamt(){
+  var el = document.getElementById('cAamt');
+  if (!el) return;
+  var nw = MKT_NOW || {}, H = MKT_HIST || {};
+  var amt = nw.amt, day = nw.d, a = H.a, d = H.d;
+  if (!(amt > 0) && a && a.length){            // 接口还没回：先用内联基线兜底
+    amt = a[a.length - 1]; day = d && d[d.length - 1];
+  }
+  var sEl = document.getElementById('cAamts');
+  if (!(amt > 0)){
+    el.className = 'v'; el.textContent = '-';
+    if (sEl) sEl.textContent = '沪深全 A';
+    return;
+  }
+  var y = 0, i = (a && a.length) ? a.length - 1 : -1;
+  if (i >= 0 && d && day && d[i] >= day) i--;
+  if (i >= 0 && a[i] > 0) y = a[i];
+  el.textContent = fyamt(amt);
+  if (!y){
+    el.className = 'v';
+    if (sEl) sEl.textContent = '沪深全 A · 昨 -';
+    return;
+  }
+  var pct = (amt / y - 1) * 100, cls = cc(pct);
+  el.className = 'v ' + cls;
+  if (sEl) sEl.innerHTML = '昨 ' + fyamt(y) + ' · <span class="' + cls + '">' + fpc(pct) + '</span>';
+}
+
 function loadMktSnap(){
   if (MKT_REQ) return;
-  MKT_REQ = true;
+  /* 30 秒的成交额轮询和 60 秒的 loadFull 都会调到这里，错开 15 秒免得同一分钟打两发 */
+  if (MKT_AT && Date.now() - MKT_AT < 15000) return;
+  MKT_REQ = true; MKT_AT = Date.now();
   return fetch('/api/mkt').then(function(r){ return r.json(); }).then(function(j){
     MKT_REQ = false;                    // 每轮都重新拉：盘中这个数是会动的
     if (!(j && j.ok && j.c > 0 && j.n >= 100)) throw new Error('empty');
@@ -3715,11 +3757,13 @@ function loadMktSnap(){
     // 不覆盖的话，一个月不发布散点云就停在原地，而「今天」每天往里走。
     if (j.hist && j.hist.d && j.hist.d.length >= 60) MKT_HIST = j.hist;
     repaintQuad();
+    paintAamt();
     return MKT_NOW;
   }).catch(function(){
     // 失败时卡片显示的是基线最后一天（日期标签会写明是哪天），不会有错数。
     // 但用户多半是刚打开页面，20 秒后再试一次比让他手动刷新强。
     MKT_REQ = false;
+    paintAamt();
     if (!MKT_RETRY){
       MKT_RETRY = setTimeout(function(){ MKT_RETRY = null; loadMktSnap(); }, 20000);
     }
@@ -5573,17 +5617,6 @@ function renderEvents(){
   var ev = buildEvents();
   if (nEl) nEl.textContent = ev.length ? (ev.length + ' 只有动作') : '无';
   stampN('evtN', DATA_TS, 'daily');
-  var elSig = document.getElementById('cSig'), elSigs = document.getElementById('cSigs');
-  if (elSig){
-    elSig.innerHTML = ev.length + '<small>只</small>';
-    var tags = {};
-    for (var t = 0; t < ev.length; t++){
-      for (var u = 0; u < ev[t].tags.length; u++) tags[ev[t].tags[u]] = 1;
-    }
-    var ks = [];
-    for (var kk in tags) ks.push(kk);
-    elSigs.textContent = ks.length ? ('今日：' + ks.slice(0, 3).join(' · ')) : '自选里没有值得动手的变化';
-  }
   if (!ev.length){
     box.innerHTML = '<div class="eempty">自选里今天没有值得动手的变化。<br>'
       + '<span>' + done + ' 只都在原来位置附近震荡，量能没有突变，也没贴到新高低。</span></div>';
@@ -10870,9 +10903,16 @@ function loadTXQuotes(){
 function schedule(){
   clearInterval(timerSlow); clearInterval(timerFast); clearInterval(timerSpd);
   clearInterval(timerT3);
+  clearInterval(timerMkt);
   var open = isOpen();
   // 全市场：交易时段 60 秒，非交易 300 秒（保护新浪上游，避免被风控）
   timerSlow = setInterval(loadFull, open ? 60000 : 300000);
+  /* A 股成交额：盘中 30 秒一轮（/api/mkt 盘中也是 30 秒桶）。
+     与 60 秒的 loadFull 撞上时由 loadMktSnap 里的 15 秒防抖挡掉；后台标签页不刷。 */
+  timerMkt = setInterval(function(){
+    if (!isOpen() || document.visibilityState === 'hidden') return;
+    loadMktSnap();
+  }, 30000);
   // 自选高频：浏览器直连腾讯，不经过 Worker，5 秒一次也不消耗任何配额
   timerFast = setInterval(loadTXQuotes, open ? 5000 : 30000);
   /* 涨速榜 30 秒一轮，和 /api/min 的 30 秒分桶对齐——再密也只是反复命中
@@ -12906,6 +12946,7 @@ if (HELP_MODE){
   loadShares();          // 与全量行情并行：它是独立接口，别等 loadFull 回来
   // 全 A 快照和全量行情并行：它只要 0.5 秒，等 loadFull 的三四秒跑完再发，
   // 首屏那张卡片就已经用基线最后一天画完了（会显示「11-06」而不是「今天」）
+  paintAamt();                  // 先用内联基线的最后一天顶上，接口回来再换实时值
   loadMktSnap();
   loadSenti();                  // 与上面并行：两张卡片各走各的接口，互不等待
   futInit();                    // 期指这块不依赖全市场行情，先发出去
