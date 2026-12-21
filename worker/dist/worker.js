@@ -311,24 +311,17 @@ display:inline-block;text-decoration:none;background:var(--bg3);border:1px solid
 .secnav a:hover{color:var(--txt)}
 .secnav a.on{background:var(--bg2);color:var(--txt);border:1px solid var(--line);padding:3px 13px;font-weight:600}
 .sec[id],.oncard[id]{scroll-margin-top:var(--navH,42px)}
-/* 四张卡原来写死 186px、flex 排,在 1280 容器里只占 780px,右边空出
-   五百多像素——像四张小纸片贴在左边。改成栅格铺满,并且把卡内改成
-   「标签在左、数字在右」的横向排布：铺满后宽度变大，竖排会让数字孤零零
-   坐在左上角，横排则让每个格子左右都有依着。 */
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(178px,1fr));
-  gap:11px;margin-bottom:14px}
-.cards .card{width:auto;display:grid;align-items:center;
-  grid-template-columns:1fr auto;grid-template-areas:"k v" "s v";padding:11px 15px}
-.cards .card .k{grid-area:k;margin-bottom:3px;white-space:nowrap}
-.cards .card .v{grid-area:v;text-align:right;letter-spacing:-.6px}
-.cards .card .s{grid-area:s;margin-top:0;text-align:left}
-@media(max-width:560px){
-  .cards{grid-template-columns:1fr 1fr;gap:8px}
-  .cards .card{padding:9px 11px}
-  .cards .card .v{font-size:var(--fs-lg)}
-}
+/* 板块地图头部的「全 A 成交额」（原「今日概况」统计卡 2026-12-21 删掉后挪来）：
+   主数字放大加粗当量能主指标，标签与「较昨同刻」用小字，红涨绿跌由 .up/.down 给。 */
+.smhead .aamt{display:inline-flex;align-items:baseline;gap:7px;flex-wrap:wrap}
+.smhead .aamt .ak{font-size:var(--fs-xs);color:var(--txt2)}
+.smhead .aamt .av{font-size:18px;font-weight:700;letter-spacing:-.4px;line-height:1.1;
+  font-variant-numeric:tabular-nums;color:var(--txt)}
+.smhead .aamt .av.up{color:var(--up)}
+.smhead .aamt .av.down{color:var(--down)}
+.smhead .aamt .as{font-size:var(--fs-xs);color:var(--txt2)}
 /* 隔夜映射卡：美股收盘 + 外盘期货按「赛道」折算到 A 股 ETF。
-   盘前打开页面第一眼要看的东西，所以放在统计卡上面。
+   盘前打开页面第一眼要看的东西，所以放在页面最上面。
    涨红跌绿是 A 股习惯，美股数据进来也按这个上色——
    页面要迁就读者的眼睛，不是迁就数据源的习惯。 */
 /* 头/体两段：卡片的 padding 拆成"头自己撑满 + 体留白"。
@@ -660,7 +653,7 @@ user-select:none;transition:background .15s,border-color .15s,color .15s}
 .onhd .stm{margin-left:auto;font-size:var(--fs-xs)}
 .onhd .ofold{margin-left:0}
 /* 有「重算 / 刷新 / 导入导出」的卡：auto 归按钮，按钮吃光空白后槽紧跟在它右边，
-   这样十二个区块的槽都停在同一条竖线上。没有按钮的卡（今日概况、今日变化、
+   这样十二个区块的槽都停在同一条竖线上。没有按钮的卡（今日变化、
    全市场清单）仍是槽自己吃 auto。
    用 :has 而不是给按钮一律加 margin-left:auto——后者会让无按钮的卡把槽留在左边。
    不支持 :has 的浏览器回落到「槽在按钮左侧」，只是右边缘差几十像素，不影响读。 */
@@ -2010,18 +2003,10 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
 <div class="sec" id="secSec">
   <div class="sechd"><b>板块地图</b><span class="n" id="secN">-</span>
     <span class="sync" id="btnSec" title="丢掉缓存，按最新快照重算">重算</span></div>
-  <div class="smhead" id="secHead"><span>读取中…</span></div>
+  <div class="smhead" id="secHead"></div>
   <div class="secmeta" id="secMeta"></div>
   <div id="secBody"><div class="empty">正在读取行情…</div></div>
 </div>
-
-<div class="sechd"><b>今日概况</b><span class="n" id="cardsN"></span></div>
-<div class="cards">
-  <div class="card"><div class="k">全市场 ETF</div><div class="v" id="cTotal">-</div><div class="s" id="cUni">-</div></div>
-  <div class="card"><div class="k">涨 / 跌</div><div class="v" id="cUD">-</div><div class="s" id="cUDs">-</div></div>
-  <div class="card"><div class="k">A 股成交额</div><div class="v" id="cAamt">-</div><div class="s" id="cAamts">沪深全 A</div></div>
-</div>
-
 
 <div class="sec" id="watchSec">
   <div id="staleBar" class="stalebar" style="display:none"></div>
@@ -3794,13 +3779,14 @@ function repaintQuad(){
   if (nw && nw.className && nw.className.indexOf('scq') >= 0) el.parentNode.replaceChild(nw, el);
 }
 
-/* 统计卡「A 股成交额」。
+/* 板块地图头部的「全 A 成交额」（原「今日概况」统计卡，2026-12-21 挪到这儿）。
    数据：/api/mkt 的 amt（沪深全 A 个股成交额，亿元整数）与 hist.a 同口径。
    - 盘中（live/snap）：只能和「昨日同刻」比（接口附带的 intra：昨日分时累计）。
      10:30 的 6,000 亿和昨日全天 1.35 万亿算出来的 -55% 是时间没走完，不能上卡片；
      昨日同刻没拿到（管线未生成/读不到）时只显示昨全天当尺子，不算百分比。
    - 收盘静态模式（close）：hist 最后一天就是今天，昨 = 退一格，日环比是收盘对收盘。
-   对比用日期比较而不是下标硬退：接口失败/节假日时最后一条不一定正好是昨天。 */
+   对比用日期比较而不是下标硬退：接口失败/节假日时最后一条不一定正好是昨天。
+   头部每次 renderSectors 重建后会再调一次本函数，所以 DOM 节点每次重新查。 */
 function paintAamt(){
   var el = document.getElementById('cAamt');
   if (!el) return;
@@ -3811,7 +3797,7 @@ function paintAamt(){
   }
   var sEl = document.getElementById('cAamts');
   if (!(amt > 0)){
-    el.className = 'v'; el.textContent = '-';
+    el.className = 'av'; el.textContent = '-';
     if (sEl) sEl.textContent = '沪深全 A';
     return;
   }
@@ -3828,7 +3814,7 @@ function paintAamt(){
     if (yi >= 0 && intr.a[yi] > 0){
       var ya = intr.a[yi], yp = (amt / ya - 1) * 100, yc = cc(yp);
       el.textContent = fyamt(amt);
-      el.className = 'v ' + yc;
+      el.className = 'av ' + yc;
       /* 15:00 之后（settle 段）今日已收盘，昨日最后一档就是昨全天：文案回到「昨」 */
       var pre = hhmm > 1500 ? '昨 ' : '较昨同刻 ';
       if (sEl) sEl.innerHTML = pre + fyamt(ya) + ' · <span class="' + yc + '">' + fpc(yp) + '</span>';
@@ -3840,18 +3826,18 @@ function paintAamt(){
   if (i >= 0 && a[i] > 0) y = a[i];
   el.textContent = fyamt(amt);
   if (!y){
-    el.className = 'v';
+    el.className = 'av';
     if (sEl) sEl.textContent = '沪深全 A · 昨 -';
     return;
   }
   if (isLive){
     /* 盘中拿不到昨日同刻：不给百分比，只给昨全天当尺子 */
-    el.className = 'v';
+    el.className = 'av';
     if (sEl) sEl.textContent = '昨 ' + fyamt(y) + ' · 沪深全 A';
     return;
   }
   var pct = (amt / y - 1) * 100, cls = cc(pct);
-  el.className = 'v ' + cls;
+  el.className = 'av ' + cls;
   if (sEl) sEl.innerHTML = '昨 ' + fyamt(y) + ' · <span class="' + cls + '">' + fpc(pct) + '</span>';
 }
 
@@ -4805,6 +4791,15 @@ function bindTrendTip(){
   window.addEventListener('scroll', off, { passive: true });
 }
 
+/* 板块地图头部只放「全 A 成交额」（原「今日概况」区块删掉后挪来，2026-12-21）。
+   renderSectors 每次重绘都会重建整个 secHead，所以这里只生成骨架，
+   赋完 innerHTML 紧跟 paintAamt() 把当前值填回去（paintAamt 每次现查节点）。 */
+function secHeadAmtHtml(){
+  return '<span class="aamt"><span class="ak">全 A 成交额</span>'
+    + '<b id="cAamt" class="av">-</b>'
+    + '<span class="as" id="cAamts">沪深全 A</span></span>';
+}
+
 function renderSectors(){
   SEC_GROUPS_OUT = buildGroups();
   SECS = [];
@@ -4821,7 +4816,8 @@ function renderSectors(){
   smTipHide();          // 重绘会把光标下那个格子换掉，浮层不主动散就成了孤儿
   if (!SECS.length){
     body.innerHTML = '<div class="empty">暂无行业主题数据（非交易时段或行情源未就绪）</div>';
-    hd.innerHTML = '<span>—</span>';
+    hd.innerHTML = secHeadAmtHtml();
+    paintAamt();
     return;
   }
   var curAmt = {};
@@ -4839,18 +4835,11 @@ function renderSectors(){
   var sdel = secShareDelta(curAmt);
   SEC_SDEL = sdel;      // 悬浮读数要用（占比较上一日的变化），格子里的箭头只是摘要
 
-  // 顶部只放三组总量。不做跨组「最强/最弱」——港股和 A 股的涨跌幅不可比，
-  // 混排出来的第一名没有交易含义。组内对比放在各自组头。
-  var hh = '';
-  for (var hi=0;hi<SEC_GROUPS_OUT.length;hi++){
-    var GH = SEC_GROUPS_OUT[hi];
-    var hu = GH.code === 'x' ? ' 个地区' : ' 个板块';
-    var hn = GH.nth
-      ? (GH.n - GH.nth) + (GH.code === 'x' ? ' 地区 · ' : ' 行业 · ') + GH.nth + ' 主题'
-      : GH.n + hu;
-    hh += '<span>' + GH.g + ' <b>' + fmtAmt(GH.amt) + '</b> · ' + hn + '</span>';
-  }
-  hd.innerHTML = hh;
+  /* 原头部的三组总量（A 股/港股/跨境——地图内 ETF 成交额、板块/主题数）2026-12-21 删了：
+     每个分组标题里已经写着各自的「行业·主题·成交额」，头部再列一遍只是重复，
+     而全 A 成交额（个股口径、大盘量能）比它们更值得占这一行。 */
+  hd.innerHTML = secHeadAmtHtml();
+  paintAamt();
 
   // 这一行只回答「地图漏了什么」。被「229 个单只指数整组丢掉」坑过一次，
   // 覆盖率得写在明面上：多少格、多少个指数、多少只有报价、多少只进不来。
@@ -5388,18 +5377,12 @@ function rowHtml(x, withDel){
     + '<td class="ctr">'+act+'</td>';
 }
 
-function renderCards(){
+/* 原先这里写「今日概况」三张统计卡（全市场 ETF / 涨·跌 / A 股成交额）。
+   2026-12-21 整块删掉：只数和涨跌家数用处不大，成交额挪进了板块地图头部。
+   这个函数只剩筛选标签上的计数要更新，所以顺手改了名。 */
+function renderCounts(){
   var gc = groupCounts();
   var dc = dedupCount();
-  document.getElementById('cTotal').textContent = DATA.length || '-';
-  /* 「合并 N 组重复」按**当前快照里真有两只以上**的指数算。
-     以前用 Object.keys(IX_N).length，那是全部 480 个指数（含只有一只的），
-     于是常驻显示「合并 480 组重复」，跟「去重后 412 只」放在一起根本对不上。 */
-  var grp = 0;
-  for (var gk in LIVE_N) if (LIVE_N[gk] > 1) grp++;
-  document.getElementById('cUni').textContent = (DATA.length && DEDUP && dc < DATA.length)
-    ? ('去重后 ' + dc + ' 只 · 合并 ' + grp + ' 组重复')
-    : (DATA.length ? ('宽基'+gc.broad+' 跨境'+gc.cross+' 行业'+gc.industry) : '-');
   var nd = document.getElementById('n-dedup');
   if (nd) nd.textContent = (DATA.length && DEDUP) ? (' ' + dc) : '';
   /* 国家队 chip 上的数字是「名单里有行情的只数」，不是名单总数。名单是半年前的
@@ -5410,17 +5393,11 @@ function renderCards(){
     for (var si = 0; si < DATA.length; si++) if (STATE_SET[DATA[si].c]) sc++;
     ns.textContent = DATA.length ? (' ' + sc) : '';
   }
-  if (STATS){
-    document.getElementById('cUD').innerHTML =
-      '<span class="up">'+STATS.up+'</span> / <span class="down">'+STATS.down+'</span>';
-    document.getElementById('cUDs').textContent = '平 ' + STATS.flat;
-  }
   // 分类标签上的数量
   ['all','broad','cross','industry','bond','money','commodity'].forEach(function(k){
     var el = document.getElementById('n-'+k);
     if (el) el.textContent = gc[k] || '';
   });
-  stampN('cardsN', DATA_TS, 'snap');
 }
 
 /* ================= 自选「主要贡献」 =================
@@ -9739,7 +9716,7 @@ function loadFull(){
     var hasPm = items.some(function(x){ return x.pm != null; });
     void hasPm;
 
-    renderCards(); renderList(); renderWatch(); renderSectors();
+    renderCounts(); renderList(); renderWatch(); renderSectors();
     // 这几块共用同一份快照，「截至」一致；各模块自己也可能再打一次（重算按钮），幂等
     stampN('secN', DATA_TS, 'snap');
     stampN('listN', DATA_TS, 'snap');
@@ -12028,7 +12005,7 @@ document.getElementById('limitSel').onchange = function(){ limit = parseInt(this
     IXF = null;
     syncDedupTag();
     try{ localStorage.setItem('etf_dedup', DEDUP ? '1' : '0'); }catch(e){}
-    renderCards(); renderList();
+    renderCounts(); renderList();
     toast(DEDUP ? '已按同指数去重，每组只留成交额最大的一只' : '已显示全部 ETF');
   };
 })();
@@ -13075,14 +13052,16 @@ if (HELP_MODE){
 } else {
   pullWatch();
   loadShares();          // 与全量行情并行：它是独立接口，别等 loadFull 回来
-  // 全 A 快照和全量行情并行：它只要 0.5 秒，等 loadFull 的三四秒跑完再发，
-  // 首屏那张卡片就已经用基线最后一天画完了（会显示「11-06」而不是「今天」）
+  // 全 A 快照和全量行情并行：它只要 0.5 秒。先把板块地图头部骨架搭上，
+  // 内联基线最后一天的成交额立刻能画出来，接口回来再换成实时值。
+  var _sh0 = document.getElementById('secHead');
+  if (_sh0) _sh0.innerHTML = secHeadAmtHtml();
   paintAamt();                  // 先用内联基线的最后一天顶上，接口回来再换实时值
   loadMktSnap();
   loadSenti();                  // 与上面并行：两张卡片各走各的接口，互不等待
   futInit();                    // 期指这块不依赖全市场行情，先发出去
   loadFull().then(function(){
-    renderCards();
+    renderCounts();
     diagInit();
     loadTXQuotes();
     schedule();
@@ -19032,7 +19011,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-12-21T02:28:45Z af5e771c-dirty';
+const INLINE_BUILD = '2026-12-21T03:15:43Z 9643f55d-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;
