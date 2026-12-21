@@ -2659,8 +2659,8 @@ function aggLive(rows) {
    内存：5223 × 12 属性 ≈ 1 MB/isolate，远低于 128 MB 上限。
    ?t=raw / ?t=sentiraw 刻意不走 memo——诊断要看到真实的上游耗时。 */
 let _aAllAt = 0, _aAllVal = null, _aAllWait = null;
-async function aAllMemo() {
-  if (_aAllVal && Date.now() - _aAllAt < 30000) return _aAllVal;
+async function aAllMemo(force) {
+  if (!force && _aAllVal && Date.now() - _aAllAt < 30000) return _aAllVal;
   if (_aAllWait) return _aAllWait;
   const p = fetchAAll()
     .then((v) => { _aAllVal = v; _aAllAt = Date.now(); return v; })
@@ -2991,9 +2991,12 @@ async function serveInd(q, ctx) {
 let _mktLiveAt = 0;
 let _mktLiveSig = '';
 
-async function serveMkt(env, ctx) {
+async function serveMkt(env, ctx, url) {
   const clock = mktClock();
   const base = await mktBase(env);
+  /* fresh=1：绕过内部 Cache API 与 30 秒 isolate memo，强制打一次上游。
+     只给页面「重算」用——手动点击频率低，点完立刻能看到最新成交额。 */
+  const fresh = !!(url && url.searchParams.get('fresh'));
 
   // 静态已经是最新（管线跑完之后），不必再打上游
   const baseDay = base && base.d.length ? base.d[base.d.length - 1] : '';
@@ -3005,7 +3008,7 @@ async function serveMkt(env, ctx) {
   // 日期进键：跨日不会读到昨天那份
   const key = new Request('https://etf-board.internal/mkt/live/v3/' + clock.day, { method: 'GET' });
   const failKey = new Request('https://etf-board.internal/mkt/fail/v3/' + clock.day, { method: 'GET' });
-  if (cache) {
+  if (cache && !fresh) {
     try {
       const hit = await cache.match(key);
       if (hit) return hit;
@@ -3026,7 +3029,7 @@ async function serveMkt(env, ctx) {
   let live = null, err = '';
   try {
     // 走 isolate 级 memo：/api/senti 与它共用这 5223 行，不共用就是 16 个子请求
-    const got = await aAllMemo();
+    const got = await aAllMemo(fresh);
     const agg = aggLive(got.rows);
     if (!agg) err = '无有效成交';
     else if (agg.day !== clock.day) err = '数据归属 ' + agg.day + '，不是今天（休市？）';
@@ -7743,7 +7746,7 @@ export default {
 
     if (p === '/api/mkt') {
       // 全 A 个股口径的集中度 / 宽度：盘中现算，收盘后读回算好的日档
-      return serveMkt(env, ctx);
+      return serveMkt(env, ctx, url);
     }
 
     if (p === '/api/senti') {

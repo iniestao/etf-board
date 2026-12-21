@@ -236,6 +236,7 @@ display:inline-block;text-decoration:none;background:var(--bg3);border:1px solid
 .smhead .aamt .av.up{color:var(--up)}
 .smhead .aamt .av.down{color:var(--down)}
 .smhead .aamt .as{font-size:var(--fs-xs);color:var(--txt2)}
+.smhead .aamt .at{font-size:var(--fs-2xs);color:var(--txt3);white-space:nowrap}
 /* 隔夜映射卡：美股收盘 + 外盘期货按「赛道」折算到 A 股 ETF。
    盘前打开页面第一眼要看的东西，所以放在页面最上面。
    涨红跌绿是 A 股习惯，美股数据进来也按这个上色——
@@ -3710,6 +3711,18 @@ function paintAamt(){
     amt = a[a.length - 1]; day = d && d[d.length - 1];
   }
   var sEl = document.getElementById('cAamts');
+  /* 时刻：盘中/快照模式是 /api/mkt 的 snapAt（请求那刻的 HH:MM），跨日补上日期；
+     收盘/内联基线只有交易日，写「MM-DD 收盘」。不标出来就看不出是几点的量。 */
+  var tEl = document.getElementById('cAamtT');
+  if (tEl){
+    var at = nw.snapAt || '';
+    var tt = '';
+    if (amt > 0){
+      if (at) tt = '截至 ' + (day && day !== bjToday() ? day.slice(5) + ' ' : '') + at;
+      else if (day) tt = day.slice(5) + ' 收盘';
+    }
+    tEl.textContent = tt;
+  }
   if (!(amt > 0)){
     el.className = 'av'; el.textContent = '-';
     if (sEl) sEl.textContent = '沪深全 A';
@@ -3755,12 +3768,14 @@ function paintAamt(){
   if (sEl) sEl.innerHTML = '昨 ' + fyamt(y) + ' · <span class="' + cls + '">' + fpc(pct) + '</span>';
 }
 
-function loadMktSnap(){
+function loadMktSnap(force){
   if (MKT_REQ) return;
-  /* 30 秒的成交额轮询和 60 秒的 loadFull 都会调到这里，错开 15 秒免得同一分钟打两发 */
-  if (MKT_AT && Date.now() - MKT_AT < 15000) return;
+  /* 30 秒的成交额轮询和 60 秒的 loadFull 都会调到这里，错开 15 秒免得同一分钟打两发。
+     force（点「重算」）时跳过防抖和服务端 30 秒桶，强制向 Worker 要一次最新值。 */
+  if (!force && MKT_AT && Date.now() - MKT_AT < 15000) return;
   MKT_REQ = true; MKT_AT = Date.now();
-  return fetch('/api/mkt').then(function(r){ return r.json(); }).then(function(j){
+  return fetch('/api/mkt' + (force ? '?fresh=1' : ''), force ? { cache: 'no-store' } : undefined)
+    .then(function(r){ return r.json(); }).then(function(j){
     MKT_REQ = false;                    // 每轮都重新拉：盘中这个数是会动的
     if (!(j && j.ok && j.c > 0 && j.n >= 100)) throw new Error('empty');
     MKT_NOW = j;
@@ -4700,7 +4715,8 @@ function bindTrendTip(){
 function secHeadAmtHtml(){
   return '<span class="aamt"><span class="ak">全 A 成交额</span>'
     + '<b id="cAamt" class="av">-</b>'
-    + '<span class="as" id="cAamts">沪深全 A</span></span>';
+    + '<span class="as" id="cAamts">沪深全 A</span>'
+    + '<span class="at" id="cAamtT"></span></span>';
 }
 
 function renderSectors(){
@@ -11867,7 +11883,11 @@ Array.prototype.forEach.call(document.querySelectorAll('.tag'), function(t){
 });
 (function(){
   var b = document.getElementById('btnSec');
-  if (b) b.onclick = function(){ SEC_CACHE = {}; renderSectors(); toast('已按最新快照重算板块'); };
+  if (b) b.onclick = function(){
+    SEC_CACHE = {}; renderSectors();
+    loadMktSnap(true);               // 成交额是独立接口，重算时顺带强制拉一次最新
+    toast('已重算板块，正在拉取最新成交额');
+  };
 })();
 /* 情绪卡的重算。服务端有两层缓存（内部 Cache API + 浏览器），只清前端没用：
    内部 cache key 是固定的内部 URL，加时间戳绕不过去，所以走 fresh=1 显式让开。 */

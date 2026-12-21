@@ -73,6 +73,16 @@ GitHub Actions 每天收盘后算历史指标，推到仓库的 `data` 分支；
 `/api/events` 和 `alpha/events.py` 都保留——接口还在，页面不调了。真要再看宽度，
 直接 `curl /api/events` 拿 `breadth` 字段，不用重新做一块 UI。
 
+### 全 A 成交额补上时刻，重算顺带强制拉新（2026-12-21）
+
+- 头部「全 A 成交额 … 较昨同刻 …」右侧加一枚小字时刻：盘中/快照取 `/api/mkt` 的
+  `snapAt` 写「截至 HH:MM」（跨日补 `MM-DD`），收盘与内联基线写「MM-DD 收盘」。
+  原先页面只有数字，看不出是几点的累计量。
+- 板块的「重算」按钮（`#btnSec`）除了清 `SEC_CACHE` + `renderSectors()`，顺带调
+  `loadMktSnap(true)`：跳过前端 15 秒防抖、带 `fresh=1` 请求 `/api/mkt`；
+  服务端 `fresh=1` 跳过内部 Cache API 与 30 秒 `aAllMemo` 强制打一次上游，
+  返回后 `paintAamt()` 刷新数字与时刻。
+
 ### 删掉「今日概况」，全 A 成交额并入板块地图头部（2026-12-21）
 
 「今日概况」三张统计卡里，「全市场 ETF」只数和「涨 / 跌」用处不大（只数在下方清单
