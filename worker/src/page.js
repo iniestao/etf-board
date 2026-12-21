@@ -951,7 +951,6 @@ padding:3px 0 0;border-top:1px dashed var(--line);margin-top:2px;font-size:var(-
 .secmeta .mtdet .warn{color:#a06a00}
 .secmeta .mtdet .note{color:var(--txt3)}
 .secmeta .mtdet .warnmsg{color:#a03030}
-@media(max-width:560px){.secmeta .opt{display:none}}
 
 /* 格子点开后的占比走势。存在的理由：页面只有「今天占比多少」，
    看不出这个数是刚起步还是已经走了一半。 */
@@ -4444,20 +4443,11 @@ var SEC_COV = null;
 function renderSecMeta(){
   var sm = document.getElementById('secMeta');
   if (!sm || !SEC_COV) return;
-  var c = SEC_COV;
   var chk = secHealth();
   sm.innerHTML =
       '<span class="mt ' + chk.cls + '" role="button" tabindex="0"'
-    + ' onclick="secMetaToggle()" title="点开看数据管道体检：两份历史停更、映射覆盖率"> '
+    + ' onclick="secMetaToggle()" title="点开看数据管道体检：两份历史停更情况"> '
     + '<i></i>数据体检' + (chk.cls !== 'ok' ? ' · 有异常' : '') + '</span>'
-    + '<span>' + SECS.length + ' 格 · <b>' + c.nIx + '</b> 个指数有成交</span>'
-    + '<span class="opt">每个指数只算成交额最大的一只</span>'
-    + '<span>报价 <b>' + c.nQ + '</b>' + (c.nSt ? ' · 停牌 ' + c.nSt : '') + '</span>'
-    + (c.nNoIx ? '<span title="这些 ETF 查不到跟踪标的（新发未收录、或数据源没给），进不了任何一格；'
-        + '括号里是它们今天的成交额合计">无跟踪标的 <b>' + c.nNoIx + '</b> 只'
-        + (c.noIxAmt > 0 ? '（' + fmtAmt(c.noIxAmt) + '）' : '') + '</span>' : '')
-    + '<span class="opt" title="宽基、债券、货币、商品、风格（红利/价值）都不进板块地图——'
-      + '它们不回答钱往哪条线走">宽基/债/货币/商品 不在表内</span>'
     + '<span class="mtdet" id="secMetaDet"></span>';
 }
 function secHealth(){
