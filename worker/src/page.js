@@ -1279,10 +1279,10 @@ align-items:center;justify-content:center;padding:18px}
 /* 这一只是上次抓到的值（源端刚断，KOSPI 只有东财一个源）。整行加标记太重，
    只把这一只压淡，鼠标移上去才说明原因。 */
 .onfut span.ovclk.old{opacity:.55}
-/* 赛道展开里的成分股同样是可点条目，但它外面是 .ous（一行挤 5~6 只），
-   不给边框、只用虚下划线提示可点——加了边框会把这行撑成两行。 */
-.ondet .ous span.ovclk{cursor:pointer;border-bottom:1px dotted transparent}
-.ondet .ous span.ovclk:hover{border-bottom-color:var(--txt3)}
+/* 赛道展开里的成分股与映射 ETF 都是可点条目，但它们外面是 .ous / .oetfs
+   （一行挤 5~6 只），不给边框、只用虚下划线提示可点——加了边框会把这行撑成两行。 */
+.ondet .ous span.ovclk,.ondet .oetfs span.ovclk{cursor:pointer;border-bottom:1px dotted transparent}
+.ondet .ous span.ovclk:hover,.ondet .oetfs span.ovclk:hover{border-bottom-color:var(--txt3)}
 #shMask{position:fixed;inset:0;background:rgba(23,28,38,.42);z-index:80;display:none;
 align-items:center;justify-content:center;padding:18px}
 #shMask.on{display:flex}
@@ -11450,8 +11450,11 @@ function renderOvernight(){
       if (!ets.length) det += '<span class="n" style="color:var(--txt3)">行情还没就绪，稍后自动补上</span>';
       for (j=0;j<ets.length;j++){
         var e2 = ets[j];
-        det += '<span' + (e2.mine ? ' class="mine" title="在你的自选里"' : '')
-          + '>' + esc(e2.n) + ' ' + e2.c
+        /* 和成分股一样点开看 K 线：映射的 ETF 走 ETF 详情抽屉（openHist），
+           不是 StkView——那一路接的是个股/指数接口，6 位 ETF 代码喂进去查不到。 */
+        det += '<span class="ovclk' + (e2.mine ? ' mine' : '') + '" data-etf="' + esc(e2.c)
+          + '" data-etfn="' + esc(e2.n) + '" title="' + (e2.mine ? '在你的自选里 · ' : '')
+          + '点看 K 线 / 成分">' + esc(e2.n) + ' ' + e2.c
           + ' <b class="' + onCls(e2.chg) + '">' + onTxt(e2.chg) + '</b></span>';
       }
       det += '</div></div>';
@@ -11494,6 +11497,15 @@ function renderOvernight(){
 }
 
 document.addEventListener('click', function(e){
+  /* 赛道映射的 ETF：点开 ETF 详情抽屉（K 线/成分），和列表里点某只 ETF 一致。
+     必须排在 data-sym 之前单独走 openHist——ETF 是 6 位代码，没有 ovChip 那种
+     secid→sym 的映射。 */
+  var etfItem = e.target && e.target.closest ? e.target.closest('[data-etf]') : null;
+  if (etfItem){
+    var ec = etfItem.getAttribute('data-etf');
+    openHist(ec, etfItem.getAttribute('data-etfn') || ec);
+    return;
+  }
   var ov = e.target && e.target.closest ? e.target.closest('[data-sym]') : null;
   if (ov){
     /* 隔夜/亚太点进去和 ETF 成分点进去是同一个视图、同一套接口。
