@@ -2864,6 +2864,27 @@ function aggSenti(rows, yzt, ydt, wantList, useSt) {
   return out;
 }
 
+/* 昨日成交额分时累计（mkt_intra.json，管线每天 16:35 生成，读不到不报错）。
+   盘中卡片要回答「较昨日同刻放量还是缩量」：10:30 的 6,000 亿和昨日全天
+   1.35 万亿算出来的 -55% 是时间没走完，不是缩量。读不到时前端退回「只显示
+   昨全天、不算环比」，绝不退回旧的全天环比。 */
+let _mktIntra = { at: 0, h: null };
+async function mktIntra(env) {
+  if (_mktIntra.h && Date.now() - _mktIntra.at < 60000) return _mktIntra.h;
+  let h = null;
+  try {
+    if (histSource(env)) {
+      const a = await readAsset(env, 'mkt_intra.json');
+      if (a) {
+        const j = JSON.parse(await a.text());
+        if (j && Array.isArray(j.days) && j.days.length) h = j;
+      }
+    }
+  } catch (e) { /* 没有同刻基准不影响主数字 */ }
+  if (h) _mktIntra = { at: Date.now(), h };
+  return h;
+}
+
 /** live 值 + 历史序列。历史里若已经有今天（管线提前跑过），切掉尾巴，
  *  否则散点会在同一个位置叠两层点。 */
 function mktLiveOut(live, base) {
@@ -3017,6 +3038,16 @@ async function serveMkt(env, ctx) {
 
   if (live) {
     const out = mktLiveOut(live, base);
+    /* 昨日同刻：days 里取严格早于今天（live.day）的最后一个交易日。
+       不能用自然日昨天——周一盘中要的是上周五，节假日同理。 */
+    try {
+      const intr = await mktIntra(env);
+      if (intr) {
+        let prev = null;
+        for (const x of intr.days) if (x && x.d && x.d < live.day) prev = x;
+        if (prev && Array.isArray(prev.at) && Array.isArray(prev.a)) out.intra = prev;
+      }
+    } catch (e) { /* 降级：不附 intra，前端不显示盘中环比 */ }
     const res = json(out, ttl);
     if (cache && ctx && typeof ctx.waitUntil === 'function') {
       ctx.waitUntil(cache.put(key, res.clone()).catch(() => {}));

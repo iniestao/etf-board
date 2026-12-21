@@ -280,6 +280,9 @@ jobs:
           node pipeline/gen_ind_map.mjs || echo "::warning::行业映射刷新失败，沿用仓库里那份"
           node pipeline/gen_sec_hist.mjs || echo "::warning::日档回算失败，沿用上一次发布的那份"
           node pipeline/gen_mkt_hist.mjs || echo "::warning::全A结构回算失败，沿用上一次发布的那份"
+          # 昨日成交额分时累计（新浪 1 分钟 K，沪+深）：盘中卡片的「较昨同刻」基准。
+          # 抓不到就沿用上一版；页面降级成「只显示昨全天、不算环比」。
+          node pipeline/gen_mkt_intra.mjs || echo "::warning::成交额分时累计回算失败，沿用上一次发布的那份"
           # 同刻「曾触板」基准：东财涨停池+炸板池，只回溯 ~14 个交易日。
           # 它失败不影响主图，只是盘中的「此刻历史」不更新（卡片会显示旧基准或不显示）。
           node pipeline/gen_senti_base.mjs || echo "::warning::同刻基准回算失败，沿用上一次发布的那份"
@@ -563,7 +566,7 @@ jobs:
           # etfopt_hist.json 千万别漏：少拷一个文件，页面 ETF 组会退回「还没发布」。
           # etf_base.json 同理：漏了的话盯市提醒会静默退化成只判横截面和折溢价，
           # 页面上没有任何可见的错，只是量能和位置两类从此不再出现。
-          for f in sec_daily.json mkt_hist.json senti_hist.json senti_base.json stk_concept.json fut_daily.json fut_last.json etfopt_hist.json etfopt_eod.json etf_base.json idx_pe.json; do
+          for f in sec_daily.json mkt_hist.json mkt_intra.json senti_hist.json senti_base.json stk_concept.json fut_daily.json fut_last.json etfopt_hist.json etfopt_eod.json etf_base.json idx_pe.json; do
             if [ -f "dist/$f" ]; then cp "dist/$f" "$PUB/"; continue; fi
             if [ -n "$PREV" ] && git show "$PREV:$f" > "$PUB/$f" 2>/dev/null; then
               echo "::warning::dist/$f 这轮没生成，沿用上一版（$(du -h "$PUB/$f" | cut -f1)）"

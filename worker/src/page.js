@@ -3712,9 +3712,11 @@ function repaintQuad(){
 
 /* 统计卡「A 股成交额」。
    数据：/api/mkt 的 amt（沪深全 A 个股成交额，亿元整数）与 hist.a 同口径。
-   盘中 live 模式的 hist 已切掉今天，「昨」就是 hist.a 最后一条；
-   收盘静态模式下 hist 最后一天就是今天，要退一格。按日期比而不是按下标硬退，
-   是因为接口失败/节假日时最后一条不一定正好是昨天。 */
+   - 盘中（live/snap）：只能和「昨日同刻」比（接口附带的 intra：昨日分时累计）。
+     10:30 的 6,000 亿和昨日全天 1.35 万亿算出来的 -55% 是时间没走完，不能上卡片；
+     昨日同刻没拿到（管线未生成/读不到）时只显示昨全天当尺子，不算百分比。
+   - 收盘静态模式（close）：hist 最后一天就是今天，昨 = 退一格，日环比是收盘对收盘。
+   对比用日期比较而不是下标硬退：接口失败/节假日时最后一条不一定正好是昨天。 */
 function paintAamt(){
   var el = document.getElementById('cAamt');
   if (!el) return;
@@ -3729,6 +3731,26 @@ function paintAamt(){
     if (sEl) sEl.textContent = '沪深全 A';
     return;
   }
+  var isLive = (nw.mode === 'live' || nw.mode === 'snap');
+  var intr = isLive ? nw.intra : null;
+  var hhmm = +(String(nw.snapAt || '').replace(':', '')) || 0;
+  if (intr && intr.a && intr.a.length && intr.at && intr.at.length && hhmm){
+    /* 昨日 at 是升序的 HHMM 整数（931..1500，无 1459），取 <= 当前时刻的最后一档。
+       午休（11:30~13:00）自然落在 1130——今日成交额也停在那儿，两边对齐。 */
+    var yi = -1;
+    for (var k = 0; k < intr.at.length; k++){
+      if (intr.at[k] <= hhmm) yi = k; else break;
+    }
+    if (yi >= 0 && intr.a[yi] > 0){
+      var ya = intr.a[yi], yp = (amt / ya - 1) * 100, yc = cc(yp);
+      el.textContent = fyamt(amt);
+      el.className = 'v ' + yc;
+      /* 15:00 之后（settle 段）今日已收盘，昨日最后一档就是昨全天：文案回到「昨」 */
+      var pre = hhmm > 1500 ? '昨 ' : '较昨同刻 ';
+      if (sEl) sEl.innerHTML = pre + fyamt(ya) + ' · <span class="' + yc + '">' + fpc(yp) + '</span>';
+      return;
+    }
+  }
   var y = 0, i = (a && a.length) ? a.length - 1 : -1;
   if (i >= 0 && d && day && d[i] >= day) i--;
   if (i >= 0 && a[i] > 0) y = a[i];
@@ -3736,6 +3758,12 @@ function paintAamt(){
   if (!y){
     el.className = 'v';
     if (sEl) sEl.textContent = '沪深全 A · 昨 -';
+    return;
+  }
+  if (isLive){
+    /* 盘中拿不到昨日同刻：不给百分比，只给昨全天当尺子 */
+    el.className = 'v';
+    if (sEl) sEl.textContent = '昨 ' + fyamt(y) + ' · 沪深全 A';
     return;
   }
   var pct = (amt / y - 1) * 100, cls = cc(pct);
