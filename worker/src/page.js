@@ -11010,7 +11010,9 @@ var ON_USID = {
   VST:'106.VST', CEG:'105.CEG', TLN:'105.TLN', NRG:'106.NRG', GEV:'106.GEV',
   AAPL:'105.AAPL', DELL:'106.DELL', SMCI:'105.SMCI', TSLA:'105.TSLA', UBER:'106.UBER',
   BABA:'106.BABA', JD:'105.JD', PDD:'105.PDD', BIDU:'105.BIDU', NTES:'105.NTES',
-  LLY:'106.LLY', MRK:'106.MRK', AZN:'106.AZN', NVO:'106.NVO', PFE:'106.PFE'
+  LLY:'106.LLY', MRK:'106.MRK', AZN:'106.AZN', NVO:'106.NVO', PFE:'106.PFE',
+  CRWD:'105.CRWD', PANW:'105.PANW', FTNT:'105.FTNT', OKTA:'105.OKTA',
+  GEN:'105.GEN', AKAM:'105.AKAM'
 };
 /* 横轴是不是北京时间。A 股、港股本来就是；美股与日韩、外盘期货这几类在源端
    有的是美东钟点（腾讯美股、CNBC）、有的是本地钟点，取数时统一换成了北京，
@@ -11052,7 +11054,14 @@ var ON_TRACKS = [
   { k:'hk',    n:'中概/港股科技', us:['BABA','JD','PDD','BIDU','NTES'],
     ix:['恒生科技','中证海外中国互联网50','中证海外中国互联网30','恒生互联网科技业'] },
   { k:'ph',    n:'全球创新药',  us:['LLY','MRK','AZN','NVO','PFE'],
-    ix:['中证香港创新药','国证港股通创新药','中证港股通创新药','中证创新药产业','恒生创新药'] }
+    ix:['中证香港创新药','国证港股通创新药','中证港股通创新药','中证创新药产业','恒生创新药'] },
+  /* 网络安全只用 stk 历史池里已有的 6 只（CRWD/PANW/FTNT/OKTA/GEN/AKAM）：
+     ZS、NET、CHKP 这些更「纯」的安全股不在 790 只美股池里，点开没有日 K，
+     放进赛道等于给一个点进去报错的入口。等它们进池再换。A 股映射用
+     「中证信息安全主题」——IDX_GROUPS 里唯一直接对应网络安全的跟踪指数
+     （159613、562920 两只 ETF）。 */
+  { k:'sec',   n:'网络安全',    us:['CRWD','PANW','FTNT','OKTA','GEN','AKAM'],
+    ix:['中证信息安全主题'] }
 ];
 var ON_HEAD = ['NDX', 'INX', 'DJI', 'SOX'];   // 美股三大指数 + 费半，摆在前排不当赛道
 var ON_FUT_ORDER = ['hf_NQ', 'hf_CHA50CFD', 'hf_GC', 'hf_CL'];

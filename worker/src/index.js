@@ -924,7 +924,8 @@ const ON_US_SYMS = ['usNVDA','usAMD','usAVGO','usTSM','usMRVL','usAMAT','usLRCX'
   'usAMZN','usMETA','usORCL','usSNOW','usADBE','usCRM','usNOW','usPLTR','usAPP',
   'usVST','usCEG','usTLN','usNRG','usGEV','usAAPL','usDELL','usSMCI','usTSLA',
   'usUBER','usBABA','usJD','usPDD','usBIDU','usNTES','usLLY','usMRK','usAZN',
-  'usNVO','usPFE','usNDX','usINX','usDJI'];
+  'usNVO','usPFE','usCRWD','usPANW','usFTNT','usOKTA','usGEN','usAKAM',
+  'usNDX','usINX','usDJI'];
 /* 亚太行：和美股/期货同一批 ulist 拉回来。A股三大指数 + 恒生科技是「今天正在
    交易」的市场，日经/KOSPI 开盘更早——A股开盘前，它们已经是「今天」的了，
    和隔夜（还没开盘的美股）正好互补。代码来自东财搜索接口：
