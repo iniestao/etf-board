@@ -137,6 +137,9 @@ const ITEMS = [
   { key: 'etfopteo', name: '期权收盘快照',  file: 'etfopt_eod.json', level: 'soft', pick: (o) => Object.keys(o.days || {}).sort().at(-1) },
   { key: 'senti',    name: '情绪历史',      file: 'senti_hist.json', level: 'hard', pick: (o) => o.lastDay || (o.d || []).at(-1) },
   { key: 'mkt',      name: '全 A 结构',     file: 'mkt_hist.json',   level: 'hard', pick: (o) => o.last_trade_date || (o.d || []).at(-1) },
+  // 昨日成交额分时累计（盘中「较昨同刻」的基准）。soft：落后/缺失只会让盘中卡片
+  // 退回「只显示昨全天、不算环比」，不影响主数据，也不该让发布链红。
+  { key: 'mktintra', name: '成交额分时',   file: 'mkt_intra.json',  level: 'soft', pick: (o) => (o.days || []).map((x) => x && x.d).at(-1) || null },
   { key: 'sec',      name: '板块日档',      file: 'sec_daily.json',  level: 'hard', pick: (o) => o.last_trade_date },
   // 份额：上交所 ETF 份额报表常在 18:00 后才发布，深市 T+1 早间才给准数。
   // 硬要求它会天天误报，而「天天红」等于没有红。
