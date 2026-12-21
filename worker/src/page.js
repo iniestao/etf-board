@@ -949,7 +949,6 @@ padding:3px 0 0;border-top:1px dashed var(--line);margin-top:2px;font-size:var(-
 .secmeta.open .mtdet{display:flex}
 .secmeta .mtdet .ok{color:#2e7d4f}
 .secmeta .mtdet .warn{color:#a06a00}
-.secmeta .mtdet .note{color:var(--txt3)}
 .secmeta .mtdet .warnmsg{color:#a03030}
 
 /* 格子点开后的占比走势。存在的理由：页面只有「今天占比多少」，
@@ -4500,8 +4499,6 @@ function secMetaToggle(){
         + ' 天 · 最新 ' + (m ? m.slice(5) : '—'))
     + it(sd && gS <= 3, '板块日档', (SEC_BASE ? SEC_BASE.length : 0)
         + ' 天 · 最新 ' + (sd ? sd.slice(5) : '—'))
-    + '<span class="note">两份历史由 Actions 每天收盘后回算并回写 Worker（构建时内联），'
-      + '停更＝管道挂了，页面数字不会自己动</span>'
     + (secHealth().msgs.length ? '<span class="warnmsg">⚠ ' + secHealth().msgs.join('；') + '</span>' : '');
 }
 

@@ -1033,7 +1033,6 @@ padding:3px 0 0;border-top:1px dashed var(--line);margin-top:2px;font-size:var(-
 .secmeta.open .mtdet{display:flex}
 .secmeta .mtdet .ok{color:#2e7d4f}
 .secmeta .mtdet .warn{color:#a06a00}
-.secmeta .mtdet .note{color:var(--txt3)}
 .secmeta .mtdet .warnmsg{color:#a03030}
 
 /* 格子点开后的占比走势。存在的理由：页面只有「今天占比多少」，
@@ -4584,8 +4583,6 @@ function secMetaToggle(){
         + ' 天 · 最新 ' + (m ? m.slice(5) : '—'))
     + it(sd && gS <= 3, '板块日档', (SEC_BASE ? SEC_BASE.length : 0)
         + ' 天 · 最新 ' + (sd ? sd.slice(5) : '—'))
-    + '<span class="note">两份历史由 Actions 每天收盘后回算并回写 Worker（构建时内联），'
-      + '停更＝管道挂了，页面数字不会自己动</span>'
     + (secHealth().msgs.length ? '<span class="warnmsg">⚠ ' + secHealth().msgs.join('；') + '</span>' : '');
 }
 
@@ -19001,7 +18998,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-12-21T03:21:55Z 4a5339e7-dirty';
+const INLINE_BUILD = '2026-12-21T03:30:39Z 63c4181e-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;
