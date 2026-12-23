@@ -3143,7 +3143,7 @@ function fearCalc(){
       var est = M.amt / pg;
       var rr = est / m20;
       push('amt', '量能比', fearRank(R.amt, rr),
-        rr.toFixed(2) + '× 20 日均（' + (M.mode === 'live' ? '估全天 ' : '全天 ') + fyamt(est) + '）');
+        rr.toFixed(2) + '× 20 日均（' + (M.mode === 'live' ? '估全天 ' + fyamt(est) : '全天 ' + fyamt(est)) + ' ÷ 20日 ' + fyamt(m20) + '）');
     } else push('amt', '量能比', null, '09:45 前不计');
   } else push('amt', '量能比', null, '成交额缺数');
   /* 6 基差：30 天恒定到期年化的 5 日变化分位；水平值只展示、不进分 */
@@ -19423,7 +19423,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-12-23T05:16:22Z db295033-dirty';
+const INLINE_BUILD = '2026-12-23T05:23:52Z 738ae3f2-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;

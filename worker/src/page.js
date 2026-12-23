@@ -3059,7 +3059,7 @@ function fearCalc(){
       var est = M.amt / pg;
       var rr = est / m20;
       push('amt', '量能比', fearRank(R.amt, rr),
-        rr.toFixed(2) + '× 20 日均（' + (M.mode === 'live' ? '估全天 ' : '全天 ') + fyamt(est) + '）');
+        rr.toFixed(2) + '× 20 日均（' + (M.mode === 'live' ? '估全天 ' + fyamt(est) : '全天 ' + fyamt(est)) + ' ÷ 20日 ' + fyamt(m20) + '）');
     } else push('amt', '量能比', null, '09:45 前不计');
   } else push('amt', '量能比', null, '成交额缺数');
   /* 6 基差：30 天恒定到期年化的 5 日变化分位；水平值只展示、不进分 */
