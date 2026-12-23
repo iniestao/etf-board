@@ -2020,7 +2020,6 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
 .fbar i{display:block;height:100%;min-width:2px;border-radius:2px;background:var(--fc)}
 .fcn{font-size:var(--fs-cap);color:var(--txt3);line-height:1.5;min-height:2.9em}
 .fearft{margin-top:7px;font-size:var(--fs-cap);color:var(--txt3);line-height:1.6}
-.fearft b{color:var(--txt2);font-weight:600}
 </style>
 </head>
 <body>
@@ -3309,10 +3308,8 @@ function fearHtml(C){
       + '<div class="fcn">' + c.raw + '</div></div>';
   }
   h += '</div>';
-  h += '<div class="fearft">分项 = 近 250 个交易日滚动分位（样本不足 60 天不出分），等权平均；缺失项剔除后剩余权重归一。'
-    + '<b>基差分项计分 = 30 天恒定到期年化的 5 日变化分位</b>，水平值只在卡片里展示、不进分——分红季与交割周会系统性压低水平。'
-    + (C.ncomp < 7 ? ' · 当前 ' + C.ncomp + '/7 项有数' : '')
-    + '</div></div>';
+  if (C.ncomp < 7) h += '<div class="fearft">当前 ' + C.ncomp + '/7 项有数</div>';
+  h += '</div>';
   return h;
 }
 
@@ -19426,7 +19423,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-12-23T05:00:49Z 3f4d5725-dirty';
+const INLINE_BUILD = '2026-12-23T05:16:22Z db295033-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;
