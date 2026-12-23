@@ -5,7 +5,10 @@
  *
  * ---- 为什么只有 PE，没有 PB ----
  * 免费日频 PB 历史实际上不存在，这一条是逐个源试出来的，不是没找：
- *   中证官网 index-perf   只有 peg（PE）、无 PB，20 年日频 ✔
+ *   中证官网 indexCsiDsPe  只有 peg（PE）、无 PB，20 年日频 ✔
+ *   （2026-12-23 从 index-perf 切过来：两者同源同口径，逐日数值 100% 一致，
+ *    但 index-perf 对 31 只指数停在 12-17 不再更新，indexCsiDsPe 还到 12-22，
+ *    并且补回了 index-perf 缺的 141 个早期交易日）
  *   中证官网 indicator.xls PE1/PE2/股息率1/2，无 PB，且只回 20 个交易日 ✘
  *   国证官网接口          改版后 404 ✘
  *   恒生官网              只有当前值页面 ✘
@@ -74,7 +77,7 @@ const ONLY = (argOf('--only', '') || '').split(',').filter(Boolean);
 const END = argOf('--end', new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10).replace(/-/g, ''));
 
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15';
-const URL = (c, start) => `https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode=${c}&startDate=${start || START}&endDate=${END}`;
+const URL = (c, start) => `https://www.csindex.com.cn/csindex-home/perf/indexCsiDsPe?indexCode=${c}&startDate=${start || START}&endDate=${END}`;
 
 /** 窗口：按交易日数截，不按自然日。2500 天 ≈ 10 年 */
 const WINDOWS = [
@@ -309,7 +312,7 @@ async function main() {
 
   const payload = {
     d, gen: new Date().toISOString().slice(0, 19) + 'Z',
-    src: 'csindex index-perf / peg (= PE-TTM 总股本口径)',
+    src: 'csindex indexCsiDsPe / peg (= PE-TTM 总股本口径)',
     note: '分位 = count(PE ≤ 当前)/样本数，含当日；窗口按交易日 730/1215/2430 截取，不足则按成立以来',
     n: items.length,
     items,
