@@ -7663,8 +7663,13 @@ async function serveFutHist(env) {
  * 基差分项为什么是「变化」不是「水平」：基差水平被分红除权季（5–8 月贴水
  * 系统性加深）、交割周年化锯齿、中性策略规模这些慢周期主导。原型用水平
  * 分位时 156 个有效日里 37% 落在 <20、只有 4% 在 >80，5–6 月月均只有 14–16
- * 分——那是季节，不是恐慌。改成 30 天恒定到期年化的 5 日变化分位后，五档
- * 占比 19/21/20/20/20%，极值仍在。水平值只在前端卡片展示，不进分。
+ * 分——那是季节，不是恐慌。改成 30 天恒定到期年化的 1 日变化分位后，五档
+ * 占比 20/23/19/19/19%，极值仍在。水平值只在前端卡片展示，不进分。
+ *
+ * 为什么是 1 日不是 5 日：其余 6 项都是当日快照，5 日窗口在拐点日会明显滞后
+ * （12-23 单日贴水走阔 0.58pct、1 日分位 40，但 5 日分位 71——5 日前 12-16
+ * 的深贴水顶着的）。日变化均值回复强（lag-1 自相关 −0.39），分位摆动更大，
+ * 换来的是「今天的数就说今天的事」。
  *
  * 本接口只回「静态历史」：每日分项分位、合成分、算分位用的原始序列。
  * 盘中今天的原始值由前端从 /api/mkt、/api/senti、/api/fut 已有的响应里取
@@ -7731,7 +7736,7 @@ function fearProg(intra) {
 
 async function serveFear(env) {
   const cache = await getCache();
-  const key = new Request('https://etf.internal/fear/v1', { method: 'GET' });
+  const key = new Request('https://etf.internal/fear/v2', { method: 'GET' });
   if (cache) {
     try { const hit = await cache.match(key); if (hit) return hit; } catch (e) { /* 缓存读失败回源 */ }
   }
@@ -7761,7 +7766,7 @@ async function serveFear(env) {
     const br = new Array(n).fill(null), sl = new Array(n).fill(null);
     const rRed = new Array(n).fill(null), rBig = new Array(n).fill(null);
     const stStill = new Array(n).fill(null), amtR = new Array(n).fill(null);
-    const pcrR = new Array(n).fill(null), c30 = new Array(n).fill(null), b5 = new Array(n).fill(null);
+    const pcrR = new Array(n).fill(null), c30 = new Array(n).fill(null), b1 = new Array(n).fill(null);
     for (let i = 0; i < n; i++) {
       const u = mkt.u[i], w = mkt.w[i];
       if (u != null && w != null && u + w > 0) br[i] = u / (u + w);
@@ -7798,8 +7803,8 @@ async function serveFear(env) {
          cmp 是 30 天插值后的基差率（%），×365/30 即年化。 */
       if (fcnt >= 3 && ocnt >= 2) c30[i] = ((fsum / fcnt) + (osum / ocnt)) * 365 / 60;
     }
-    for (let i = 5; i < n; i++) {
-      if (c30[i] != null && c30[i - 5] != null) b5[i] = c30[i] - c30[i - 5];
+    for (let i = 1; i < n; i++) {
+      if (c30[i] != null && c30[i - 1] != null) b1[i] = c30[i] - c30[i - 1];
     }
     const comp = { br: [], seal: [], prem: [], still: [], amt: [], pcr: [], basis: [] };
     const tot = new Array(n).fill(null);
@@ -7814,7 +7819,7 @@ async function serveFear(env) {
       comp.amt[i] = fearRankAt(amtR, i);
       const pp = fearRankAt(pcrR, i);
       comp.pcr[i] = pp == null ? null : +(100 - pp).toFixed(1);
-      comp.basis[i] = fearRankAt(b5, i);
+      comp.basis[i] = fearRankAt(b1, i);
       const vs = [];
       for (const k of KEYS) if (comp[k][i] != null) vs.push(comp[k][i]);
       tot[i] = vs.length ? +(vs.reduce((s, x) => s + x, 0) / vs.length).toFixed(1) : null;
@@ -7835,7 +7840,7 @@ async function serveFear(env) {
         amt: amtR.map((x) => x == null ? null : +x.toFixed(4)),
         pcr: pcrR.map((x) => x == null ? null : +x.toFixed(4)),
         c30: c30.map((x) => x == null ? null : +x.toFixed(3)),
-        b5: b5.map((x) => x == null ? null : +x.toFixed(3)),
+        b1: b1.map((x) => x == null ? null : +x.toFixed(3)),
         a: mkt.a,
       },
       prog: fearProg(intra),

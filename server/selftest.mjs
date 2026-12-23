@@ -1019,7 +1019,7 @@ async function runContracts(base, pass) {
     const badLen = [];
     for (const k of Object.keys(fr.comp || {})) if ((fr.comp[k] || []).length !== n) badLen.push('comp.' + k);
     if ((fr.tot || []).length !== n) badLen.push('tot');
-    for (const k of ['br', 'seal', 'rRed', 'rBig', 'still', 'amt', 'pcr', 'c30', 'b5', 'a']) {
+    for (const k of ['br', 'seal', 'rRed', 'rBig', 'still', 'amt', 'pcr', 'c30', 'b1', 'a']) {
       if (((fr.raw || {})[k] || []).length !== n) badLen.push('raw.' + k);
     }
     if (badLen.length) bad('/api/fear 数组长度和日期对不上：' + badLen.join('、'));
@@ -1034,16 +1034,16 @@ async function runContracts(base, pass) {
       if (t != null && !(t >= 0 && t <= 100)) badScore.push('tot[' + i + ']=' + t);
     }
     if (badScore.length) bad('/api/fear 分位越界：' + badScore.slice(0, 5).join('、'));
-    /* 基差分项必须是「30 天恒定到期年化的 5 日变化」分位，不是水平分位 */
-    const c30 = fr.raw.c30 || [], b5 = fr.raw.b5 || [];
+    /* 基差分项必须是「30 天恒定到期年化的 1 日变化」分位，不是水平分位 */
+    const c30 = fr.raw.c30 || [], b1 = fr.raw.b1 || [];
     const li = c30.length - 1;
-    const expB5 = (c30[li] != null && c30[li - 5] != null) ? +(c30[li] - c30[li - 5]).toFixed(2) : null;
-    if (expB5 != null && b5[li] != null && Math.abs(b5[li] - expB5) > 0.02) {
-      bad('/api/fear b5 和 c30 隔 5 天差对不上：' + b5[li] + ' vs ' + expB5);
+    const expB1 = (c30[li] != null && c30[li - 1] != null) ? +(c30[li] - c30[li - 1]).toFixed(2) : null;
+    if (expB1 != null && b1[li] != null && Math.abs(b1[li] - expB1) > 0.02) {
+      bad('/api/fear b1 和 c30 隔日差对不上：' + b1[li] + ' vs ' + expB1);
     } else if (fr.comp.basis[li] == null) {
       bad('/api/fear 最新一天基差分项是空的');
     } else {
-      ok('/api/fear 基差分项 ' + fr.comp.basis[li] + ' · c30 ' + c30[li] + '% · 5 日 ' + b5[li] + 'pct');
+      ok('/api/fear 基差分项 ' + fr.comp.basis[li] + ' · c30 ' + c30[li] + '% · 1 日 ' + b1[li] + 'pct');
     }
     /* 总分 = 非空分项等权平均（缺失项剔除后剩余权重归一） */
     let misTot = 0;

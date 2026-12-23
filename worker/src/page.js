@@ -3018,7 +3018,7 @@ function fearCalc(){
   if (!M || !S) return null;             // 两个核心实时源没到，先不显示半份分
   var R = H.raw || {};
   /* 历史日档是否已经把「今天」写进去了（盘后管线追平 / 次日早间快照）。
-     是的话，20 日均额和 5 日基差基准都要往前挪一格，否则今天会被当成自己的基准。 */
+     是的话，20 日均额和基差基准（昨日 c30）都要往前挪一格，否则今天会被当成自己的基准。 */
   var todayInHist = !!(M.d && H.d && H.d[H.d.length - 1] === M.d);
   var out = [];
   function push(k, label, s, raw){
@@ -3062,7 +3062,7 @@ function fearCalc(){
         rr.toFixed(2) + '× 20 日均（' + (M.mode === 'live' ? '估全天 ' + fyamt(est) : '全天 ' + fyamt(est)) + ' ÷ 20日 ' + fyamt(m20) + '）');
     } else push('amt', '量能比', null, '09:45 前不计');
   } else push('amt', '量能比', null, '成交额缺数');
-  /* 6 基差：30 天恒定到期年化的 5 日变化分位；水平值只展示、不进分 */
+  /* 6 基差：30 天恒定到期年化的 1 日变化分位；水平值只展示、不进分 */
   var fv = [], ov = [];
   if (F && F.cm && F.opt){
     var fp = ['IF', 'IC', 'IH', 'IM'];
@@ -3086,15 +3086,15 @@ function fearCalc(){
       ov.push(bp30);
     }
   }
-  var cbi = (R.c30 ? R.c30.length : 0) - (todayInHist ? 6 : 5);
+  var cbi = (R.c30 ? R.c30.length : 0) - (todayInHist ? 2 : 1);
   var cbase = R.c30 && cbi >= 0 ? R.c30[cbi] : null;
   if (F && fv.length >= 3 && ov.length >= 2 && cbase != null){
     var fm = fearMean(fv), om = fearMean(ov);
     var liveC = (fm + om) * 365 / 60;
     var chg = liveC - cbase;
     var bdir = chg >= 0 ? (liveC < 0 ? '贴水收窄' : '升水走阔') : (liveC < 0 ? '贴水走阔' : '升水收窄');
-    push('basis', '基差 · 30d', fearRank(R.b5, chg),
-      '30d ' + liveC.toFixed(2) + '% · 5日 ' + (chg >= 0 ? '+' : '') + chg.toFixed(2) + 'pct（' + bdir + '）');
+    push('basis', '基差 · 30d', fearRank(R.b1, chg),
+      '30d ' + liveC.toFixed(2) + '% · 1日 ' + (chg >= 0 ? '+' : '') + chg.toFixed(2) + 'pct（' + bdir + '）');
   } else push('basis', '基差 · 30d', null, '等待期指/期权实时');
   /* 7 期权 PCR 近月，反向计分 */
   var pcs = [];
