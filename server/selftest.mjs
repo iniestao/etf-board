@@ -815,6 +815,14 @@ async function runContracts(base, pass) {
        第 6 只（KOSPI）缺失只记一行，不算失败。 */
     if (nAsia < 5) bad('/api/overnight 亚太不足 5 个（现 ' + nAsia + '）');
     else if (nAsia < 6) console.log('  · 亚太 5 只：韩国 KOSPI 只有东财一个源，这轮没取到');
+    /* 自建微盘 400：亚太行末尾那一格，拿全 A 快照等权合成。首次冷启动时
+       aAllMemo 可能还没就绪，缺了只提示，不算失败。 */
+    const wp = (on.asia || []).find((x) => x && x.sid === 'wp400');
+    if (wp) {
+      (isFinite(wp.chg) && Math.abs(wp.chg) < 15)
+        ? ok('/api/overnight 自建微盘400 ' + Number(wp.chg).toFixed(2) + '%')
+        : bad('/api/overnight 微盘400 涨跌幅异常：' + wp.chg);
+    } else console.log('  · 亚太行缺自建微盘400（全 A 快照未就绪或 wp400.json 没同步，仅提示）');
   } else bad('/api/overnight 失败：' + r.text.slice(0, 160));
 
   // 指数分时走同一条 /api/min（A 股指数与 A 股个股共用一套时段与槽位）

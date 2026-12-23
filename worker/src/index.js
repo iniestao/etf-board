@@ -935,6 +935,71 @@ const ON_ASIA_SECIDS = [
   ['124.HSTECH', '恒生科技'], ['100.N225', '日经225'], ['100.KS11', '韩国KOSPI'],
 ];
 
+/* ---- 自建微盘 400：亚太行末尾那一格 ----
+   万得微盘股指数（8841431.WI）只有盘后日线，东财微盘板块的 push2 接口又被
+   数据中心出口挡掉，于是用「全 A 最小 400 只等权」自己合成。成分表由
+   pipeline/gen_wp400.mjs 每天收盘后生成到 dist/wp400.json（随 data 分支发布），
+   盘中直接拿 /api/mkt 同一份全 A 快照（aAllMemo，30 秒共享 memo）对名单内
+   个股的涨跌幅求等权平均——不新增任何上游请求。
+   这一格没有分时也没有日线，前端按「映射不出 sym」渲染成纯文本（hover 有一句说明）。 */
+let _wpCodes = null, _wpCodesAt = 0;
+let _wpChip = null, _wpChipAt = 0;
+
+async function wp400Set(env) {
+  if (_wpCodes && Date.now() - _wpCodesAt < 3600e3) return _wpCodes;
+  if (!histSource(env)) return _wpCodes;
+  try {
+    const a = await readAsset(env, 'wp400.json');
+    if (!a) return _wpCodes;
+    const j = JSON.parse(await a.text());
+    const set = new Set();
+    for (const x of (j && j.c) || []) {
+      const s = Array.isArray(x) ? x[0] : x;
+      // 'sh600xxx' → 6 位代码，与全 A 快照的 f12 对齐
+      if (typeof s === 'string' && /^(sh|sz)\d{6}$/.test(s)) set.add(s.slice(2));
+    }
+    if (set.size >= 300) { _wpCodes = set; _wpCodesAt = Date.now(); }
+  } catch (e) { /* 资产暂时读不到：沿用上一份，下一轮再试 */ }
+  return _wpCodes;
+}
+
+/* rowsIn：/api/mkt 刚拿到的全 A 快照可以直接喂进来，省掉再等一轮；
+   /api/overnight 走这里时没有现成的，自己等 aAllMemo（最多 4 秒）。 */
+async function microcapChip(env, rowsIn) {
+  const clock = mktClock();
+  /* 盘中 25 秒（跟着 aAllMemo 的 30 秒 memo 走）；收盘后与夜里数据不变，
+     半小时一次就够——不然页面 60 秒一轮，整夜都在打 8 批新浪快照。 */
+  const ttl = clock.phase === 'live' ? 25000 : 1800e3;
+  if (_wpChip && Date.now() - _wpChipAt < ttl) return _wpChip;
+  const set = await wp400Set(env);
+  if (!set) return _wpChip;
+  let rows = Array.isArray(rowsIn) ? rowsIn : null;
+  if (!rows) {
+    /* 最多等 4 秒：新浪偶尔拦掉一批要重试，不能把整张隔夜卡拖到十几秒。
+       超时后 aAllMemo 的 promise 仍在跑，下一轮（页面 60 秒一刷）就命中它的 memo。 */
+    let got = null;
+    try {
+      got = await Promise.race([
+        aAllMemo(),
+        new Promise((res) => setTimeout(() => res(null), 4000)),
+      ]);
+    } catch (e) { got = null; }
+    rows = got && got.rows;
+  }
+  if (!Array.isArray(rows)) return _wpChip;
+  let sum = 0, cnt = 0;
+  for (const r of rows) {
+    if (!r || !set.has(r.f12) || !(r.f6 > 0)) continue;   // 停牌/无成交不进分母
+    const p = +r.f3;
+    if (p !== p) continue;
+    sum += p; cnt++;
+  }
+  if (cnt < 300) return _wpChip;   // 名单与快照对不上（清单滞后）就别硬出数
+  _wpChip = { sid: 'wp400', n: '微盘400', chg: Math.round(sum / cnt * 100) / 100 };
+  _wpChipAt = Date.now();
+  return _wpChip;
+}
+
 const ON_FUT_SECIDS = [
   ['103.NQ00Y', 'hf_NQ', '纳指期货'],
   ['104.CN00Y', 'hf_CHA50CFD', '富时A50期货'],
@@ -1431,18 +1496,25 @@ async function serveOvernight(env, ctx) {
     return { a: rows, stale: false, ts: Date.now() };
   })();
 
-  const [us, fut, asiaR, sox] = await Promise.all([usP, futP, asiaP, soxP]);
+  /* 自建微盘 400 和上面几路并发算；它自己带 2.5 秒上限，慢了只是这一格缺席 */
+  const wpP = microcapChip(env).catch(() => null);
+
+  const [us, fut, asiaR, sox, wp] = await Promise.all([usP, futP, asiaP, soxP, wpP]);
   /* 费半只塞进 us 这一层，key 写成 'ussox'：前端是按 'us' + 大写代码的小写
      去取的（ON.us['us' + 'SOX'.toLowerCase()]），这样它和三大指数走同一套
      渲染与点击分时，不用给前端加特例。取不到就不塞，卡片少一格而已。 */
   if (sox) us.ussox = sox;
+  /* 自建微盘 400 接在亚太行末尾：只在其余六只有数时才接（整行全挂时不拿它
+     单独撑一张卡）。它在 asiaP 之外合成，不进 KV 快照、不占缺项补位。 */
+  const asiaOut = (asiaR.a || []).slice();
+  if (wp && asiaOut.length) asiaOut.push(wp);
   /* 55 秒，不是 600。原先按「美股收盘后一整天都不动」设的 10 分钟，可亚太那张卡
      和它共用这份响应：日经、KOSPI、恒生在盘中每分钟都在动，10 分钟才换一次，
      跟旁边 60 秒一刷的板块地图差着两个数量级，看着就像卡死了。
      55 秒和全站其余接口同一档（比前端的 60 秒轮询短 5 秒，保证每轮都命中新的）。 */
   return json({
     ok: true, us, fut,
-    asia: asiaR.a, asiaStale: asiaR.stale, asiaTs: asiaR.ts,
+    asia: asiaOut, asiaStale: asiaR.stale, asiaTs: asiaR.ts,
     ts: Date.now(),
   }, 55);
 }
@@ -3034,7 +3106,12 @@ async function serveMkt(env, ctx, url) {
     if (!agg) err = '无有效成交';
     else if (agg.day !== clock.day) err = '数据归属 ' + agg.day + '，不是今天（休市？）';
     else if (agg.n < 1500) err = '有效成交只有 ' + agg.n + ' 只（集合竞价？）';
-    else { agg.hhmm = clock.hhmm; live = agg; }
+    else {
+      agg.hhmm = clock.hhmm; live = agg;
+      /* 顺手把微盘 400 也算了：/api/overnight 那一格直接读这份 25 秒内的缓存，
+         省得它在隔离环境里冷启动时再等一轮全 A 快照（等不到就缺一格）。 */
+      try { await microcapChip(env, got.rows); } catch (e2) { /* 不影响主流程 */ }
+    }
   } catch (e) {
     err = String((e && e.message) || e);
   }

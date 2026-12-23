@@ -174,6 +174,9 @@ const ITEMS = [
     const x = o.base;
     return x && /^\d{8}$/.test(x) ? `${x.slice(0, 4)}-${x.slice(4, 6)}-${x.slice(6)}` : x || null;
   } },
+  // 自建微盘 400 的成分名单（亚太行末尾那一格）。名单每天按市值重排，落后一天
+  // 只是边缘几只票的进出不同——影响合成涨跌的小数位，所以给 soft。
+  { key: 'wp400', name: '微盘400名单',     file: 'wp400.json',      level: 'soft', pick: (o) => o.d },
 ];
 
 export async function collect({ dir = null, ref = null, nowUtc = new Date() } = {}) {

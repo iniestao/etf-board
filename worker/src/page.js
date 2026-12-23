@@ -2260,7 +2260,7 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
         <p>美股收盘与外盘期货按赛道折算为对应 A 股 ETF 的隐含涨跌。映射关系挂在跟踪指数上，ETF 变更代码或简称不影响折算结果。行末的 <b>美债10年</b> 为美国 10 年期国债收益率，数值取收益率本身（非债券价格），变动以基点计，1bp = 0.01 个百分点；收益率上行通常压制高久期成长股的估值。</p></div>
 
         <div class="hm"><h3>亚太</h3>
-        <p>四个 A 股与港股指数为当日实时，日经 225 与韩国 KOSPI 为当日已收盘或正在交易的最新价。点条目查看最近一个交易时段的分时与日线。</p></div>
+        <p>四个 A 股与港股指数为当日实时，日经 225 与韩国 KOSPI 为当日已收盘或正在交易的最新价。点条目查看最近一个交易时段的分时与日线。行末的<b>微盘400</b>为自建：沪深剔 ST 后总市值最小的 400 只等权，盘中由全 A 快照实时合成，无分时与日线。</p></div>
 
         <div class="hm"><h3>隔夜与亚太的数字为什么可能与别处不同</h3>
         <p>这两行与条目弹窗的行情按覆盖范围从多个厂商分别取用。同一条目在各家的报价时点相差几秒到十几分钟，跨源的价格基准也可能不同——期货的涨跌以昨结算为基准，指数的涨跌以前收盘为基准。卡片与分时图不一致时，以卡片上带时间戳的报价为准。</p></div>
@@ -11508,7 +11508,13 @@ function onTxt(v){ return (v > 0 ? '+' : '') + v.toFixed(2) + '%'; }
  *  映射不出 sym 的（新加的标的还没登记 secid）退化成纯文本，不挡住别的内容。 */
 function ovChip(n, chg, sid, old){
   var sym = sidToSym(sid);
-  if (!sym) return '<span>' + esc(n) + ' <b class="' + onCls(chg) + '">' + onTxt(chg) + '</b></span>';
+  if (!sym){
+    /* 自建微盘 400 没有分时/日线可点，hover 给一句口径说明；底色仍按涨跌着色 */
+    var tip0 = sid === 'wp400' ? ' title="自建：全 A 最小 400 只等权，盘中由全 A 快照实时合成"' : '';
+    var cl0 = onCls(chg);
+    return '<span' + (cl0 ? ' class="' + cl0 + '"' : '') + tip0 + '>'
+      + esc(n) + ' <b class="' + cl0 + '">' + onTxt(chg) + '</b></span>';
+  }
   var tip = (old ? '这一只是上次抓到的值，当前未刷新 · ' : '') + '点看分时 / 日 K';
   var dir = onCls(chg);
   /* 用 data-sym 而不是 data-stk：情绪/行业表格的行也在用 data-stk 存 6 位代码，
