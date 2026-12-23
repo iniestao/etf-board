@@ -784,6 +784,8 @@ color:var(--txt2);cursor:pointer;font-size:var(--fs-md);line-height:1;padding:0}
 .hval.on{display:block}
 .hvalhd{font-size:var(--fs-xs);color:var(--txt3);padding:8px 0 0;line-height:1.6}
 .hvalhd b{color:var(--txt1);font-weight:600;font-size:var(--fs-sm)}
+.hvalhd .vsrc{display:inline-block;padding:0 5px;border:1px solid var(--line);border-radius:4px;
+  color:var(--txt2);font-size:var(--fs-2xs);line-height:1.5;vertical-align:1px}
 .hvalbars{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0 4px}
 .vbar{flex:1 1 190px;min-width:160px;border:1px solid var(--line);border-radius:8px;padding:9px 11px 10px;cursor:help}
 .vbar .vt{display:flex;align-items:baseline;gap:6px;margin-bottom:8px}
@@ -6678,10 +6680,12 @@ function hRefresh(){
    「这只 ETF 现在贵不贵」——K 线只回答「涨了多少」，回答不了这个。
    弹窗里加第四个 tab：它跟踪的那只指数，PE 站在过去 3/5/10 年的什么位置。
 
-   数据只有 PE，没有 PB：免费日频 PB 历史实际上不存在（中证官网 index-perf
-   只给 PE，其 indicator.xls 只有 20 个交易日且无 PB，国证接口改版 404，
-   恒生只有当前值，蛋卷只覆盖 47 个指数）。要全量 PB 只能上终端，云端拿不到。
-   所以这张表只有一列，不拿价格分位冒充——两者不是一回事。
+   数据来源两条，每条指数只用一个源、不混拼：(1) 中证官网 indexCsiDsPe
+   （PE-TTM 总股本口径，476 个里 323 个，11 年日频）；(2) 中证没收录的用
+   韭圈儿补缺（第三方自算的整体法 PE-TTM，34 个，近 10 年）。两者口径不同，
+   141 只重合指数里 44 只差 >20%，所以弹窗按 meta.src 分别写口径说明。
+   目前仍然只有 PE：韭圈儿虽有 PB / 股息率 / ROE 序列（188 只），尚未接入。
+   不拿价格分位冒充估值——两者不是一回事。
 
    分位高的意思只是「比过去贵」，不是「要跌」。这句话必须写在 tab 里：
    估值分位最常见的误用就是当择时信号，2020-2021 年半导体分位 95% 之后还涨了半年。
@@ -6737,8 +6741,8 @@ function loadVal(code){
     if (!meta || meta.pe == null){
       hd.innerHTML = '<b>' + esc(nm) + '</b> · 无 PE 口径';
       document.getElementById('valCv').style.display = 'none';
-      note.innerHTML = '该指数没有市盈率：债券、商品、货币类本来就没有盈利，'
-        + '少数境外指数中证未收录。<b>这里不做替代指标</b>——价格分位和估值分位不是一回事，'
+      note.innerHTML = '该指数没有可用的市盈率：债券、商品、货币类本来就没有盈利，'
+        + '少数境外或新指数中证和韭圈儿都未收录。<b>这里不做替代指标</b>——价格分位和估值分位不是一回事，'
         + '混着给会让人以为「跌得多＝便宜」。';
       return;
     }
@@ -6780,8 +6784,11 @@ function renderVal(meta, pts){
   var bars = document.getElementById('hValBars');
   var note = document.getElementById('hValNote');
 
+  var isJq = meta.src === 'jq';
   hd.innerHTML = '<b>' + esc(meta.n) + '</b> '
     + '<span style="font-family:var(--mono);font-size:var(--fs-xs)">' + esc(meta.c) + '</span>'
+    + ' · <span class="vsrc" title="' + (isJq ? '韭圈儿（第三方）整体法 PE-TTM，与中证口径不同' : '中证指数官网 PE-TTM 总股本口径') + '">'
+    + (isJq ? '韭圈儿源' : '中证源') + '</span>'
     + ' · 当前 PE ' + meta.pe.toFixed(2) + ' · 截至 ' + vday(meta.l);
 
   var ws = [['3 年', 'p3', 'n3', 730], ['5 年', 'p5', 'n5', 1215], ['10 年', 'p10', 'n10', 2430]];
@@ -6816,8 +6823,14 @@ function renderVal(meta, pts){
   bars.innerHTML = html;
   bindValBars();
 
-  note.innerHTML = '曲线是中证指数公布的 PE-TTM（总股本口径），绝对值较官方估值表低约 5%，看形态即可；'
-    + '纵轴裁掉了最高和最低各 1% 的极值，否则一次由亏转盈会把整条线压平。';
+  if (isJq){
+    note.innerHTML = '曲线来自<b>韭圈儿</b>（第三方，基于公开数据计算）的 PE-TTM：整体法，∑成分股市值 / ∑净利润(TTM)，'
+      + '亏损股计入分母，<b>口径与中证官方不同</b>，绝对值不要和中证源的指数横比，分位只跟这只指数自己的历史比。'
+      + '该源最多给近 10 年（成立不足 10 年按成立以来）；纵轴同样裁掉了最高和最低各 1% 的极值。';
+  } else {
+    note.innerHTML = '曲线是中证指数公布的 PE-TTM（总股本口径），绝对值较官方估值表低约 5%，看形态即可；'
+      + '纵轴裁掉了最高和最低各 1% 的极值，否则一次由亏转盈会把整条线压平。';
+  }
 
   VAL.pts = pts; VAL.meta = meta; VAL.hov = -1;
   drawVal(pts);

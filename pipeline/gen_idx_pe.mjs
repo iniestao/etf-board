@@ -4,7 +4,7 @@
  * 需求：每个 ETF 点开能看到它跟踪指数的估值分位（3 / 5 / 10 年）。
  *
  * ---- 为什么只有 PE，没有 PB ----
- * 免费日频 PB 历史实际上不存在，这一条是逐个源试出来的，不是没找：
+ * 中证这条线只有 PE：
  *   中证官网 indexCsiDsPe  只有 peg（PE）、无 PB，20 年日频 ✔
  *   （2026-12-23 从 index-perf 切过来：两者同源同口径，逐日数值 100% 一致，
  *    但 index-perf 对 31 只指数停在 12-17 不再更新，indexCsiDsPe 还到 12-22，
@@ -13,8 +13,9 @@
  *   国证官网接口          改版后 404 ✘
  *   恒生官网              只有当前值页面 ✘
  *   蛋卷 /\ 雪球          PE+PB 都有，但只覆盖 47 个指数（16% 的 ETF）✘
- * PB 要全量只能靠 Wind / iFinD 终端，那需要在 Windows 上挂客户端，云端拿不到。
- * 所以在公开源前提下，这张表只有 PE 一列。
+ * 2026-12-23 发现韭圈儿有 PB / 股息率 / ROE 日频 10 年序列，但只覆盖
+ * 188/476 个指数（865/1686 只 ETF），页面暂未接入；中证这条线仍只有 PE。
+ * 中证没收录的指数由 gen_idx_pe_jq.mjs 用韭圈儿补缺（src:'jq'），独立文件。
  *
  * ---- peg 这个字段名是错的 ----
  * 接口里字段叫 peg，值是 13.27 这种量级，不是 PEG 而是 PE-TTM。逐日对比官方
@@ -279,7 +280,7 @@ async function main() {
         pe: Math.round(res.pe * 1000) / 1000,
         p3: res.p3, p5: res.p5, p10: res.p10,
         n3: res.p3n, n5: res.p5n, n10: res.p10n,
-        f: res.f, l: res.l,
+        f: res.f, l: res.l, src: 'csi',
       });
       if (ok % 25 === 0) console.error(`  进度 ${ok}/${codes.length}（空 ${blank} 失败 ${fail}）`);
       await sleep(GAP);
@@ -312,7 +313,7 @@ async function main() {
 
   const payload = {
     d, gen: new Date().toISOString().slice(0, 19) + 'Z',
-    src: 'csindex indexCsiDsPe / peg (= PE-TTM 总股本口径)',
+    src: 'csindex indexCsiDsPe / peg (= PE-TTM 总股本口径)；items[].src 区分中证/韭圈儿补缺',
     note: '分位 = count(PE ≤ 当前)/样本数，含当日；窗口按交易日 730/1215/2430 截取，不足则按成立以来',
     n: items.length,
     items,
