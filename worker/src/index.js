@@ -7579,6 +7579,201 @@ async function serveFutHist(env) {
   return res;
 }
 
+/* ---------------------------------------------------------------- 恐贪指数
+ * 7 个分项各取「近 250 个交易日滚动分位」后等权平均，越高越贪婪：
+ *   涨跌宽度 / 封板率 / 昨涨停池承接 / 昨跌停池承接 / 量能比 / 基差 / 期权 PCR
+ *
+ * 基差分项为什么是「变化」不是「水平」：基差水平被分红除权季（5–8 月贴水
+ * 系统性加深）、交割周年化锯齿、中性策略规模这些慢周期主导。原型用水平
+ * 分位时 156 个有效日里 37% 落在 <20、只有 4% 在 >80，5–6 月月均只有 14–16
+ * 分——那是季节，不是恐慌。改成 30 天恒定到期年化的 5 日变化分位后，五档
+ * 占比 19/21/20/20/20%，极值仍在。水平值只在前端卡片展示，不进分。
+ *
+ * 本接口只回「静态历史」：每日分项分位、合成分、算分位用的原始序列。
+ * 盘中今天的原始值由前端从 /api/mkt、/api/senti、/api/fut 已有的响应里取
+ * （这三个接口页面本来就在轮询，不再多打一次上游），用同一套 rank 规则算。
+ * 原始值序列和当日值必须同口径，混了就出系统偏差——2026-12-23 试算过。
+ */
+function fearAvg(a) {
+  let s = 0, c = 0;
+  for (let i = 0; i < a.length; i++) { const x = a[i]; if (x != null && isFinite(x)) { s += x; c++; } }
+  return c ? s / c : null;
+}
+/** arr[i] 在 arr[0..i] 最近 250 个有效值里的分位（0–100）。样本 <60 不出分。 */
+function fearRankAt(arr, i) {
+  const v = arr[i];
+  if (v == null || !isFinite(v)) return null;
+  let c = 0, m = 0;
+  for (let j = i; j >= 0 && m < 250; j--) {
+    const x = arr[j];
+    if (x == null || !isFinite(x)) continue;
+    m++;
+    if (x <= v) c++;
+  }
+  if (m < 60) return null;
+  return +(c / m * 100).toFixed(1);
+}
+/** 成交额分时进度：把 09:30–15:00 每个交易分钟的累计占比按日平均。
+ *  用 /api/mkt 的分钟累计回溯（mkt_intra.json，4 天）算，而不是线性 240 分钟：
+ *  早盘和尾盘量集中，11:30 实际已走完全天的 ~63%，线性只有 50%——用线性折算
+ *  量能比分位会系统性偏高。午休时段停在 11:30 的值。 */
+function fearProg(intra) {
+  if (!intra || !Array.isArray(intra.days) || !intra.days.length) return null;
+  const acc = new Map();
+  let days = 0;
+  for (const g of intra.days) {
+    if (!g || !Array.isArray(g.at) || !Array.isArray(g.a) || !g.a.length) continue;
+    const fin = g.a[g.a.length - 1];
+    if (!(fin > 0)) continue;
+    days++;
+    for (let k = 0; k < g.at.length; k++) {
+      const x = g.a[k];
+      if (x == null) continue;
+      const at = g.at[k], mm = Math.floor(at / 100) * 60 + (at % 100);
+      if (mm < 570 || mm > 900) continue;
+      let e = acc.get(mm);
+      if (!e) { e = [0, 0]; acc.set(mm, e); }
+      e[0] += x / fin; e[1]++;
+    }
+  }
+  if (!days) return null;
+  const out = [];
+  let last = 0;
+  for (let mm = 570; mm <= 900; mm++) {
+    const e = acc.get(mm);
+    let v = e ? e[0] / e[1] : last;
+    if (v < last) v = last;        // 多日平均后偶尔有 0.1% 的回退，单调化
+    if (v > 1) v = 1;
+    if (mm === 570) v = 0;
+    last = v;
+    out.push(+v.toFixed(4));
+  }
+  out[out.length - 1] = 1;
+  return out;
+}
+
+async function serveFear(env) {
+  const cache = await getCache();
+  const key = new Request('https://etf.internal/fear/v1', { method: 'GET' });
+  if (cache) {
+    try { const hit = await cache.match(key); if (hit) return hit; } catch (e) { /* 缓存读失败回源 */ }
+  }
+  let out;
+  try {
+    const [am, as, af, ai] = await Promise.all([
+      readAsset(env, 'mkt_hist.json'),
+      readAsset(env, 'senti_hist.json'),
+      readAsset(env, 'fut_daily.json'),
+      readAsset(env, 'mkt_intra.json').catch(() => null),
+    ]);
+    if (!am || !as || !af) throw new Error('hist_not_ready');
+    const mkt = JSON.parse(await am.text());
+    const sn = JSON.parse(await as.text());
+    const fut = JSON.parse(await af.text());
+    let intra = null;
+    if (ai) { try { intra = JSON.parse(await ai.text()); } catch (e) { intra = null; } }
+    const d = mkt.d || [];
+    const n = d.length;
+    if (n < 60 || !(mkt.a && mkt.a.length === n)) throw new Error('mkt_hist 结构不完整');
+    if (!Array.isArray(sn.d) || sn.d.length !== n || sn.d[n - 1] !== d[n - 1]) {
+      throw new Error('senti_hist 与 mkt_hist 日期不对齐（' + (sn.d && sn.d[sn.d.length - 1]) + ' / ' + d[n - 1] + '）');
+    }
+    if (!Array.isArray(fut.d) || fut.d.length !== n || fut.d[n - 1] !== d[n - 1]) {
+      throw new Error('fut_daily 与 mkt_hist 日期不对齐（' + (fut.d && fut.d[fut.d.length - 1]) + ' / ' + d[n - 1] + '）');
+    }
+    const br = new Array(n).fill(null), sl = new Array(n).fill(null);
+    const rRed = new Array(n).fill(null), rBig = new Array(n).fill(null);
+    const stStill = new Array(n).fill(null), amtR = new Array(n).fill(null);
+    const pcrR = new Array(n).fill(null), c30 = new Array(n).fill(null), b5 = new Array(n).fill(null);
+    for (let i = 0; i < n; i++) {
+      const u = mkt.u[i], w = mkt.w[i];
+      if (u != null && w != null && u + w > 0) br[i] = u / (u + w);
+      if (sn.zt[i] != null && sn.touch[i] > 0) sl[i] = sn.zt[i] / sn.touch[i];
+      if (sn.red[i] != null) rRed[i] = sn.red[i] / 1000;
+      if (sn.big[i] != null) rBig[i] = sn.big[i] / 1000;
+      /* 昨日跌停池样本 <10 只时，一只继续跌停就是 10%+，噪声能左右分位——与
+         /api/senti 的状态判定同一门槛，不足就不入序列。 */
+      if (sn.ydtN[i] != null && sn.ydtN[i] >= 10 && sn.ydtStill[i] != null) stStill[i] = sn.ydtStill[i] / 1000;
+      if (i >= 20) {
+        let s = 0, c = 0;
+        for (let j = i - 20; j < i; j++) {
+          const x = mkt.a[j];
+          if (x != null && x > 0) { s += x; c++; }
+        }
+        if (c === 20 && mkt.a[i] > 0) amtR[i] = mkt.a[i] / (s / 20);
+      }
+      const pc = [];
+      /* 期指 4 个与期权 3 个先各自取均值、再 1:1 平均——两侧样本数不同
+         （4 vs 3），直接混在一起等权会让每个期权品种多占 1/21 的权重，
+         和原型试算的口径对不上（12-22 能差出 0.1 个百分点）。 */
+      let fsum = 0, fcnt = 0, osum = 0, ocnt = 0;
+      for (const p of ['IO', 'MO', 'HO']) {
+        const o = fut.opt && fut.opt[p];
+        if (o && o.pcr && o.pcr[i] != null) pc.push(o.pcr[i]);
+        if (o && o.cmp && o.cmp[i] != null) { osum += o.cmp[i]; ocnt++; }
+      }
+      for (const p of ['IF', 'IC', 'IH', 'IM']) {
+        const f = fut.fut && fut.fut[p];
+        if (f && f.cmp && f.cmp[i] != null) { fsum += f.cmp[i]; fcnt++; }
+      }
+      if (pc.length >= 2) pcrR[i] = fearAvg(pc);
+      /* 30 天恒定到期年化：4 个期指 + 3 个股指期权，两侧各取均值后 1:1，
+         cmp 是 30 天插值后的基差率（%），×365/30 即年化。 */
+      if (fcnt >= 3 && ocnt >= 2) c30[i] = ((fsum / fcnt) + (osum / ocnt)) * 365 / 60;
+    }
+    for (let i = 5; i < n; i++) {
+      if (c30[i] != null && c30[i - 5] != null) b5[i] = c30[i] - c30[i - 5];
+    }
+    const comp = { br: [], seal: [], prem: [], still: [], amt: [], pcr: [], basis: [] };
+    const tot = new Array(n).fill(null);
+    const KEYS = ['br', 'seal', 'prem', 'still', 'amt', 'pcr', 'basis'];
+    for (let i = 0; i < n; i++) {
+      comp.br[i] = fearRankAt(br, i);
+      comp.seal[i] = fearRankAt(sl, i);
+      const pr = fearRankAt(rRed, i), pb = fearRankAt(rBig, i);
+      comp.prem[i] = (pr == null || pb == null) ? null : +((pr + 100 - pb) / 2).toFixed(1);
+      const ps = fearRankAt(stStill, i);
+      comp.still[i] = ps == null ? null : +(100 - ps).toFixed(1);
+      comp.amt[i] = fearRankAt(amtR, i);
+      const pp = fearRankAt(pcrR, i);
+      comp.pcr[i] = pp == null ? null : +(100 - pp).toFixed(1);
+      comp.basis[i] = fearRankAt(b5, i);
+      const vs = [];
+      for (const k of KEYS) if (comp[k][i] != null) vs.push(comp[k][i]);
+      tot[i] = vs.length ? +(vs.reduce((s, x) => s + x, 0) / vs.length).toFixed(1) : null;
+    }
+    const valid = tot.filter((x) => x != null).length;
+    let first = '';
+    for (let i = 0; i < n; i++) if (tot[i] != null) { first = d[i]; break; }
+    out = {
+      ok: true,
+      d,
+      comp, tot,
+      raw: {
+        br: br.map((x) => x == null ? null : +x.toFixed(4)),
+        seal: sl.map((x) => x == null ? null : +x.toFixed(4)),
+        rRed: rRed.map((x) => x == null ? null : +x.toFixed(4)),
+        rBig: rBig.map((x) => x == null ? null : +x.toFixed(4)),
+        still: stStill.map((x) => x == null ? null : +x.toFixed(4)),
+        amt: amtR.map((x) => x == null ? null : +x.toFixed(4)),
+        pcr: pcrR.map((x) => x == null ? null : +x.toFixed(4)),
+        c30: c30.map((x) => x == null ? null : +x.toFixed(3)),
+        b5: b5.map((x) => x == null ? null : +x.toFixed(3)),
+        a: mkt.a,
+      },
+      prog: fearProg(intra),
+      meta: { n, last: d[n - 1], valid, first, ts: Date.now() },
+    };
+  } catch (e) {
+    out = { ok: false, error: 'fear_hist_failed', msg: String((e && e.message) || e), ts: Date.now() };
+  }
+  const res = json(out, out.ok ? 1800 : 60);
+  if (cache && out.ok) {
+    try { await cache.put(key, res.clone()); } catch (e) { /* 写缓存失败不影响返回 */ }
+  }
+  return res;
+}
+
 // ---------------------------------------------------------------- 路由
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -7717,6 +7912,11 @@ export default {
     if (p === '/api/futhist') {
       // 250 天基差基线（Actions 每天收盘后生成，data 分支静态文件）
       return serveFutHist(env);
+    }
+
+    if (p === '/api/fear') {
+      // 恐贪指数：只回 250 天静态分项分位与原始序列，盘中值由前端用已有接口拼
+      return serveFear(env);
     }
 
     if (p === '/api/all') {

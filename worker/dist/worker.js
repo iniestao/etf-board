@@ -1967,6 +1967,60 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
     transition-duration:.01ms!important;scroll-behavior:auto!important;
   }
 }
+/* ---- 恐贪指数 ----
+   放在「短线情绪」区块最上面：这张是 0–100 的合成分，下面 snt 卡是各分项的
+   原始读数。颜色语义沿用涨红跌绿：0 = 恐慌（绿）→ 100 = 贪婪（红）。 */
+.fear{margin:0 0 8px;padding:11px 13px 8px;background:var(--bg2);border:1px solid var(--line);border-radius:8px}
+.fearhd{display:flex;align-items:flex-end;gap:8px 22px;flex-wrap:wrap}
+.fearmain{display:flex;align-items:flex-end;gap:10px;min-width:0}
+.fearbig{font-size:46px;font-weight:700;line-height:.94;font-variant-numeric:tabular-nums;letter-spacing:-1.2px}
+.feartx{display:flex;flex-direction:column;gap:2px;padding-bottom:2px}
+.fearrow{display:flex;align-items:center;gap:6px}
+.fearcap{font-size:var(--fs-xs);color:var(--txt3);font-weight:600;letter-spacing:.2px}
+.fearband{font-style:normal;font-size:var(--fs-2xs);font-weight:700;padding:1px 6px;border-radius:4px;
+  border:1px solid var(--line);background:var(--bg3);color:var(--txt2);white-space:nowrap}
+.fearband.bd{color:var(--down-ink);background:var(--down-bg);border-color:var(--down-line)}
+.fearband.bu{color:var(--up-ink);background:var(--up-bg);border-color:var(--up-line)}
+.feardelta{font-size:var(--fs-2xs);color:var(--txt3);white-space:nowrap;font-variant-numeric:tabular-nums}
+.feardelta i{font-style:normal;font-weight:600}
+.feardelta i.up{color:var(--up)} .feardelta i.down{color:var(--down)}
+.fearscale{flex:1 1 320px;min-width:250px;position:relative;padding-top:18px;padding-bottom:2px}
+.fsbar{display:flex;height:9px;border-radius:5px;overflow:hidden}
+.fsbar i{display:block;flex:1 1 20%}
+.fsbar i:nth-child(1){background:#0b7d55}
+.fsbar i:nth-child(2){background:#6aa892}
+.fsbar i:nth-child(3){background:#b9c0cc}
+.fsbar i:nth-child(4){background:#d9877f}
+.fsbar i:nth-child(5){background:#c62f34}
+.fsmark{position:absolute;top:7px;height:15px;width:0;border-left:2px solid var(--txt)}
+.fsmark:before{content:'';position:absolute;left:-5px;top:0;border:5px solid transparent;border-top:0;border-bottom:7px solid var(--txt)}
+.fsmark span{position:absolute;left:6px;top:-13px;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums;
+  background:var(--txt);color:var(--bg2);padding:0 5px;border-radius:4px;white-space:nowrap;line-height:1.5}
+.fszones{display:flex;margin-top:6px;font-size:var(--fs-cap);color:var(--txt3)}
+.fszones span{flex:1 1 20%;text-align:center;border-left:1px solid var(--grid);white-space:nowrap}
+.fszones span:first-child{border-left:0}
+.fearcv{display:block;width:100%;height:104px;margin:7px 0 0;overflow:visible}
+.fearcv text{font-family:inherit}
+.fearcs{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:9px;margin-top:8px}
+@media(max-width:1150px){.fearcs{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:620px){.fearcs{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:560px){
+  /* 窄屏：昨收 / 较昨收 / 有效天数 这行字比卡片宽，允许折行但不裁字 */
+  .feardelta{white-space:normal;line-height:1.5}
+  .fearscale{min-width:0;flex-basis:100%}
+  .fszones span{font-size:9px}
+}
+.fcomp{min-width:0;border:1px solid var(--line);border-radius:7px;padding:6px 8px 5px;background:var(--bg1);--fc:var(--txt3)}
+.fcomp.f0{--fc:var(--down-ink)} .fcomp.f1{--fc:var(--down)} .fcomp.f2{--fc:var(--txt2)}
+.fcomp.f3{--fc:var(--up)} .fcomp.f4{--fc:var(--up-ink)}
+.fct{display:flex;align-items:baseline;gap:6px}
+.fct span{font-size:var(--fs-2xs);color:var(--txt2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fct b{margin-left:auto;font-size:17px;font-weight:700;font-variant-numeric:tabular-nums;color:var(--fc);line-height:1.2}
+.fbar{height:4px;border-radius:2px;background:var(--grid);margin:4px 0;overflow:hidden}
+.fbar i{display:block;height:100%;min-width:2px;border-radius:2px;background:var(--fc)}
+.fcn{font-size:var(--fs-cap);color:var(--txt3);line-height:1.5;min-height:2.9em}
+.fearft{margin-top:7px;font-size:var(--fs-cap);color:var(--txt3);line-height:1.6}
+.fearft b{color:var(--txt2);font-weight:600}
 </style>
 </head>
 <body>
@@ -1998,6 +2052,7 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
 <div class="sec" id="sentiSec">
   <div class="sechd"><b>短线情绪</b><span class="n" id="sentiN">-</span>
     <span class="sync" id="btnSenti" title="丢掉缓存，按最新行情重算">重算</span></div>
+  <div id="fearWrap"><div class="empty">正在读取恐贪指数…</div></div>
   <div id="sentiBody"><div class="empty">正在读取情绪数据…</div></div>
 </div>
 
@@ -2913,6 +2968,7 @@ function repaintSenti(){
        不写这一句，读者会以为整块是 11-20 那天生成的。 */
     stampN('sentiN', st, 'daily');
   }
+  paintFear();                     // 情绪数据一换，恐贪指数的实时分项也要跟着重算
 }
 
 function loadSenti(force){
@@ -2984,6 +3040,333 @@ function loadSentiCurve(){
    没有「当前涨停 N 家」与「历史此刻 N 家」并排：两者口径不同（前者是收盘仍
    封住的，后者是到此刻曾触板的），并排一定会被读成两个平行的事实。同刻对照
    只挂在曾触板上——那才是能精确重建的那个量。 */
+/* ---- 恐贪指数 ----
+   「短线情绪」区块最上面那张合成分。250 天分项分位与原始序列来自 /api/fear；
+   盘中的原始值直接取 SENTI / MKT_NOW / FUT——页面本来就在轮询这三个接口，
+   不再单开上游。分位规则必须和服务端 fearRankAt 一致：<=、近 250 个有效值、
+   样本 <60 不出分；一个用 <、一个用 <= 就会差出一两分。 */
+var FEAR = null, FEAR_REQ = false, FEAR_RETRY = null, FEAR_AT = 0;
+
+function fearMean(a){
+  var s = 0, c = 0;
+  for (var i = 0; i < a.length; i++){ var x = a[i]; if (x != null && isFinite(x)){ s += x; c++; } }
+  return c ? s / c : null;
+}
+function fearRank(arr, v){
+  if (!arr || arr.length < 60 || v == null || !isFinite(v)) return null;
+  var c = 0, n = 0;
+  for (var i = 0; i < arr.length; i++){
+    var x = arr[i];
+    if (x == null || !isFinite(x)) continue;
+    n++; if (x <= v) c++;
+  }
+  return n >= 60 ? c / n * 100 : null;
+}
+function fearCls(s){ return s == null ? 'f2' : s < 20 ? 'f0' : s < 40 ? 'f1' : s < 60 ? 'f2' : s < 80 ? 'f3' : 'f4'; }
+function fearBand(s){
+  if (s == null) return ['—', ''];
+  if (s < 20) return ['极度恐慌', 'bd'];
+  if (s < 40) return ['恐慌', 'bd'];
+  if (s < 60) return ['中性', ''];
+  if (s < 80) return ['贪婪', 'bu'];
+  return ['极度贪婪', 'bu'];
+}
+function fearSnapMin(M){
+  if (M && M.snapAt){
+    var p = String(M.snapAt).split(':');
+    if (p.length === 2){
+      var hh = parseInt(p[0], 10), mm = parseInt(p[1], 10);
+      if (isFinite(hh) && isFinite(mm)) return hh * 60 + mm;
+    }
+  }
+  var d = new Date();
+  return d.getHours() * 60 + d.getMinutes();
+}
+/* 盘中成交额折算：用 /api/fear 带回来的分时进度（4 天平均的分钟累计占比）。
+   09:45 前不启用——此时进度只有 0.15 左右，任何数除以它都会被放大成「放量」。 */
+function fearProgAt(H, M){
+  if (!M || M.mode !== 'live') return 1;
+  var mm = fearSnapMin(M);
+  if (mm < 585) return 0;
+  if (H.prog && H.prog.length){
+    var k = mm - 570;
+    if (k < 0) return 0;
+    if (k >= H.prog.length) return 1;
+    return H.prog[k];
+  }
+  return dayProgress();
+}
+
+function fearCalc(){
+  var H = FEAR, S = SENTI, M = MKT_NOW, F = FUT;
+  if (!H || !H.ok) return null;
+  if (!M || !S) return null;             // 两个核心实时源没到，先不显示半份分
+  var R = H.raw || {};
+  /* 历史日档是否已经把「今天」写进去了（盘后管线追平 / 次日早间快照）。
+     是的话，20 日均额和 5 日基差基准都要往前挪一格，否则今天会被当成自己的基准。 */
+  var todayInHist = !!(M.d && H.d && H.d[H.d.length - 1] === M.d);
+  var out = [];
+  function push(k, label, s, raw){
+    out.push({ k: k, label: label, s: (s == null || !isFinite(s)) ? null : Math.round(s * 10) / 10, raw: raw });
+  }
+  /* 1 涨跌宽度 */
+  if (M.stockUp != null && M.stockDn != null && (M.stockUp + M.stockDn) > 0){
+    var br = M.stockUp / (M.stockUp + M.stockDn);
+    push('br', '涨跌宽度', fearRank(R.br, br),
+      '上涨 ' + M.stockUp + ' / 下跌 ' + M.stockDn + ' = ' + (br * 100).toFixed(1) + '%');
+  } else push('br', '涨跌宽度', null, '全市场快照缺家数');
+  /* 2 封板率 */
+  if (S.zt != null && S.touch > 0){
+    var slv = S.zt / S.touch;
+    push('seal', '封板率', fearRank(R.seal, slv),
+      '涨停 ' + S.zt + ' / 曾触板 ' + S.touch + ' = ' + (slv * 100).toFixed(1) + '%');
+  } else push('seal', '封板率', null, S.touch === 0 ? '今日无曾触板' : '等待情绪快照');
+  /* 3 昨涨停池承接 = 红盘率分位 与 大面率分位反号 的平均 */
+  if (S.prem && S.prem.n > 0 && S.prem.red != null && S.prem.big != null){
+    var pr = fearRank(R.rRed, S.prem.red / 100), pb = fearRank(R.rBig, S.prem.big / 100);
+    push('prem', '昨涨停池承接', (pr == null || pb == null) ? null : (pr + 100 - pb) / 2,
+      '红盘 ' + S.prem.red + '% · 大面 ' + S.prem.big + '%（' + S.prem.n + ' 只）');
+  } else push('prem', '昨涨停池承接', null, '昨日涨停池样本不足');
+  /* 4 昨跌停池承接；样本不足 10 只跳过（一只继续跌停就是 10%+） */
+  if (S.yprem && S.yprem.n >= 10 && S.yprem.still != null){
+    var ps = fearRank(R.still, S.yprem.still / 100);
+    push('still', '昨跌停池承接', ps == null ? null : 100 - ps,
+      '仍跌停 ' + S.yprem.still + '%（' + S.yprem.n + ' 只）');
+  } else if (S.yprem) push('still', '昨跌停池承接', null, '样本 ' + S.yprem.n + ' 只 · 不足 10 只跳过');
+  else push('still', '昨跌停池承接', null, '昨日无跌停');
+  /* 5 量能比：成交额 ÷ 前 20 日均额。盘中按分时进度折算出全天估算 */
+  if (M.amt > 0 && R.a && R.a.length >= 20){
+    var aBase = todayInHist ? R.a.slice(-21, -1) : R.a.slice(-20);
+    var m20 = aBase.length >= 20 ? fearMean(aBase) : null;
+    var pg = fearProgAt(H, M);
+    var mmn = fearSnapMin(M);
+    if (pg > 0.15 && m20 > 0 && (M.mode !== 'live' || mmn >= 585)){
+      var est = M.amt / pg;
+      var rr = est / m20;
+      push('amt', '量能比', fearRank(R.amt, rr),
+        rr.toFixed(2) + '× 20 日均（' + (M.mode === 'live' ? '估全天 ' : '全天 ') + fyamt(est) + '）');
+    } else push('amt', '量能比', null, '09:45 前不计');
+  } else push('amt', '量能比', null, '成交额缺数');
+  /* 6 基差：30 天恒定到期年化的 5 日变化分位；水平值只展示、不进分 */
+  var fv = [], ov = [];
+  if (F && F.cm && F.opt){
+    var fp = ['IF', 'IC', 'IH', 'IM'];
+    for (var fi = 0; fi < fp.length; fi++){ var c1 = F.cm[fp[fi]]; if (c1 && c1.v != null) fv.push(c1.v); }
+    var op = ['IO', 'MO', 'HO'];
+    for (var oi = 0; oi < op.length; oi++){
+      var rws = F.opt.filter(function(x){ return x.p === op[oi] && x.bp != null && x.dte > 0; })
+        .sort(function(a, b){ return a.dte - b.dte; });
+      if (!rws.length) continue;
+      var bp30 = null;
+      if (rws[0].dte > 30) bp30 = rws[0].bp;
+      else {
+        for (var rj = 0; rj < rws.length - 1; rj++){
+          if (rws[rj].dte <= 30 && rws[rj + 1].dte >= 30){
+            bp30 = rws[rj].bp + (rws[rj + 1].bp - rws[rj].bp) * (30 - rws[rj].dte) / (rws[rj + 1].dte - rws[rj].dte);
+            break;
+          }
+        }
+        if (bp30 == null) bp30 = rws[rws.length - 1].bp;
+      }
+      ov.push(bp30);
+    }
+  }
+  var cbi = (R.c30 ? R.c30.length : 0) - (todayInHist ? 6 : 5);
+  var cbase = R.c30 && cbi >= 0 ? R.c30[cbi] : null;
+  if (F && fv.length >= 3 && ov.length >= 2 && cbase != null){
+    var fm = fearMean(fv), om = fearMean(ov);
+    var liveC = (fm + om) * 365 / 60;
+    var chg = liveC - cbase;
+    var bdir = chg >= 0 ? (liveC < 0 ? '贴水收窄' : '升水走阔') : (liveC < 0 ? '贴水走阔' : '升水收窄');
+    push('basis', '基差 · 30d', fearRank(R.b5, chg),
+      '30d ' + liveC.toFixed(2) + '% · 5日 ' + (chg >= 0 ? '+' : '') + chg.toFixed(2) + 'pct（' + bdir + '）');
+  } else push('basis', '基差 · 30d', null, '等待期指/期权实时');
+  /* 7 期权 PCR 近月，反向计分 */
+  var pcs = [];
+  if (F && F.opt && F.opt.length){
+    var pp = ['IO', 'MO', 'HO'];
+    for (var pi = 0; pi < pp.length; pi++){
+      var prs = F.opt.filter(function(x){ return x.p === pp[pi] && x.pcr != null; })
+        .sort(function(a, b){ return a.dte - b.dte; });
+      if (prs.length) pcs.push(prs[0].pcr);
+    }
+  }
+  if (pcs.length >= 2){
+    var pv = fearMean(pcs), ppc = fearRank(R.pcr, pv);
+    push('pcr', '期权 PCR', ppc == null ? null : 100 - ppc,
+      'IO/MO/HO 近月 ' + pcs.map(function(x){ return (+x).toFixed(2); }).join(' / ') + ' → ' + pv.toFixed(2));
+  } else push('pcr', '期权 PCR', null, '等待期权链');
+  var vs = [];
+  for (var vi = 0; vi < out.length; vi++) if (out[vi].s != null) vs.push(out[vi].s);
+  var total = vs.length ? Math.round(vs.reduce(function(a, b){ return a + b; }, 0) / vs.length * 10) / 10 : null;
+  /* 昨收：日档最后一条若已是今天（盘后管线追平），往前退一格 */
+  var hi = H.d.length - 1;
+  if (M.d && H.d[hi] === M.d) hi--;
+  var yc = hi >= 0 ? H.tot[hi] : null;
+  return {
+    total: total, comps: out, yclose: yc,
+    delta: (total != null && yc != null) ? Math.round((total - yc) * 10) / 10 : null,
+    valid: H.meta ? H.meta.valid : null,
+    when: (M.mode === 'live' && M.snapAt) ? (M.snapAt + ' 盘中估算') : (M.mode === 'close' ? ((M.d || '').slice(5) + ' 收盘') : ''),
+    ncomp: vs.length,
+  };
+}
+
+function fearSparkPts(H, live, today){
+  var idx = [];
+  for (var i = 0; i < H.tot.length; i++) if (H.tot[i] != null) idx.push(i);
+  var lastIsToday = !!(today && H.d[H.d.length - 1] === today);
+  var take = lastIsToday ? idx.slice(-61, -1) : idx.slice(-60);
+  var pts = [];
+  for (var k = 0; k < take.length; k++) pts.push({ d: H.d[take[k]], v: H.tot[take[k]], live: false });
+  if (live != null) pts.push({ d: today || '', v: live, live: true });
+  else if (lastIsToday && idx.length){ var li = idx[idx.length - 1]; pts.push({ d: H.d[li], v: H.tot[li], live: false }); }
+  return pts;
+}
+
+function fearSvg(pts, W){
+  var n = pts.length;
+  if (n < 2) return '';
+  var x0 = 34, x1 = W - 8, yb = 92, k = 0.8;
+  function X(i){ return x0 + (x1 - x0) * i / (n - 1); }
+  function Y(v){ return yb - v * k; }
+  var line = '', fill = 'M ' + X(0).toFixed(1) + ',' + yb, i;
+  for (i = 0; i < n; i++){
+    var px = X(i).toFixed(1), py = Y(pts[i].v).toFixed(1);
+    line += (i ? ' L ' : 'M ') + px + ',' + py;
+    fill += ' L ' + px + ',' + py;
+  }
+  fill += ' L ' + X(n - 1).toFixed(1) + ',' + yb + ' Z';
+  var h = '<svg class="fearcv" viewBox="0 0 ' + W + ' 110" preserveAspectRatio="none">'
+    + '<defs><linearGradient id="fgd" x1="0" y1="0" x2="1" y2="0">'
+    + '<stop offset="0" stop-color="#0b7d55" stop-opacity=".14"/><stop offset=".5" stop-color="#8b95a5" stop-opacity=".08"/>'
+    + '<stop offset="1" stop-color="#c62f34" stop-opacity=".14"/></linearGradient></defs>'
+    + '<rect x="' + x0 + '" y="12" width="' + (x1 - x0) + '" height="80" fill="url(#fgd)"/>'
+    + '<g stroke="var(--grid)" stroke-width="1">';
+  [20, 40, 60, 80].forEach(function(v){ var y = Y(v).toFixed(0); h += '<line x1="' + x0 + '" x2="' + x1 + '" y1="' + y + '" y2="' + y + '"/>'; });
+  h += '</g>';
+  [20, 40, 60, 80].forEach(function(v){ h += '<text x="' + (x0 - 4) + '" y="' + (Y(v) + 3).toFixed(0) + '" text-anchor="end" font-size="10" fill="var(--txt3)">' + v + '</text>'; });
+  h += '<path d="' + fill + '" fill="rgba(37,99,235,.06)"/>'
+    + '<path d="' + line + '" fill="none" stroke="#2563eb" stroke-width="1.6"/>';
+  if (pts[n - 1].live){
+    h += '<path d="M ' + X(n - 2).toFixed(1) + ',' + Y(pts[n - 2].v).toFixed(1) + ' L ' + X(n - 1).toFixed(1) + ',' + Y(pts[n - 1].v).toFixed(1)
+      + '" fill="none" stroke="#2563eb" stroke-width="1.6" stroke-dasharray="3 3"/>'
+      + '<circle cx="' + X(n - 1).toFixed(1) + '" cy="' + Y(pts[n - 1].v).toFixed(1) + '" r="3.2" fill="#2563eb"/>';
+  }
+  var imin = -1, imax = -1;
+  for (i = 0; i < n; i++){
+    if (pts[i].live) continue;
+    if (imin < 0 || pts[i].v < pts[imin].v) imin = i;
+    if (imax < 0 || pts[i].v > pts[imax].v) imax = i;
+  }
+  function mark(ix, up){
+    if (ix < 0) return '';
+    var x = X(ix), y = Y(pts[ix].v);
+    if (x < x0 + 45 || x > x1 - 70) return '';
+    var col = up ? 'var(--up)' : 'var(--down)';
+    var ty = up ? Math.max(9, y - 7) : Math.min(106, y + 14);
+    return '<circle cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="2.6" fill="' + col + '"/>'
+      + '<text x="' + x.toFixed(1) + '" y="' + ty.toFixed(0) + '" text-anchor="middle" font-size="10" fill="' + col + '">'
+      + pts[ix].d.slice(5) + ' ' + pts[ix].v.toFixed(1) + '</text>';
+  }
+  h += mark(imin, false) + mark(imax, true);
+  var last = pts[n - 1];
+  if (last.live) h += '<text x="' + (W - 6) + '" y="9" text-anchor="end" font-size="10" fill="#2563eb">此刻 ' + last.v.toFixed(1) + '</text>';
+  h += '<text x="' + x0 + '" y="106" font-size="10" fill="var(--txt3)">' + pts[0].d.slice(5) + '</text>'
+    + '<text x="' + x1 + '" y="106" text-anchor="end" font-size="10" fill="var(--txt3)">' + (last.d ? last.d.slice(5) : '') + '</text>';
+  return h + '</svg>';
+}
+
+function fearHtml(C){
+  var H = FEAR, M = MKT_NOW;
+  var box = document.getElementById('fearWrap');
+  var host = box ? box.clientWidth : 900;
+  var W = Math.max(560, Math.min(1500, (host || 900) - 30));
+  var pts = fearSparkPts(H, C.total, (M && M.d) || '');
+  var bd = fearBand(C.total);
+  var h = '<div class="fear" id="fearCard"><div class="fearhd">'
+    + '<div class="fearmain"><b class="fearbig">' + C.total.toFixed(1) + '</b><div class="feartx">'
+    + '<div class="fearrow"><span class="fearcap">恐贪指数</span><em class="fearband ' + bd[1] + '">' + bd[0] + '</em></div>'
+    + '<div class="feardelta">';
+  if (C.yclose != null && C.delta != null){
+    h += '昨收 ' + C.yclose.toFixed(1) + ' · 较昨收 <i class="' + (C.delta >= 0 ? 'up' : 'down') + '">'
+      + (C.delta >= 0 ? '+' : '') + C.delta.toFixed(1) + '</i>';
+  }
+  if (C.valid) h += (C.yclose != null ? ' · ' : '') + '近 ' + C.valid + ' 个交易日有效';
+  if (C.when) h += ' · ' + esc(C.when);
+  h += '</div></div></div>';
+  h += '<div class="fearscale"><div class="fsbar"><i></i><i></i><i></i><i></i><i></i></div>'
+    + '<div class="fsmark" style="left:' + C.total + '%"><span>' + C.total.toFixed(1) + '</span></div>'
+    + '<div class="fszones"><span>极度恐慌</span><span>恐慌</span><span>中性</span><span>贪婪</span><span>极度贪婪</span></div></div>';
+  h += '</div>';
+  h += fearSvg(pts, W);
+  h += '<div class="fearcs">';
+  for (var i = 0; i < C.comps.length; i++){
+    var c = C.comps[i];
+    h += '<div class="fcomp ' + fearCls(c.s) + '"><div class="fct"><span>' + c.label + '</span><b>'
+      + (c.s == null ? '—' : c.s.toFixed(1)) + '</b></div>'
+      + '<div class="fbar"><i style="width:' + (c.s == null ? 0 : Math.max(0, Math.min(100, c.s))) + '%"></i></div>'
+      + '<div class="fcn">' + c.raw + '</div></div>';
+  }
+  h += '</div>';
+  h += '<div class="fearft">分项 = 近 250 个交易日滚动分位（样本不足 60 天不出分），等权平均；缺失项剔除后剩余权重归一。'
+    + '<b>基差分项计分 = 30 天恒定到期年化的 5 日变化分位</b>，水平值只在卡片里展示、不进分——分红季与交割周会系统性压低水平。'
+    + (C.ncomp < 7 ? ' · 当前 ' + C.ncomp + '/7 项有数' : '')
+    + '</div></div>';
+  return h;
+}
+
+function paintFear(){
+  var box = document.getElementById('fearWrap');
+  if (!box) return;
+  if (!FEAR){
+    if (!FEAR_REQ) loadFear();
+    return;
+  }
+  if (!FEAR.ok){
+    box.innerHTML = '<div class="fear"><div class="empty">恐贪指数历史暂不可用（' + esc(FEAR.error || '') + '）</div></div>';
+    return;
+  }
+  var C = fearCalc();
+  if (!C || C.total == null){
+    box.innerHTML = '<div class="fear"><div class="empty">正在读取实时行情…</div></div>';
+    return;
+  }
+  /* 期货还没回来时先别出分：基差和 PCR 两项缺席，总分会在几秒内从 5 项均值跳到 7 项均值 */
+  if (!FUT && !FUT_TRIED){
+    box.innerHTML = '<div class="fear"><div class="empty">正在读取期货行情…</div></div>';
+    return;
+  }
+  box.innerHTML = fearHtml(C);
+}
+
+function loadFear(){
+  if (FEAR_REQ) return;
+  if (FEAR && FEAR.ok && Date.now() - FEAR_AT < 60000) return;
+  FEAR_REQ = true;
+  fetch('/api/fear', { cache: 'no-store' }).then(function(r){ return r.json(); }).then(function(j){
+    FEAR_REQ = false;
+    if (j && j.ok && j.d && j.tot){ FEAR = j; FEAR_AT = Date.now(); }
+    else if (!FEAR){
+      FEAR = { ok: false, error: (j && (j.error || j.msg)) || '数据为空' };
+      FEAR_AT = Date.now();
+    }
+    paintFear();
+  }).catch(function(){
+    FEAR_REQ = false;
+    if (!FEAR) FEAR = { ok: false, error: '接口读取失败' };
+    paintFear();
+    if (!FEAR_RETRY) FEAR_RETRY = setTimeout(function(){ FEAR_RETRY = null; FEAR = null; loadFear(); }, 20000);
+  });
+}
+
+/* 窗口宽度变了，曲线 viewBox 要按新容器宽度重画，不然会被拉扁/压扁 */
+var _fearRz = 0;
+window.addEventListener('resize', function(){
+  clearTimeout(_fearRz);
+  _fearRz = setTimeout(function(){ paintFear(); }, 300);
+});
+
 function sentiCard(){
   var S = SENTI;
   if (!S || !S.ok){
@@ -3870,6 +4253,7 @@ function loadMktSnap(force){
     if (j.hist && j.hist.d && j.hist.d.length >= 60) MKT_HIST = j.hist;
     repaintQuad();
     paintAamt();
+    paintFear();                   // 全市场家数/成交额变了，恐贪指数跟着重算
     return MKT_NOW;
   }).catch(function(){
     // 失败时卡片显示的是基线最后一天（日期标签会写明是哪天），不会有错数。
@@ -12096,7 +12480,7 @@ function toggleTheme(){
      /api/futhist  Actions 生成的 250 天基线
    任何一块挂了只影响自己那张卡，整块不消失——这是这个页面一贯的处理方式。 */
 var FUT = null, FUTOPT = {}, FUTHIST = null;
-var FUT_BUSY = false, FUT_OPT_BUSY = false;
+var FUT_BUSY = false, FUT_OPT_BUSY = false, FUT_TRIED = false;   // TRIED：首次请求已回过（成功或失败）
 var FUT_TAB = 'live', FUT_HP = 'IF', FUT_HM = 'cmp';
 /* 基差历史的 ETF 期权组。历史上限受数据源限制（见 pipeline/gen_fut_daily.mjs 注释）：
    已到期合约没有可回查的行情，只能从上线那天起一天记一条，所以这组的曲线会短很多。
@@ -12184,6 +12568,8 @@ function futBaseNote(){
 }
 
 function futFail(msg){
+  FUT_TRIED = true;
+  paintFear();                     // 期货挂了也要让恐贪卡退出「等待期货」，按 5/7 项出分
   var box = document.getElementById('futBasis');
   if (box){
     box.innerHTML = '<div class="lerr"><b>衍生品行情没读上来</b><span>' + esc(msg || '') + '</span>'
@@ -12200,9 +12586,11 @@ function loadFut(){
   FUT_BUSY = true;
   fetch('/api/fut').then(function(r){ return r.json(); }).then(function(j){
     FUT_BUSY = false;
+    FUT_TRIED = true;
     if (!j || !j.ok){ futFail((j && j.error) || '返回为空'); return; }
     FUT = j;
     renderFutAll();
+    paintFear();                   // 基差 / PCR 的实时值来自 /api/fut
   }).catch(function(e){
     FUT_BUSY = false;
     futFail(e && e.message || String(e));
@@ -12838,7 +13226,7 @@ function futHoverOff(){
 
 function futInit(){
   var btn = document.getElementById('btnFut');
-  if (btn) btn.onclick = function(){ FUT = null; loadFut(); loadFutOpt('main'); if (FUTHIST) loadFutHist(); };
+  if (btn) btn.onclick = function(){ FUT = null; FUT_TRIED = false; paintFear(); loadFut(); loadFutOpt('main'); if (FUTHIST) loadFutHist(); };
   var tabs = document.getElementById('futPosTabs');
   if (tabs) tabs.addEventListener('click', function(e){
     var t = e.target && e.target.closest ? e.target.closest('.mtab') : null;
@@ -13043,6 +13431,9 @@ function markHS(){
   window.addEventListener('orientationchange', later, { passive: true });
 })();
 clock(); setInterval(clock, 1000);
+/* 恐贪指数的 250 天历史每天收盘后才会换一份；5 分钟拉一次就够，盘后管线
+   追平当天数据时页面不用整页刷新也能跟上。 */
+setInterval(function(){ if (!document.hidden) loadFear(); }, 300000);
 
 renderTrigCount();
 loadOvernight();
@@ -13079,6 +13470,7 @@ if (HELP_MODE){
   paintAamt();                  // 先用内联基线的最后一天顶上，接口回来再换实时值
   loadMktSnap();
   loadSenti();                  // 与上面并行：两张卡片各走各的接口，互不等待
+  loadFear();                   // 恐贪指数的 250 天历史（静态文件），与上面并行
   futInit();                    // 期指这块不依赖全市场行情，先发出去
   loadFull().then(function(){
     renderCounts();
@@ -19034,7 +19426,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-12-23T03:27:04Z 1a1fa558-dirty';
+const INLINE_BUILD = '2026-12-23T05:00:49Z 3f4d5725-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;
@@ -20718,6 +21110,201 @@ async function serveFutHist(env) {
   return res;
 }
 
+/* ---------------------------------------------------------------- 恐贪指数
+ * 7 个分项各取「近 250 个交易日滚动分位」后等权平均，越高越贪婪：
+ *   涨跌宽度 / 封板率 / 昨涨停池承接 / 昨跌停池承接 / 量能比 / 基差 / 期权 PCR
+ *
+ * 基差分项为什么是「变化」不是「水平」：基差水平被分红除权季（5–8 月贴水
+ * 系统性加深）、交割周年化锯齿、中性策略规模这些慢周期主导。原型用水平
+ * 分位时 156 个有效日里 37% 落在 <20、只有 4% 在 >80，5–6 月月均只有 14–16
+ * 分——那是季节，不是恐慌。改成 30 天恒定到期年化的 5 日变化分位后，五档
+ * 占比 19/21/20/20/20%，极值仍在。水平值只在前端卡片展示，不进分。
+ *
+ * 本接口只回「静态历史」：每日分项分位、合成分、算分位用的原始序列。
+ * 盘中今天的原始值由前端从 /api/mkt、/api/senti、/api/fut 已有的响应里取
+ * （这三个接口页面本来就在轮询，不再多打一次上游），用同一套 rank 规则算。
+ * 原始值序列和当日值必须同口径，混了就出系统偏差——2026-12-23 试算过。
+ */
+function fearAvg(a) {
+  let s = 0, c = 0;
+  for (let i = 0; i < a.length; i++) { const x = a[i]; if (x != null && isFinite(x)) { s += x; c++; } }
+  return c ? s / c : null;
+}
+/** arr[i] 在 arr[0..i] 最近 250 个有效值里的分位（0–100）。样本 <60 不出分。 */
+function fearRankAt(arr, i) {
+  const v = arr[i];
+  if (v == null || !isFinite(v)) return null;
+  let c = 0, m = 0;
+  for (let j = i; j >= 0 && m < 250; j--) {
+    const x = arr[j];
+    if (x == null || !isFinite(x)) continue;
+    m++;
+    if (x <= v) c++;
+  }
+  if (m < 60) return null;
+  return +(c / m * 100).toFixed(1);
+}
+/** 成交额分时进度：把 09:30–15:00 每个交易分钟的累计占比按日平均。
+ *  用 /api/mkt 的分钟累计回溯（mkt_intra.json，4 天）算，而不是线性 240 分钟：
+ *  早盘和尾盘量集中，11:30 实际已走完全天的 ~63%，线性只有 50%——用线性折算
+ *  量能比分位会系统性偏高。午休时段停在 11:30 的值。 */
+function fearProg(intra) {
+  if (!intra || !Array.isArray(intra.days) || !intra.days.length) return null;
+  const acc = new Map();
+  let days = 0;
+  for (const g of intra.days) {
+    if (!g || !Array.isArray(g.at) || !Array.isArray(g.a) || !g.a.length) continue;
+    const fin = g.a[g.a.length - 1];
+    if (!(fin > 0)) continue;
+    days++;
+    for (let k = 0; k < g.at.length; k++) {
+      const x = g.a[k];
+      if (x == null) continue;
+      const at = g.at[k], mm = Math.floor(at / 100) * 60 + (at % 100);
+      if (mm < 570 || mm > 900) continue;
+      let e = acc.get(mm);
+      if (!e) { e = [0, 0]; acc.set(mm, e); }
+      e[0] += x / fin; e[1]++;
+    }
+  }
+  if (!days) return null;
+  const out = [];
+  let last = 0;
+  for (let mm = 570; mm <= 900; mm++) {
+    const e = acc.get(mm);
+    let v = e ? e[0] / e[1] : last;
+    if (v < last) v = last;        // 多日平均后偶尔有 0.1% 的回退，单调化
+    if (v > 1) v = 1;
+    if (mm === 570) v = 0;
+    last = v;
+    out.push(+v.toFixed(4));
+  }
+  out[out.length - 1] = 1;
+  return out;
+}
+
+async function serveFear(env) {
+  const cache = await getCache();
+  const key = new Request('https://etf.internal/fear/v1', { method: 'GET' });
+  if (cache) {
+    try { const hit = await cache.match(key); if (hit) return hit; } catch (e) { /* 缓存读失败回源 */ }
+  }
+  let out;
+  try {
+    const [am, as, af, ai] = await Promise.all([
+      readAsset(env, 'mkt_hist.json'),
+      readAsset(env, 'senti_hist.json'),
+      readAsset(env, 'fut_daily.json'),
+      readAsset(env, 'mkt_intra.json').catch(() => null),
+    ]);
+    if (!am || !as || !af) throw new Error('hist_not_ready');
+    const mkt = JSON.parse(await am.text());
+    const sn = JSON.parse(await as.text());
+    const fut = JSON.parse(await af.text());
+    let intra = null;
+    if (ai) { try { intra = JSON.parse(await ai.text()); } catch (e) { intra = null; } }
+    const d = mkt.d || [];
+    const n = d.length;
+    if (n < 60 || !(mkt.a && mkt.a.length === n)) throw new Error('mkt_hist 结构不完整');
+    if (!Array.isArray(sn.d) || sn.d.length !== n || sn.d[n - 1] !== d[n - 1]) {
+      throw new Error('senti_hist 与 mkt_hist 日期不对齐（' + (sn.d && sn.d[sn.d.length - 1]) + ' / ' + d[n - 1] + '）');
+    }
+    if (!Array.isArray(fut.d) || fut.d.length !== n || fut.d[n - 1] !== d[n - 1]) {
+      throw new Error('fut_daily 与 mkt_hist 日期不对齐（' + (fut.d && fut.d[fut.d.length - 1]) + ' / ' + d[n - 1] + '）');
+    }
+    const br = new Array(n).fill(null), sl = new Array(n).fill(null);
+    const rRed = new Array(n).fill(null), rBig = new Array(n).fill(null);
+    const stStill = new Array(n).fill(null), amtR = new Array(n).fill(null);
+    const pcrR = new Array(n).fill(null), c30 = new Array(n).fill(null), b5 = new Array(n).fill(null);
+    for (let i = 0; i < n; i++) {
+      const u = mkt.u[i], w = mkt.w[i];
+      if (u != null && w != null && u + w > 0) br[i] = u / (u + w);
+      if (sn.zt[i] != null && sn.touch[i] > 0) sl[i] = sn.zt[i] / sn.touch[i];
+      if (sn.red[i] != null) rRed[i] = sn.red[i] / 1000;
+      if (sn.big[i] != null) rBig[i] = sn.big[i] / 1000;
+      /* 昨日跌停池样本 <10 只时，一只继续跌停就是 10%+，噪声能左右分位——与
+         /api/senti 的状态判定同一门槛，不足就不入序列。 */
+      if (sn.ydtN[i] != null && sn.ydtN[i] >= 10 && sn.ydtStill[i] != null) stStill[i] = sn.ydtStill[i] / 1000;
+      if (i >= 20) {
+        let s = 0, c = 0;
+        for (let j = i - 20; j < i; j++) {
+          const x = mkt.a[j];
+          if (x != null && x > 0) { s += x; c++; }
+        }
+        if (c === 20 && mkt.a[i] > 0) amtR[i] = mkt.a[i] / (s / 20);
+      }
+      const pc = [];
+      /* 期指 4 个与期权 3 个先各自取均值、再 1:1 平均——两侧样本数不同
+         （4 vs 3），直接混在一起等权会让每个期权品种多占 1/21 的权重，
+         和原型试算的口径对不上（12-22 能差出 0.1 个百分点）。 */
+      let fsum = 0, fcnt = 0, osum = 0, ocnt = 0;
+      for (const p of ['IO', 'MO', 'HO']) {
+        const o = fut.opt && fut.opt[p];
+        if (o && o.pcr && o.pcr[i] != null) pc.push(o.pcr[i]);
+        if (o && o.cmp && o.cmp[i] != null) { osum += o.cmp[i]; ocnt++; }
+      }
+      for (const p of ['IF', 'IC', 'IH', 'IM']) {
+        const f = fut.fut && fut.fut[p];
+        if (f && f.cmp && f.cmp[i] != null) { fsum += f.cmp[i]; fcnt++; }
+      }
+      if (pc.length >= 2) pcrR[i] = fearAvg(pc);
+      /* 30 天恒定到期年化：4 个期指 + 3 个股指期权，两侧各取均值后 1:1，
+         cmp 是 30 天插值后的基差率（%），×365/30 即年化。 */
+      if (fcnt >= 3 && ocnt >= 2) c30[i] = ((fsum / fcnt) + (osum / ocnt)) * 365 / 60;
+    }
+    for (let i = 5; i < n; i++) {
+      if (c30[i] != null && c30[i - 5] != null) b5[i] = c30[i] - c30[i - 5];
+    }
+    const comp = { br: [], seal: [], prem: [], still: [], amt: [], pcr: [], basis: [] };
+    const tot = new Array(n).fill(null);
+    const KEYS = ['br', 'seal', 'prem', 'still', 'amt', 'pcr', 'basis'];
+    for (let i = 0; i < n; i++) {
+      comp.br[i] = fearRankAt(br, i);
+      comp.seal[i] = fearRankAt(sl, i);
+      const pr = fearRankAt(rRed, i), pb = fearRankAt(rBig, i);
+      comp.prem[i] = (pr == null || pb == null) ? null : +((pr + 100 - pb) / 2).toFixed(1);
+      const ps = fearRankAt(stStill, i);
+      comp.still[i] = ps == null ? null : +(100 - ps).toFixed(1);
+      comp.amt[i] = fearRankAt(amtR, i);
+      const pp = fearRankAt(pcrR, i);
+      comp.pcr[i] = pp == null ? null : +(100 - pp).toFixed(1);
+      comp.basis[i] = fearRankAt(b5, i);
+      const vs = [];
+      for (const k of KEYS) if (comp[k][i] != null) vs.push(comp[k][i]);
+      tot[i] = vs.length ? +(vs.reduce((s, x) => s + x, 0) / vs.length).toFixed(1) : null;
+    }
+    const valid = tot.filter((x) => x != null).length;
+    let first = '';
+    for (let i = 0; i < n; i++) if (tot[i] != null) { first = d[i]; break; }
+    out = {
+      ok: true,
+      d,
+      comp, tot,
+      raw: {
+        br: br.map((x) => x == null ? null : +x.toFixed(4)),
+        seal: sl.map((x) => x == null ? null : +x.toFixed(4)),
+        rRed: rRed.map((x) => x == null ? null : +x.toFixed(4)),
+        rBig: rBig.map((x) => x == null ? null : +x.toFixed(4)),
+        still: stStill.map((x) => x == null ? null : +x.toFixed(4)),
+        amt: amtR.map((x) => x == null ? null : +x.toFixed(4)),
+        pcr: pcrR.map((x) => x == null ? null : +x.toFixed(4)),
+        c30: c30.map((x) => x == null ? null : +x.toFixed(3)),
+        b5: b5.map((x) => x == null ? null : +x.toFixed(3)),
+        a: mkt.a,
+      },
+      prog: fearProg(intra),
+      meta: { n, last: d[n - 1], valid, first, ts: Date.now() },
+    };
+  } catch (e) {
+    out = { ok: false, error: 'fear_hist_failed', msg: String((e && e.message) || e), ts: Date.now() };
+  }
+  const res = json(out, out.ok ? 1800 : 60);
+  if (cache && out.ok) {
+    try { await cache.put(key, res.clone()); } catch (e) { /* 写缓存失败不影响返回 */ }
+  }
+  return res;
+}
+
 // ---------------------------------------------------------------- 路由
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -20856,6 +21443,11 @@ export default {
     if (p === '/api/futhist') {
       // 250 天基差基线（Actions 每天收盘后生成，data 分支静态文件）
       return serveFutHist(env);
+    }
+
+    if (p === '/api/fear') {
+      // 恐贪指数：只回 250 天静态分项分位与原始序列，盘中值由前端用已有接口拼
+      return serveFear(env);
     }
 
     if (p === '/api/all') {

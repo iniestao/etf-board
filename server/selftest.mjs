@@ -1000,6 +1000,59 @@ async function runContracts(base, pass) {
     }
   } else bad('/api/futhist 失败：' + r.text.slice(0, 200));
 
+  // 恐贪指数：静态历史分项 + 原始序列。只回分位和原料，盘中值由前端拼
+  r = await rawRequest(base, '/api/fear', { cookie });
+  const fr = r.json();
+  if (fr && fr.ok) {
+    const n = (fr.d || []).length;
+    ok('/api/fear ' + n + ' 天（' + (fr.d || [''])[0] + ' ~ ' + (fr.d || [])[n - 1] + '）· 有效 '
+      + (fr.meta && fr.meta.valid) + ' 天 · 分项 ' + Object.keys(fr.comp || {}).length);
+    if (n < 60) bad('/api/fear 历史只有 ' + n + ' 天，分位会失真');
+    const badLen = [];
+    for (const k of Object.keys(fr.comp || {})) if ((fr.comp[k] || []).length !== n) badLen.push('comp.' + k);
+    if ((fr.tot || []).length !== n) badLen.push('tot');
+    for (const k of ['br', 'seal', 'rRed', 'rBig', 'still', 'amt', 'pcr', 'c30', 'b5', 'a']) {
+      if (((fr.raw || {})[k] || []).length !== n) badLen.push('raw.' + k);
+    }
+    if (badLen.length) bad('/api/fear 数组长度和日期对不上：' + badLen.join('、'));
+    const KEYS = ['br', 'seal', 'prem', 'still', 'amt', 'pcr', 'basis'];
+    const badScore = [];
+    for (let i = 0; i < n; i++) {
+      for (const k of KEYS) {
+        const v = fr.comp[k][i];
+        if (v != null && !(v >= 0 && v <= 100)) badScore.push(k + '[' + i + ']=' + v);
+      }
+      const t = fr.tot[i];
+      if (t != null && !(t >= 0 && t <= 100)) badScore.push('tot[' + i + ']=' + t);
+    }
+    if (badScore.length) bad('/api/fear 分位越界：' + badScore.slice(0, 5).join('、'));
+    /* 基差分项必须是「30 天恒定到期年化的 5 日变化」分位，不是水平分位 */
+    const c30 = fr.raw.c30 || [], b5 = fr.raw.b5 || [];
+    const li = c30.length - 1;
+    const expB5 = (c30[li] != null && c30[li - 5] != null) ? +(c30[li] - c30[li - 5]).toFixed(2) : null;
+    if (expB5 != null && b5[li] != null && Math.abs(b5[li] - expB5) > 0.02) {
+      bad('/api/fear b5 和 c30 隔 5 天差对不上：' + b5[li] + ' vs ' + expB5);
+    } else if (fr.comp.basis[li] == null) {
+      bad('/api/fear 最新一天基差分项是空的');
+    } else {
+      ok('/api/fear 基差分项 ' + fr.comp.basis[li] + ' · c30 ' + c30[li] + '% · 5 日 ' + b5[li] + 'pct');
+    }
+    /* 总分 = 非空分项等权平均（缺失项剔除后剩余权重归一） */
+    let misTot = 0;
+    for (let i = Math.max(0, n - 10); i < n; i++) {
+      const vs = KEYS.map((k) => fr.comp[k][i]).filter((x) => x != null);
+      if (!vs.length) continue;
+      const t = +(vs.reduce((a, b) => a + b, 0) / vs.length).toFixed(1);
+      if (fr.tot[i] != null && Math.abs(fr.tot[i] - t) > 0.11) misTot++;
+    }
+    if (misTot) bad('/api/fear 最近 10 天有 ' + misTot + ' 天总分不等于分项等权平均');
+    const pr = fr.prog || [];
+    if (pr.length !== 331) bad('/api/fear prog 长度 ' + pr.length + '（应为 331 = 09:30–15:00 每分钟）');
+    else if (!pr.every((v, i) => i === 0 || v >= pr[i - 1] - 1e-9)) bad('/api/fear prog 不是单调递增');
+    else if (Math.abs(pr[pr.length - 1] - 1) > 1e-6) bad('/api/fear prog 末尾不是 1');
+    else ok('/api/fear prog 331 点单调，11:30 进度 ' + (pr[120] * 100).toFixed(1) + '%');
+  } else bad('/api/fear 失败：' + r.text.slice(0, 200));
+
   // 状态
   r = await rawRequest(base, '/api/status', { cookie });
   const js = r.json();
