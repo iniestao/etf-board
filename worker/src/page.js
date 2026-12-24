@@ -3021,11 +3021,52 @@ function fearProgAt(H, M){
 function fearCalc(){
   var H = FEAR, S = SENTI, M = MKT_NOW, F = FUT;
   if (!H || !H.ok) return null;
-  if (!M || !S) return null;             // 两个核心实时源没到，先不显示半份分
+  if (!M) return null;                   // 日档模式只要日期，实时模式下面还要求 SENTI
   var R = H.raw || {};
   /* 历史日档是否已经把「今天」写进去了（盘后管线追平 / 次日早间快照）。
      是的话，20 日均额和基差基准（昨日 c30）都要往前挪一格，否则今天会被当成自己的基准。 */
   var todayInHist = !!(M.d && H.d && H.d[H.d.length - 1] === M.d);
+  /* 日档已含今天（盘后落库 / 次日早间）就直接用日档分项与合成分。
+     收盘后 /api/senti 仍是新浪快照现算的，盘后还会被修订（涨停 65→66→67、
+     曾触板 98→92→94），封板率这种分布很窄的分项能差 20 分，导致卡片与
+     历史曲线对不上（2026-12-24 出现过 38.0 / 39.6 / 39.4 三个版本）。
+     以日档为准后，卡片数字 = 曲线最后一点。 */
+  if (todayInHist && H.comp && H.tot && H.comp.br){
+    var ai = H.d.length - 1, RR = H.raw || {};
+    if (H.tot[ai] != null && H.comp.br[ai] != null){
+      function av(k){
+        var a = RR[k];
+        var v = a ? a[ai] : null;
+        return (v == null || !isFinite(v)) ? null : v;
+      }
+      function pc2(v){ return v == null ? '—' : (v * 100).toFixed(1) + '%'; }
+      var defs = [
+        ['br',    '涨跌宽度',     '上涨占比 ' + pc2(av('br'))],
+        ['seal',  '封板率',       '封板率 ' + pc2(av('seal'))],
+        ['prem',  '昨涨停池承接', '红盘 ' + pc2(av('rRed')) + ' · 大面 ' + pc2(av('rBig'))],
+        ['still', '昨跌停池承接', '仍跌停 ' + pc2(av('still'))],
+        ['amt',   '量能比',       av('amt') == null ? '—' : av('amt').toFixed(2) + '× 20 日均'],
+        ['basis', '基差 · 30d',   av('b1') == null ? '—' : '1日 ' + (av('b1') >= 0 ? '+' : '') + av('b1').toFixed(2) + 'pct'],
+        ['pcr',   '期权 PCR',     av('pcr') == null ? '—' : 'IO/MO/HO 均值 ' + av('pcr').toFixed(2)],
+      ];
+      var aout = [], avs = [];
+      for (var di = 0; di < defs.length; di++){
+        var dk = defs[di][0], ds = H.comp[dk] ? H.comp[dk][ai] : null;
+        aout.push({ k: dk, label: defs[di][1], s: (ds == null || !isFinite(ds)) ? null : +ds, raw: defs[di][2] });
+        if (ds != null && isFinite(ds)) avs.push(+ds);
+      }
+      var atot = +H.tot[ai];
+      var ayc = ai > 0 ? H.tot[ai - 1] : null;
+      return {
+        total: atot, comps: aout, yclose: ayc,
+        delta: ayc != null ? Math.round((atot - ayc) * 10) / 10 : null,
+        valid: H.meta ? H.meta.valid : null,
+        when: (M.d || '').slice(5) + ' 收盘',
+        ncomp: avs.length, archived: true,
+      };
+    }
+  }
+  if (!S) return null;                   // 实时重算必须有情绪快照
   var out = [];
   function push(k, label, s, raw){
     out.push({ k: k, label: label, s: (s == null || !isFinite(s)) ? null : Math.round(s * 10) / 10, raw: raw });
@@ -3203,7 +3244,7 @@ function fearHtml(C){
   var box = document.getElementById('fearWrap');
   var host = box ? box.clientWidth : 900;
   var W = Math.max(560, Math.min(1500, (host || 900) - 30));
-  var pts = fearSparkPts(H, C.total, (M && M.d) || '');
+  var pts = fearSparkPts(H, C.archived ? null : C.total, (M && M.d) || '');
   var bd = fearBand(C.total);
   var h = '<div class="fear" id="fearCard"><div class="fearhd">'
     + '<div class="fearmain"><b class="fearbig">' + C.total.toFixed(1) + '</b><div class="feartx">'
@@ -3252,7 +3293,7 @@ function paintFear(){
     return;
   }
   /* 期货还没回来时先别出分：基差和 PCR 两项缺席，总分会在几秒内从 5 项均值跳到 7 项均值 */
-  if (!FUT && !FUT_TRIED){
+  if (!C.archived && !FUT && !FUT_TRIED){
     box.innerHTML = '<div class="fear"><div class="empty">正在读取期货行情…</div></div>';
     return;
   }
