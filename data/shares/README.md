@@ -77,10 +77,13 @@ data/shares/
 
 ```
 dist/shares/
-  last.json        104 KB   {d, ax, c:{份额亿份}, f:{当日净流入亿元}, ix:{指数名}}
-  <code>.json      1.5 KB   {c, n, s, v:[250 天净流入], cv:{下标:折算乘子}}
-  ix.json          312 KB   {d, ax, ix:{指数名:{v:[每日汇总], n:成员数}}}
+  last.json        132 KB   {d, ax, c:{份额亿份}, f:{当日净流入亿元}, ix:{指数名}}
+  <code>.json      16~20 KB {c, n, s, v:[每日净流入], cv:{下标:折算乘子}}
+  ix.json          3.5 MB   {d, ax, ix:{指数名:{v:[每日汇总], n:成员数}}}
 ```
+
+日期轴 `ax` = 全部可用历史（2026-12-24 起 2910 天，2015-01-05 起）：沪市回补到了 2015，
+深市只有 2025-10-09 起，早段是 `null`（不插值）。此前轴长是 250 → 750 天，均为滚动窗口。
 
 ```bash
 node pipeline/gen_shares.mjs            # 用现有份额算

@@ -23,7 +23,7 @@
  * 用法
  *   node pipeline/gen_shares.mjs                  # 用现有份额算，输出 dist/shares
  *   node pipeline/gen_shares.mjs --fetch          # 先抓当日份额（收盘后跑）
- *   node pipeline/gen_shares.mjs --ax 750         # 轴长
+ *   node pipeline/gen_shares.mjs --ax 750         # 轴长（缺省 all = 全部可用历史）
  *   node pipeline/gen_shares.mjs --dry            # 只打印统计不写盘
  */
 
@@ -37,9 +37,11 @@ const argv = process.argv.slice(2);
 const arg = (k, dv) => { const i = argv.indexOf('--' + k); return i >= 0 && argv[i + 1] ? argv[i + 1] : dv; };
 const flag = (k) => argv.includes('--' + k);
 
-// 2026-12-24 起轴长 250 → 750（约 3 年）：沪市份额已回补到 2015，弹窗要能看见
-// 2024 年初那波汇金买入的申赎。750 个交易日 ≈ 2023-11 至今。
-const AX = parseInt(arg('ax', '750'), 10);
+// 2026-12-24 轴长 250 → 750（约 3 年）→ 全部可用历史：沪市份额已回补到 2015，
+// 弹窗要能看见 2015 股灾救市、2024 年初汇金扩容买入这几波。深市只有 2025-10 起，
+// 早段是 null（不插值），所以全轴 2910 天里深市前 2160 格是空的。
+const AX_ARG = arg('ax', 'all');
+const AX = AX_ARG === 'all' ? 0 : parseInt(AX_ARG, 10);   // 0 = 不截断
 const OUT = path.join(ROOT, 'dist/shares');
 const DBF = arg('db', path.join(ROOT, 'data/etf.db'));
 const DRY = flag('dry');
@@ -646,8 +648,8 @@ async function main() {
   }
   log(`  完成（${noPrice} 个「有份额无价格」格，跳过）`);
 
-  // 只保留最近 AX 天
-  const ax = dates.slice(-AX);
+  // AX=0 不截断（沪市 2015 起全量）；否则只保留最近 AX 天
+  const ax = AX > 0 ? dates.slice(-AX) : dates.slice();
   const cut = dates.length - ax.length;
 
   log('\n[5/5] 汇总与写盘');

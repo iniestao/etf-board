@@ -1312,6 +1312,11 @@ letter-spacing:0}
 margin-top:9px;padding-top:9px;border-top:1px solid var(--line)}
 .shfoot b{color:var(--txt);font-weight:600;font-variant-numeric:tabular-nums}
 .shnote{font-size:var(--fs-xs);color:var(--txt3);line-height:1.6;margin-top:8px}
+/* 弹窗时间窗：一行三个小按钮，选中态实心。放图上方，不抢数据的视觉位。 */
+.shwin{display:flex;gap:6px;margin:0 0 8px}
+.shwin button{font:inherit;font-size:var(--fs-xs);padding:2px 9px;border:1px solid var(--line);
+border-radius:4px;background:transparent;color:var(--txt2);cursor:pointer}
+.shwin button.on{background:var(--line);color:var(--txt);font-weight:600}
 /* 行业成分股弹层。点卡片上那三个行业名进来——「TOP3 占 21%」只是个结论，
    真正要回答的是「这 21% 是哪几只票堆出来的」。
    z-index 比份额弹层(80)高一层：它是从卡片里点开的，被压在下面会看着像没反应。 */
@@ -2308,7 +2313,7 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
         <p>900 余只标的、12 列。点击表头排序，再次点击反向。两个口径需要单独说明：</p>
         <ul>
           <li><b>同指数去重</b>：同一指数默认只保留成交额最大的一只。名称后的 ×N 为当前有行情的同指数只数，点击展开对应行。</li>
-          <li><b>申赎</b>：当日净申购金额 = 份额变化 × 收盘价。红色为净申购，绿色为净赎回，份额折算日已做修正。去重行显示同指数合计并标注「合」字，点击查看近 3 年（750 个交易日）柱状图，折算日柱顶标黄点。</li>
+          <li><b>申赎</b>：当日净申购金额 = 份额变化 × 收盘价。红色为净申购，绿色为净赎回，份额折算日已做修正。去重行显示同指数合计并标注「合」字，点击查看历史柱状图（2015 年以来，深市 2025-10 起），折算日柱顶标黄点。</li>
         </ul></div>
 
         <div class="hm"><h3>点开一只之后</h3>
@@ -5285,19 +5290,20 @@ function renderSectors(){
       几百亿的假申购。派生层已经用 (S_t − S_{t−1}×k)×close_t 把 k 除掉，
       前端拿到的就是真实净申购，折算那天只会剩一个小柱子。
 
-   数据分两个请求：last.json（当日值，约 150KB）先到先画；ix.json（249 组
-   750 天序列，约 900KB）跟上，去重行才有合计值。份额是 T 日盘后披露的，
+   数据分两个请求：last.json（当日值，约 130KB）先到先画；ix.json（249 组
+   2015 年以来序列，约 3.5MB）跟上，去重行才有合计值。份额是 T 日盘后披露的，
    日期通常比行情晚一天，所以标题里必须写清楚是哪天，别让人以为是当天。
 */
 var SH_D = '';                  // 份额数据截至日
 var SH_F = {};                  // code -> 当日净申购（亿元）
 var SH_S = {};                  // code -> 最新份额（亿份）
 var SH_IXOF = {};               // code -> 跟踪指数名
-var SH_IX = null;               // 指数名 -> {v:[750 天], n:成员数}
-var SH_AX = [];                 // 750 天日期轴
+var SH_IX = null;               // 指数名 -> {v:[全量交易日], n:成员数}
+var SH_AX = [];                 // 全量日期轴（沪市 2015-01-05 起）
 var SH_IXD = '';                // 指数汇总那份 ix.json 的末日（可能比 last.json 早一天）
 var SH_ST = 0;                  // 0 未请求 / 1 请求中 / 2 就绪 / -1 失败
 var SH_VIEW = null;             // 弹窗当前在看的序列
+var SH_WIN = 0;                 // 弹窗时间窗：0=全部（2015 年起），否则最近 N 个交易日
 var SH_GEO = null;              // 柱状图的几何，hover 时按它反查下标
 
 function loadShares(){
@@ -5455,18 +5461,48 @@ function shRender(){
     for (var k in cv) cv2[String(parseInt(k, 10) + off)] = cv[k];
     cv = cv2;
   }
+  /* 时间窗。全轴 2910 天（沪市 2015 起），2910 根柱挤在 700px 的图里只剩轮廓，
+     所以给「近 1 年 / 近 3 年 / 全部」三档，默认全部。深市只有 2025-10 起，
+     前面是一长段 null——不管哪一档都把前导空段跳过，否则右端才有柱、左边全空。 */
+  var allN = vals.length;
+  var w0 = (SH_WIN > 0 && allN > SH_WIN) ? allN - SH_WIN : 0;
+  while (w0 < allN - 1 && vals[w0] == null) w0++;
+  if (w0){
+    vals = vals.slice(w0);
+    dates = dates.slice(w0);
+    if (cv){
+      var cv3 = {};
+      for (var kk3 in cv){
+        var jj3 = parseInt(kk3, 10);
+        if (jj3 >= w0) cv3[String(jj3 - w0)] = cv[kk3];
+      }
+      cv = cv3;
+    }
+  }
   var lag = 0;
   if (d.dt && SH_D && ax.length){
     var i1 = ax.indexOf(d.dt), i2 = ax.indexOf(SH_D);
     if (i1 >= 0 && i2 > i1) lag = i2 - i1;
   }
   document.getElementById('shSub').textContent =
-    (d.agg ? '同指数合计 · ' : '') + '截至 ' + (d.dt || SH_D || '-') + ' · ' + raw.length + ' 个交易日'
+    (d.agg ? '同指数合计 · ' : '') + '截至 ' + (d.dt || SH_D || '-') + ' · ' + vals.length + ' 个交易日'
     + (lag ? ' · 落后 ' + lag + ' 天' : '')
     + (d.agg && d.n ? ' · ' + d.n + ' 只合计' : '')
     + (d.s ? ' · 最新份额 ' + d.s.toFixed(2) + ' 亿份' : '');
-  document.getElementById('shBody').innerHTML = shSvg(vals, dates, cv) + shFoot(vals, d, lag);
+  document.getElementById('shBody').innerHTML = shWinBar() + shSvg(vals, dates, cv) + shFoot(vals, d, lag);
   shBindHover();
+}
+
+/* 弹窗里的时间窗切换（近 1 年 / 近 3 年 / 全部）。和上面的走势图同一套数据，
+   只是截最后 N 个交易日，不额外发请求。 */
+function shWinBar(){
+  var opts = [['近 1 年', 250], ['近 3 年', 750], ['全部', 0]];
+  var s = '<div class="shwin">';
+  for (var i = 0; i < opts.length; i++){
+    var w = opts[i][1];
+    s += '<button data-shw="' + w + '"' + (SH_WIN === w ? ' class="on"' : '') + '>' + opts[i][0] + '</button>';
+  }
+  return s + '</div>';
 }
 
 function shFoot(v, d, lag){
@@ -5487,7 +5523,7 @@ function shFoot(v, d, lag){
     + '<span>' + (lag ? '最新一日（' + esc(String(d.dt || '').slice(5)) + '）' : '最新一日')
     + ' <b style="color:' + col(last) + '">' + shNum(last) + '</b> 亿</span>'
     + '<span>近 20 日 <b style="color:' + col(s20) + '">' + shNum(s20) + '</b> 亿</span>'
-    + '<span>近 ' + nn + ' 日累计 <b style="color:' + col(sAll) + '">' + shNum(sAll) + '</b> 亿</span>'
+    + '<span>累计（' + nn + ' 日） <b style="color:' + col(sAll) + '">' + shNum(sAll) + '</b> 亿</span>'
     + '<span>申购 <b style="color:var(--up)">' + pos + '</b> 天 / 赎回 <b style="color:var(--down)">' + neg + '</b> 天</span>'
     + (nCv ? '<span>含 ' + nCv + ' 次份额折算（已换算，柱子上方有小圆点）</span>' : '')
     + '</div>'
@@ -5636,6 +5672,13 @@ function shBindHover(){
   box.addEventListener('pointerdown', shHoverAt);
   box.addEventListener('pointerleave', shHoverOff);
   box.addEventListener('pointercancel', shHoverOff);
+  // 时间窗按钮走委托：shBody 的 innerHTML 每次重画都换掉，挂到按钮上会一起丢
+  box.addEventListener('click', function(e){
+    var b = e.target && e.target.closest ? e.target.closest('button[data-shw]') : null;
+    if (!b) return;
+    SH_WIN = parseInt(b.getAttribute('data-shw'), 10) || 0;
+    shRender();
+  });
 }
 
 (function(){
