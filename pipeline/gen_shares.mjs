@@ -143,7 +143,10 @@ async function fetchSZSE(day) {
   try {
     const j = JSON.parse(await fs.readFile(cacheF, 'utf8'));
     const n = j ? Object.keys(j).length : 0;
-    if (n >= 500) {
+    /* 门槛 700 不是 500：深交所全表 786 只，只有抓到 58 页的 580 只残表也算「有缓存」
+       就完了——2026-12-22 就是这么写进轴的（205 只缺失，无从补回）。宁可用不上缓存，
+       回源再抓一遍，也不拿残表充数。 */
+    if (n >= 700) {
       log(`    （深交所 ${day} 用本地缓存：${n} 只）`);
       return j;
     }
@@ -154,10 +157,10 @@ async function fetchSZSE(day) {
     'http://www.szse.cn/api/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID=1945&txtDate=' + day,
   ];
   const out = {};
-  let pages = 0;
+  let pages = 0, wantPages = 0;
   for (let pg = 1; pg <= 90; pg++) {
     let d = null, why = '';
-    for (let k = 0; k < 3; k++) {
+    for (let k = 0; k < 5; k++) {
       try {
         const r = await fetch(bases[k % bases.length] + '&PAGENO=' + pg + '&random=' + Math.random(),
           { headers: { 'User-Agent': UA, Referer: 'https://www.szse.cn/', Accept: '*/*' } });
@@ -169,6 +172,7 @@ async function fetchSZSE(day) {
       } catch (e) { why = e.message; await sleep(600 * (k + 1)); }
     }
     if (!d) { log(`    （深交所第 ${pg} 页拿不到：${why}）`); break; }
+    if (pg === 1 && d.metadata && d.metadata.pagecount) wantPages = d.metadata.pagecount;
     // 报表表头带日期，不是目标日说明当天还没发布
     /* 数据日期不在 subname 里——subname 是「报表的查询日」，永远是今天。
        真正的日期写在 dqgm 列名上：`当前规模（万份）…（2026-11-11）`。
@@ -192,6 +196,13 @@ async function fetchSZSE(day) {
     await sleep(120);
   }
   if (!Object.keys(out).length) return null;
+  /* 分页没走完就是残表：2026-12-22 第 59 页 fetch failed，58 页 580 只被当成
+     「当日份额」写进轴，205 只永久缺了一天（深交所不提供历史查询，补不回来）。
+     残表宁可不写——轴不前进，下一轮还能抓。 */
+  if (wantPages && pages < wantPages) {
+    log(`    （深交所只抓到 ${pages}/${wantPages} 页 / ${Object.keys(out).length} 只 → 残表，不采用）`);
+    return null;
+  }
   log(`    （深交所 ${pages} 页 / ${Object.keys(out).length} 只）`);
   return out;
 }
@@ -392,19 +403,24 @@ async function fixLastShares() {
     const day = m.d[i];
     const got = await fetchSZSE(day);
     const n = got ? Object.keys(got).length : 0;
-    if (n < 500) { log(`  · SZ ${day}：深交所只给了 ${n} 只，跳过`); continue; }
+    if (n < 700) { log(`  · SZ ${day}：深交所只给了 ${n} 只，跳过`); continue; }
 
-    let cmp = 0, big = 0;
+    let cmp = 0, big = 0, miss = 0;
     for (const [code, arr] of Object.entries(m.c)) {
       const a = arr[i], b = got[code];
       if (a == null || b == null) continue;
       cmp++;
       if (Math.abs(b - a) / a > 1e-3) big++;
     }
+    for (const code of Object.keys(got)) {
+      if (!m.c[code] || m.c[code][i] == null) miss++;
+    }
     /* 深交所是「万份 + 两位小数」，与东财 f38 的「份」天然差几百份（相对 1e-8），
        所以只有相对差 >0.1% 才算「值真的不一样」。10 只以上才动——否则为了
-       四舍五入把本来精确的东财值换成粗的，得不偿失。 */
-    if (big < 10) { log(`  · SZ ${day}：${cmp} 只比过，差异 >0.1% 的只有 ${big} 只，不动`); continue; }
+       四舍五入把本来精确的东财值换成粗的，得不偿失。
+       缺格（null）不受这条豁免：2026-12-23 深市只写进 570 只，剩下 215 只整列 null，
+       深交所全表（786 只）已经拿得到，没理由不补。 */
+    if (big < 10 && miss === 0) { log(`  · SZ ${day}：${cmp} 只比过，差异 >0.1% 的只有 ${big} 只，不动`); continue; }
     let filled = 0;
     for (const [code, b] of Object.entries(got)) {
       if (!m.c[code]) { m.c[code] = new Array(m.d.length).fill(null); m.n[code] = ''; }
@@ -430,10 +446,20 @@ async function repairHoles() {
   log('\n[holes] 扫描轴尾空洞');
   for (const m of await loadShares()) {
     const holes = [];
-    for (let i = Math.max(0, m.d.length - SCAN); i < m.d.length; i++) {
+    const lo = Math.max(0, m.d.length - SCAN);
+    /* 期望只数按窗口内的最大值，不是固定 100：2026-12-22 深市抓了 58 页 580 只就断线
+       （缺 205 只），580 不算「空洞」→ 那 205 只从此永远缺。残表也是洞，要能认出来。 */
+    let exp = 0;
+    for (let i = lo; i < m.d.length; i++) {
       let n = 0;
       for (const arr of Object.values(m.c)) if (arr[i] != null) n++;
-      if (n < MIN) holes.push(i);
+      if (n > exp) exp = n;
+    }
+    const cut = Math.max(MIN, Math.floor(exp * 0.9));
+    for (let i = lo; i < m.d.length; i++) {
+      let n = 0;
+      for (const arr of Object.values(m.c)) if (arr[i] != null) n++;
+      if (n < cut) holes.push(i);
     }
     if (!holes.length) { log(`  · ${m.mkt} 最近 ${SCAN} 天没有空洞`); continue; }
     log(`  · ${m.mkt} 空洞 ${holes.length} 天：${holes.map((i) => m.d[i]).join(' ')}`);
