@@ -337,8 +337,12 @@ async function runContracts(base, pass) {
     bad('国家队名单没有 asOf：报告期不写到页面上，半年前的持仓会被当成实时');
   } else if (!pageSrc.includes('STATE_SET[x.c]')) {
     bad('国家队筛选没有走 STATE_SET，点下去会筛出空表');
-  } else if (!pageSrc.includes("DEDUP && !kw && g !== 'state'")) {
+  } else if (!pageSrc.includes("DEDUP && g !== 'state'")) {
     bad('国家队模式下仍会做同指数去重：四只沪深300ETF 只会剩一只');
+  } else if (/DEDUP\s*&&\s*!kw/.test(pageSrc)) {
+    /* 2026-12-24：搜索时曾经跳过去重，结果搜「科创50」出 20 行同指数 ETF、
+       去重标签还亮着。开关亮着就必须生效，展开走 ×N。 */
+    bad('搜索时又把同指数去重关掉了：搜「科创50」会出来 20 行同指数 ETF');
   } else if (!pageSrc.includes('renderStateHint')) {
     bad('国家队模式没有报告期说明条');
   } else {

@@ -2099,7 +2099,7 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
     <span class="tag" data-g="bond">债券<b id="n-bond"></b></span>
     <span class="tag" data-g="money">货币<b id="n-money"></b></span>
     <span class="tag" data-g="commodity">商品<b id="n-commodity"></b></span>
-    <span class="tag on" id="dedupTag" title="同一跟踪指数的多只 ETF 只保留成交额最大的一只。点击切换">同指数去重<b id="n-dedup"></b></span>
+    <span class="tag on" id="dedupTag" title="同一跟踪指数的多只 ETF 只保留成交额最大的一只（搜索时同样生效，点名称后 ×N 展开全部）。点击切换">同指数去重<b id="n-dedup"></b></span>
     <span class="tag" data-g="state" id="stateTag" title="2025 年报前十大披露 + 2026 年科技方向增持指向的产品。点击只看这些 ETF">国家队<b id="n-state"></b></span>
     <input id="q" placeholder="搜索代码/名称">
     <select id="limitSel">
@@ -2312,7 +2312,7 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
         <div class="hm"><h3>全市场清单</h3>
         <p>900 余只标的、12 列。点击表头排序，再次点击反向。两个口径需要单独说明：</p>
         <ul>
-          <li><b>同指数去重</b>：同一指数默认只保留成交额最大的一只。名称后的 ×N 为当前有行情的同指数只数，点击展开对应行。</li>
+          <li><b>同指数去重</b>：同一指数默认只保留成交额最大的一只，搜索时同样生效（搜「科创50」只出代表一只；搜 6 位代码则保留该只本身）。名称后的 ×N 为当前有行情的同指数只数，点击展开对应行。</li>
           <li><b>申赎</b>：当日净申购金额 = 份额变化 × 收盘价。红色为净申购，绿色为净赎回，份额折算日已做修正。去重行显示同指数合计并标注「合」字，点击查看历史柱状图（2015 年以来，深市 2016-12 起），折算日柱顶标黄点。</li>
         </ul></div>
 
@@ -5370,10 +5370,12 @@ function loadShares(){
 }
 
 /* 这一行代表的是「同指数合计」还是「本只」：
-   去重开着、没展开某个指数、且该指数下不止一只 —— 三个条件同时成立才算合计。
-   展开（IXF 非空）后每一行都是具体一只，必须回到单只口径。 */
+   去重开着、没展开某个指数、该指数下不止一只、而且这行就是本组代表——
+   四个条件同时成立才算合计。展开（IXF 非空）后每一行都是具体一只，必须回到单只口径；
+   搜 6 位代码时也会出现非代表行（如 588000），它占着 ×20 徽章但展示的是自己这一只，
+   套用合计就会把「科创50 全体」的数字记到 588000 名下。 */
 function shIsAgg(x){
-  return (DEDUP && !IXF && x.ix && ixCount(x.ix) > 1) ? x.ix : null;
+  return (DEDUP && !IXF && x.ix && ixCount(x.ix) > 1 && KEEP[x.ix] === x.c) ? x.ix : null;
 }
 
 function shIxLast(ix){
@@ -6441,12 +6443,23 @@ function renderList(){
       return x.c.indexOf(k2) >= 0 || x.n.toLowerCase().indexOf(k2) >= 0;
     });
   }
-  // 搜索时不去重：用户搜"300"就是想看所有 300ETF，藏掉 28 只反而碍事
-  if (DEDUP && !kw && g !== 'state'){
-    arr = arr.filter(function(x){
+  /* 去重开关开着就一律生效，搜索也不例外。
+     原先这里写了 !kw：搜索时跳过去重，理由是「搜 300 就是想看所有 300ETF」。
+     但标签一直亮着、数字也还写着 527，搜「科创50」出来 20 行同指数 ETF——
+     看起来就是「开了去重却没生效」。要看同指数全部成员，点名称后的 ×N 就展开
+     （这个入口本来就有），不需要让搜索单独绕过开关。
+     两个例外：
+       ① 搜 6 位代码＝找具体一只产品。它可能不是本组代表（比如 588000 的成交额
+          排在 588080 后面），去重会把它藏掉，变成「搜代码查无此基」；
+       ② 去重后一条不剩（搜的是某只非代表的部分代码）→ 退回不去重，别给空表。 */
+  var matchedAll = arr.length;
+  if (DEDUP && g !== 'state' && !/^\d{6}$/.test(kw)){
+    var reps = arr.filter(function(x){
       return !x.ix || !KEEP[x.ix] || KEEP[x.ix] === x.c;
     });
+    if (reps.length) arr = reps;
   }
+  var dedupHid = matchedAll - arr.length;
   arr = sortRows(arr);
   var matched = arr.length;
   arr = arr.slice(0, limit);
@@ -6466,7 +6479,11 @@ function renderList(){
   document.getElementById('listN').textContent = (g === 'state')
     ? ('名单 ' + STATE_HOLD.list.length + ' 只 · 有行情 ' + stateLive + ' 只'
        + (matched < stateLive ? ' · 筛出 ' + matched + ' 只' : ''))
-    : ('显示 ' + arr.length + ' / 可用 ' + matched + ' 只');
+    /* 搜索时把「同指数隐藏了几只」写出来：只显示 1 行、却一句不解释，
+       用户只会以为去重又没生效（或以为搜索坏了）。点 ×N 就能展开。 */
+    : (kw && dedupHid > 0
+        ? ('显示 ' + arr.length + ' / 匹配 ' + matchedAll + ' 只 · 同指数去重隐藏 ' + dedupHid + ' 只')
+        : ('显示 ' + arr.length + ' / 可用 ' + matched + ' 只'));
   stampN('listN', DATA_TS, 'snap');
   renderStateHint(stateLive);
 }
@@ -12338,7 +12355,7 @@ function syncDedupTag(){
   if (!t) return;
   t.classList.toggle('on', DEDUP);
   t.title = DEDUP
-    ? '同一跟踪指数的多只 ETF 只保留成交额最大的一只。点击切换'
+    ? '同一跟踪指数的多只 ETF 只保留成交额最大的一只（搜索时同样生效）。点击切换'
     : '已显示全部 ETF。点击按同指数去重';
 }
 
@@ -12414,7 +12431,7 @@ document.getElementById('limitSel').onchange = function(){ limit = parseInt(this
     syncDedupTag();
     try{ localStorage.setItem('etf_dedup', DEDUP ? '1' : '0'); }catch(e){}
     renderCounts(); renderList();
-    toast(DEDUP ? '已按同指数去重，每组只留成交额最大的一只' : '已显示全部 ETF');
+    toast(DEDUP ? '已按同指数去重，每组只留成交额最大的一只（点名称后 ×N 看全部）' : '已显示全部 ETF');
   };
 })();
 var qt = null;
