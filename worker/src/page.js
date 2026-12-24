@@ -1318,10 +1318,14 @@ margin-top:9px;padding-top:9px;border-top:1px solid var(--line)}
 border-radius:4px;background:transparent;color:var(--txt2);cursor:pointer}
 .shwin button.on{background:var(--line);color:var(--txt);font-weight:600}
 /* 份额弹窗的图例：左轴柱、右轴折线各一条，不写清楚两根轴谁是谁会读反 */
-.shleg{display:flex;gap:2px 16px;flex-wrap:wrap;font-size:var(--fs-xs);color:var(--txt2);margin:0 0 2px}
-.shleg .sw{display:inline-block;vertical-align:1px;margin-right:5px}
-.shleg .sw.bar{width:8px;height:8px;border-radius:1px;background:linear-gradient(90deg,#d93a3a 0 50%,#0e9a61 50% 100%)}
-.shleg .sw.ln{width:14px;height:0;border-top:2px solid var(--accent);vertical-align:3px}
+.shleg{display:flex;gap:2px 16px;flex-wrap:wrap;align-items:center;font-size:var(--fs-xs);color:var(--txt2);margin:0 0 2px}
+/* 两个图例项各是一条「图标 + 文字」的 flex，图标用 align-items 居中：
+   之前方块靠 vertical-align:1px、折线靠 3px 各自凑基线，两个图标一个偏上
+   一个偏下，同一行里看着高低不一。 */
+.shleg span{display:inline-flex;align-items:center;gap:5px}
+.shleg .sw{display:block;flex:0 0 auto;margin:0}
+.shleg .sw.cb{width:8px;height:8px;border-radius:1px;background:linear-gradient(90deg,#d93a3a 0 50%,#0e9a61 50% 100%)}
+.shleg .sw.ln{width:14px;height:2px;border-radius:1px;background:var(--accent)}
 /* 行业成分股弹层。点卡片上那三个行业名进来——「TOP3 占 21%」只是个结论，
    真正要回答的是「这 21% 是哪几只票堆出来的」。
    z-index 比份额弹层(80)高一层：它是从卡片里点开的，被压在下面会看着像没反应。 */
@@ -5575,7 +5579,7 @@ function shFoot(v, d, lag){
     + '<span>申购 <b style="color:var(--up)">' + pos + '</b> 天 / 赎回 <b style="color:var(--down)">' + neg + '</b> 天</span>'
     + (nCv ? '<span>含 ' + nCv + ' 次份额折算（已换算，柱子上方有小圆点）</span>' : '')
     + '</div>'
-    + '<div class="shnote">柱子 = 当日净申购金额（份额变化 × 收盘价），红申购绿赎回；蓝色折线 = 自窗口首日起把柱子逐日累加（右轴），切换时间窗时从头累起；折算日已按份额乘子对齐。'
+    + '<div class="shnote">柱子 = 当日净申购金额（份额变化 × 收盘价），红申购绿赎回；蓝色折线 = 自窗口首日起把柱子逐日累加（右轴，零线与左轴同高，起点就是 0），切换时间窗时从头累起；折算日已按份额乘子对齐。'
     + (d.agg ? '合计按当前成员回溯，历史不重算。' : '')
     + (lag ? '这只的份额只到 ' + esc(String(d.dt || '')) + '，右边的空白是还没披露，不是零申赎。' : '')
     + '</div>';
@@ -5624,9 +5628,16 @@ function shSvg(vals, dates, cv){
     if (cum[i] > cmx) cmx = cum[i];
   }
   if (cmn === 0 && cmx === 0) cmx = 1;
-  var cspan = cmx - cmn || 1;
-  var clo = cmn - cspan * 0.08, chi = cmx + cspan * 0.14;
-  var cyOf = function(v){ return mt + (1 - (v - clo) / (chi - clo)) * (H - mt - mb); };
+  /* 累计轴必须和左轴共用一条零线：各用各的 [min,max] 独立缩放时，柱子的 0
+     在 y0、折线的 0 在另一个高度，于是「累计 -415」的谷底与「累计 0」的
+     起点在图上看着几乎一样高——数值明明是负的，画出来却像平的。
+     这里以 y0 为零点，正值向上铺满、负值向下铺满，两端各留 12% / 8% 余量。 */
+  var cup = cmx > 0 ? cmx * 1.12 : 1;
+  var cdn = cmn < 0 ? (-cmn) * 1.08 : 1;
+  var cyOf = function(v){
+    return v >= 0 ? y0 - (v / cup) * (y0 - mt)
+                  : y0 + ((-v) / cdn) * ((H - mb) - y0);
+  };
 
   var g = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '" xmlns="http://www.w3.org/2000/svg">';
   g += '<line x1="' + ml + '" y1="' + y0.toFixed(1) + '" x2="' + (W - mr) + '" y2="' + y0.toFixed(1)
@@ -5637,17 +5648,17 @@ function shSvg(vals, dates, cv){
   g += '<text x="' + (ml - 6) + '" y="' + (yOf(hi) + 8).toFixed(1) + '" font-size="10" fill="var(--txt3)" text-anchor="end">' + ax1 + '</text>';
   g += '<text x="' + (ml - 6) + '" y="' + (yOf(lo) - 2).toFixed(1) + '" font-size="10" fill="var(--txt3)" text-anchor="end">' + ax2 + '</text>';
   g += '<text x="' + (ml - 6) + '" y="' + (y0 + 4).toFixed(1) + '" font-size="10" fill="var(--txt3)" text-anchor="end">0</text>';
-  // 累计折线的右轴：颜色跟折线一致。0 只在穿过零轴时标，离上下端太近就跳过，别三个数字挤一起
-  var cax1 = Math.abs(chi) >= 100 ? String(Math.round(chi)) : chi.toFixed(1);
-  var cax2 = Math.abs(clo) >= 100 ? String(Math.round(clo)) : clo.toFixed(1);
-  g += '<text x="' + (W - mr + 5) + '" y="' + (cyOf(chi) + 8).toFixed(1) + '" font-size="10" fill="var(--accent)" text-anchor="start">' + cax1 + '</text>';
-  g += '<text x="' + (W - mr + 5) + '" y="' + (cyOf(clo) - 2).toFixed(1) + '" font-size="10" fill="var(--accent)" text-anchor="start">' + cax2 + '</text>';
-  if (cmn < 0 && cmx > 0){
-    var cy0 = cyOf(0);
-    if (cy0 - cyOf(chi) > 16 && cyOf(clo) - cy0 > 16){
-      g += '<text x="' + (W - mr + 5) + '" y="' + (cy0 + 4).toFixed(1) + '" font-size="10" fill="var(--accent)" text-anchor="start">0</text>';
-    }
+  // 累计折线的右轴：颜色跟折线一致。零点与左轴同高（y0），上下两端标实际极值
+  var cax1 = Math.abs(cmx) >= 100 ? String(Math.round(cmx)) : cmx.toFixed(1);
+  var cax2 = Math.abs(cmn) >= 100 ? String(Math.round(cmn)) : cmn.toFixed(1);
+  var ycTop = cyOf(cmx), ycBot = cyOf(cmn);
+  if (cmx > 0 && y0 - ycTop >= 14){
+    g += '<text x="' + (W - mr + 5) + '" y="' + (ycTop + 9).toFixed(1) + '" font-size="10" fill="var(--accent)" text-anchor="start">' + cax1 + '</text>';
   }
+  if (cmn < 0 && ycBot - y0 >= 14){
+    g += '<text x="' + (W - mr + 5) + '" y="' + (ycBot - 2).toFixed(1) + '" font-size="10" fill="var(--accent)" text-anchor="start">' + cax2 + '</text>';
+  }
+  g += '<text x="' + (W - mr + 5) + '" y="' + (y0 + 4).toFixed(1) + '" font-size="10" fill="var(--accent)" text-anchor="start">0</text>';
 
   /* 最后一根不透明，用来标「这根是末日」。不能直接取 n-1：数据滞后时尾巴是空的，
      高亮会落在空白上，看着像那天申赎为零。 */
@@ -5707,9 +5718,9 @@ function shSvg(vals, dates, cv){
   g += '</svg>';
 
   SH_GEO = { vals: vals, dates: dates, n: n, ml: ml, mr: mr, W: W, H: H, mt: mt, mb: mb,
-    lo: lo, hi: hi, bw0: bw0, cum: cum, clo: clo, chi: chi };
+    lo: lo, hi: hi, bw0: bw0, cum: cum, cup: cup, cdn: cdn };
   var legend = '<div class="shleg">'
-    + '<span><i class="sw bar"></i>柱：当日净申购（左轴，亿）</span>'
+    + '<span><i class="sw cb"></i>柱：当日净申购（左轴，亿）</span>'
     + '<span><i class="sw ln"></i>折线：自窗口首日累计净申购（右轴，亿）</span>'
     + '</div>';
   return '<div class="shchart">' + legend + g + '</div>';
@@ -5756,7 +5767,9 @@ function shHoverAt(e){
   if (dot){
     if (cvv == null) dot.style.display = 'none';
     else {
-      var cy = geo.mt + (1 - (cvv - geo.clo) / (geo.chi - geo.clo)) * (geo.H - geo.mt - geo.mb);
+      var cy = cvv >= 0
+        ? y0 - (cvv / geo.cup) * (y0 - geo.mt)
+        : y0 + ((-cvv) / geo.cdn) * ((geo.H - geo.mb) - y0);
       dot.setAttribute('cx', px.toFixed(1)); dot.setAttribute('cy', cy.toFixed(1));
       dot.style.display = '';
     }
