@@ -353,8 +353,14 @@ async function runContracts(base, pass) {
     bad('搜索时又把同指数去重关掉了：搜「科创50」会出来 20 行同指数 ETF');
   } else if (!pageSrc.includes('renderStateHint')) {
     bad('国家队模式没有报告期说明条');
+  } else if (!pageSrc.includes('data-stsum') || !pageSrc.includes('shOpenStSum')
+      || !pageSrc.includes("ST:*")) {
+    /* 2026-12-24：说明条上的「合计申赎」= 名单全部 24 只昨日净申赎之和，
+       点开走 ST:* 弹窗（现场拉 24 只序列逐日相加）。少了任何一环，要么数字
+       不显示，要么点下去没反应，要么弹窗按某个指数去算（口径错）。 */
+    bad('国家队说明条缺「合计申赎」或它的弹窗（ST:* / shOpenStSum / data-stsum）');
   } else {
-    ok('国家队名单 ' + stUniq.size + ' 只（含报告期、无重复），名单内独立同指数去重');
+    ok('国家队名单 ' + stUniq.size + ' 只（含报告期、无重复），名单内独立同指数去重 + 合计申赎');
   }
   let cookie = '';
 

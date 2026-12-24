@@ -1875,6 +1875,19 @@ html[data-theme="dark"] .smtip{box-shadow:0 8px 24px rgba(0,0,0,.55)}
 .statehint[hidden]{display:none}
 .statehint b{color:var(--txt);font-weight:600}
 .statehint span:last-child{margin-left:auto;color:var(--txt3);white-space:nowrap}
+/* 说明条里的「合计申赎」：名单 24 只昨日的净申赎汇总，点开与单只列同一个
+   弹窗（每日柱 + 累计折线）。做成一枚 chip 而不是一段纯文字，是因为它可点：
+   纯文字没有可点的暗示，用户只会读那个数，不会知道还能看历史。
+   颜色要单独压过上面的 .statehint b（那是给报告期加粗用的正文色）。 */
+.statehint .stsum{display:inline-flex;align-items:baseline;gap:4px;padding:1px 8px;
+  border:1px solid var(--cardline);border-radius:999px;background:var(--card);
+  font:inherit;font-size:11px;line-height:1.55;color:var(--txt2);cursor:pointer;
+  white-space:nowrap;font-variant-numeric:tabular-nums}
+.statehint .stsum:hover{border-color:var(--line2);box-shadow:var(--sh-2)}
+.statehint .stsum b{font-weight:600;color:var(--txt)}
+.statehint .stsum b.up{color:var(--up)}
+.statehint .stsum b.down{color:var(--down)}
+.statehint .stsum i{font-style:normal;font-size:10.5px;color:var(--txt3)}
 @media (max-width:700px){
   .statehint{gap:2px 8px;font-size:11px;padding:7px 9px}
   .statehint span:last-child{margin-left:0;white-space:normal}
@@ -5534,14 +5547,19 @@ function shRepaint(){
     td.className = 'ctr shcell ' + ((v == null || v === 0) ? '' : (v > 0 ? 'up' : 'down'));
     td.innerHTML = shNum(v) + (agg ? '<i class="shagg">合</i>' : '');
   }
+  stSumPaint();
 }
 
 /* ---------------- 弹窗：每日增减柱状图 ---------------- */
 function shOpen(key, agg, nm, retry){
   var name = nm || key;
   var stAgg = !!agg && key.indexOf('ST:') === 0;
-  SH_VIEW = { key: key, agg: !!agg, stAgg: stAgg, name: name, v: null, cv: null, s: null,
-    n: agg ? (stAgg ? ((ST_GRP[key.slice(3)] || []).length || 1) : (ixCount(key) || 1)) : 1 };
+  /* ST:* = 国家队名单「全部成员」的合计（说明条上的合计申赎），
+     不是某个指数的合计：成员是所有名单，标题/副标题口径也不同。 */
+  var stAll = key === 'ST:*';
+  SH_VIEW = { key: key, agg: !!agg, stAgg: stAgg, stAll: stAll, name: name, v: null, cv: null, s: null,
+    n: agg ? (stAll ? STATE_HOLD.list.length
+      : (stAgg ? ((ST_GRP[key.slice(3)] || []).length || 1) : (ixCount(key) || 1))) : 1 };
   // 窄屏标题栏只有 200 多像素，把「同指数合计」钉在标题上会折成两行，
   // 位置让给名字，口径交给副标题
   document.getElementById('shTitle').textContent = name;
@@ -5549,6 +5567,7 @@ function shOpen(key, agg, nm, retry){
   document.getElementById('shBody').innerHTML = '<div class="iotip">读取中…</div>';
   document.getElementById('shMask').classList.add('on');
 
+  if (stAll){ shOpenStSum(0); return; }
   if (stAgg){ shOpenStAgg(key); return; }
   if (agg){
     var g = SH_IX && SH_IX[key];
@@ -5578,8 +5597,39 @@ function shOpen(key, agg, nm, retry){
   });
 }
 
+/* 现场把若干只的份额序列拉下来、按日期轴对齐后逐日相加，写进弹窗。
+   国家队两种合计共用：某个指数在名单内的成员（最多 4 只）和全名单（24 只）。
+   共同口径：只把有值的那天加进去（某只缺某天不拖累其他只），末日取最晚的
+   那份；份额 s 直接相加（亿份）。total 是「应该有」的只数，用来说明缺了几只。 */
+function shStSumList(okList, total){
+  var ax = (SH_AX && SH_AX.length) ? SH_AX : null;
+  var n = ax ? ax.length : okList[0].v.length;
+  var sum = new Array(n), has = new Array(n), dt = '', i, j;
+  for (i = 0; i < n; i++){ sum[i] = 0; has[i] = false; }
+  var sSum = 0, sGot = false;
+  for (j = 0; j < okList.length; j++){
+    var o = okList[j], raw = o.v, off = 0;
+    if (ax){
+      var at = o.dt ? ax.indexOf(o.dt) : -1;
+      if (at >= 0) off = at - raw.length + 1;
+      else if (ax.length !== raw.length) off = ax.length - raw.length;
+    }
+    for (i = 0; i < raw.length; i++){
+      var t = off + i, v = raw[i];
+      if (t < 0 || t >= n || v == null || !isFinite(v)) continue;
+      sum[t] += v; has[t] = true;
+    }
+    if (o.dt && o.dt > dt) dt = o.dt;
+    if (o.s != null && isFinite(o.s)){ sSum += o.s; sGot = true; }
+  }
+  var v2 = new Array(n);
+  for (i = 0; i < n; i++) v2[i] = has[i] ? Math.round(sum[i] * 100) / 100 : null;
+  return { v: v2, s: sGot ? sSum : null, dt: dt || SH_D || '', n: okList.length,
+    miss: total == null ? 0 : Math.max(0, total - okList.length) };
+}
+
 /* 国家队名单内的「同指数合计」：没有预生成的 ix.json（那是全市场口径），
-   现场把名单内这几只的份额序列逐只拉下来、按日期轴对齐后逐日相加。
+   现场把名单内这几只的份额序列逐只拉下来后相加。
    最多 4 只（沪深300/中证1000 各 4 只），一次并发 4 个请求，量级和单只弹窗相当。 */
 function shOpenStAgg(key){
   var codes = (ST_GRP[key.slice(3)] || []).slice();
@@ -5590,43 +5640,82 @@ function shOpenStAgg(key){
       .catch(function(){ return null; });
   })).then(function(list){
     if (!SH_VIEW || SH_VIEW.key !== key) return;
-    var okList = [], i, j;
+    var okList = [], i;
     for (i = 0; i < list.length; i++){
       if (list[i] && list[i].ok && list[i].v && list[i].v.length) okList.push(list[i]);
     }
     if (!okList.length) throw new Error('这组没有份额数据');
-    var ax = (SH_AX && SH_AX.length) ? SH_AX : null;
-    var n = ax ? ax.length : okList[0].v.length;
-    var sum = new Array(n), has = new Array(n), dt = '';
-    for (i = 0; i < n; i++){ sum[i] = 0; has[i] = false; }
-    var sSum = 0, sGot = false;
-    for (j = 0; j < okList.length; j++){
-      var o = okList[j], raw = o.v, off = 0;
-      if (ax){
-        var at = o.dt ? ax.indexOf(o.dt) : -1;
-        if (at >= 0) off = at - raw.length + 1;
-        else if (ax.length !== raw.length) off = ax.length - raw.length;
-      }
-      for (i = 0; i < raw.length; i++){
-        var t = off + i, v = raw[i];
-        if (t < 0 || t >= n || v == null || !isFinite(v)) continue;
-        sum[t] += v; has[t] = true;
-      }
-      if (o.dt && o.dt > dt) dt = o.dt;
-      if (o.s != null && isFinite(o.s)){ sSum += o.s; sGot = true; }
-    }
-    var v2 = new Array(n);
-    for (i = 0; i < n; i++) v2[i] = has[i] ? Math.round(sum[i] * 100) / 100 : null;
-    SH_VIEW.v = v2;
+    var o = shStSumList(okList, codes.length);
+    SH_VIEW.v = o.v;
     SH_VIEW.cv = null;
-    SH_VIEW.s = sGot ? sSum : null;
-    SH_VIEW.dt = dt || SH_D || '';
-    SH_VIEW.n = okList.length;
+    SH_VIEW.s = o.s;
+    SH_VIEW.dt = o.dt;
+    SH_VIEW.n = o.n;
     shRender();
   }).catch(function(e){
     if (!SH_VIEW || SH_VIEW.key !== key) return;
     shFail(e.message || String(e));
   });
+}
+
+/* 国家队名单全部成员的「合计申赎」：名单不属于某个指数，也没有预生成的汇总文件，
+   点击时现场并发拉每只的份额序列，按日期轴对齐后逐日相加——口径与单只、
+   名单内同指数合计完全一致。24 只一次点开会发 24 个请求（浏览器同域并发 6 个，
+   每个文件 16~20KB），算出来在本次会话缓存一份，反复开关不再拉；
+   失败的补拉一次，仍缺的记在 miss 里，副标题如实写「缺 k 只」，不把少一只的
+   合计当成全量。 */
+var ST_SUM = null;               // {d, v, s, dt, n, miss}，份额末日 d 一变就失效
+function shOpenStSum(retry){
+  /* 轴还没到就先等它：没轴时逐日对齐、横轴刻度、自选日期全都做不了 */
+  if (!SH_AX || !SH_AX.length){
+    if (SH_ST === -1){ shFail('份额数据加载失败，稍后再点一次'); return; }
+    var tr = retry || 0;
+    if (tr > 15){ shFail('份额数据还在路上，稍后再点一次'); return; }
+    setTimeout(function(){
+      if (SH_VIEW && SH_VIEW.key === 'ST:*') shOpenStSum(tr + 1);
+    }, 300);
+    return;
+  }
+  if (ST_SUM && ST_SUM.v && ST_SUM.d === SH_D){ shStSumShow(ST_SUM); return; }
+  var codes = STATE_HOLD.list.map(function(x){ return x[0]; });
+  function one(c){
+    return fetch('/api/shares?code=' + encodeURIComponent(c))
+      .then(function(r){ return r.json(); })
+      .catch(function(){ return null; });
+  }
+  function okOf(o){ return !!(o && o.ok && o.v && o.v.length); }
+  Promise.all(codes.map(one)).then(function(list){
+    if (!SH_VIEW || SH_VIEW.key !== 'ST:*') return null;
+    var bad = [], i;
+    for (i = 0; i < list.length; i++) if (!okOf(list[i])) bad.push(i);
+    if (!bad.length) return list;
+    /* 少一只合计就少一块，不能当成功：失败的那几只再拉一次 */
+    return Promise.all(bad.map(function(i){ return one(codes[i]); })).then(function(re){
+      for (var j = 0; j < bad.length; j++) if (okOf(re[j])) list[bad[j]] = re[j];
+      return list;
+    });
+  }).then(function(list){
+    if (!list || !SH_VIEW || SH_VIEW.key !== 'ST:*') return;
+    var okList = [], i;
+    for (i = 0; i < list.length; i++) if (okOf(list[i])) okList.push(list[i]);
+    if (!okList.length) throw new Error('名单没有份额数据');
+    var o = shStSumList(okList, codes.length);
+    o.d = SH_D;
+    ST_SUM = o;
+    shStSumShow(o);
+  }).catch(function(e){
+    if (!SH_VIEW || SH_VIEW.key !== 'ST:*') return;
+    shFail(e.message || String(e));
+  });
+}
+function shStSumShow(o){
+  SH_VIEW.v = o.v;
+  SH_VIEW.cv = null;
+  SH_VIEW.s = o.s;
+  SH_VIEW.dt = o.dt || SH_D || '';
+  SH_VIEW.n = o.n;
+  SH_VIEW.miss = o.miss || 0;
+  shRender();
 }
 
 function shFail(msg){
@@ -5718,9 +5807,12 @@ function shRender(){
     return;
   }
   document.getElementById('shSub').textContent =
-    (d.agg ? (d.stAgg ? '国家队同指数合计 · ' : '同指数合计 · ') : '') + '截至 ' + (d.dt || SH_D || '-') + ' · ' + vals.length + ' 个交易日'
+    (d.agg ? (d.stAll ? '国家队名单合计 · '
+      : (d.stAgg ? '国家队同指数合计 · ' : '同指数合计 · ')) : '')
+    + '截至 ' + (d.dt || SH_D || '-') + ' · ' + vals.length + ' 个交易日'
     + (lag ? ' · 落后 ' + lag + ' 天' : '')
     + (d.agg && d.n ? ' · ' + d.n + ' 只合计' : '')
+    + (d.miss ? ' · 缺 ' + d.miss + ' 只未取到' : '')
     + (d.s ? ' · 最新份额 ' + d.s.toFixed(2) + ' 亿份' : '');
   document.getElementById('shBody').innerHTML = shWinBar(dates) + shSvg(vals, dates, cv) + shFoot(vals, d, lag, dates);
   shBindHover();
@@ -5777,8 +5869,11 @@ function shFoot(v, d, lag, dates){
     + (nCv ? '<span>含 ' + nCv + ' 次份额折算（已换算，柱子上方有小圆点）</span>' : '')
     + '</div>'
     + '<div class="shnote">柱子 = 当日净申购金额（份额变化 × 收盘价），红申购绿赎回；蓝色折线 = 自窗口首日起把柱子逐日累加（右轴，零线与左轴同高，起点就是 0），切换时间窗或改自选日期时从头累起；折算日已按份额乘子对齐。'
-    + (d.agg ? (d.stAgg ? '合计按国家队名单内当前成员回溯，历史不重算。' : '合计按当前成员回溯，历史不重算。') : '')
-    + (lag ? '这只的份额只到 ' + esc(String(d.dt || '')) + '，右边的空白是还没披露，不是零申赎。' : '')
+    + (d.agg ? (d.stAll
+        ? '合计 = 国家队名单全部 ' + STATE_HOLD.list.length + ' 只逐只取当日净申赎再相加（与单只同口径），不随同指数去重、筛选或搜索变化；历史按当前名单回溯，名单调整后不重算。'
+        : (d.stAgg ? '合计按国家队名单内当前成员回溯，历史不重算。' : '合计按当前成员回溯，历史不重算。')) : '')
+    + (d.miss ? '有 ' + d.miss + ' 只的份额没取到，合计里不含它们。' : '')
+    + (lag ? (d.agg ? '这份' : '这只') + '的份额只到 ' + esc(String(d.dt || '')) + '，右边的空白是还没披露，不是零申赎。' : '')
     + '</div>';
 }
 
@@ -6820,7 +6915,41 @@ function renderStateHint(live){
   el.innerHTML = '<b>' + STATE_HOLD.src + '</b>'
     + '<span>共 ' + STATE_HOLD.list.length + ' 只'
     + (miss > 0 ? '，今天没行情 ' + miss + ' 只（停牌/合并/清盘）' : '') + '</span>'
+    + '<button type="button" class="stsum" id="stSum" data-stsum="1"></button>'
     + '<span>' + (STATE_HOLD.note || '') + '</span>';
+  stSumPaint();
+}
+
+/* 国家队名单昨日的合计净申赎（亿元）：名单内每只有值就加，和弹窗里那条逐日
+   合计序列同口径（不看去重开关、筛选或搜索——说明条写的是「这份名单整体」）。
+   只算名单成员，不混入名单外同指数 ETF。返回 n = 实际参与只数，缺数据的跳过。 */
+function stSumInfo(){
+  var s = 0, n = 0, l = STATE_HOLD.list;
+  for (var i = 0; i < l.length; i++){
+    var f = SH_F[l[i][0]];
+    if (f == null || !isFinite(f)) continue;
+    s += f; n++;
+  }
+  return { s: Math.round(s * 100) / 100, n: n };
+}
+
+/* 说明条里那枚 chip 的文字。份额数据还没到（首屏）时只写「…」，到了由 shRepaint
+   再调一次；按钮本身在 data-stsum 的点击委托里打开弹窗，这里不绑事件。 */
+function stSumPaint(){
+  var b = document.getElementById('stSum');
+  if (!b) return;
+  var inf = stSumInfo();
+  var d = SH_D ? SH_D.slice(5) : '';
+  if (!inf.n){
+    b.innerHTML = '合计申赎 …';
+    b.title = '国家队名单 ' + STATE_HOLD.list.length + ' 只昨日净申赎合计（亿元）；点开看每日柱状图和历史累计';
+    return;
+  }
+  var cls = inf.s > 0 ? 'up' : (inf.s < 0 ? 'down' : '');
+  b.innerHTML = '合计申赎 <b class="' + cls + '">' + shNum(inf.s) + '</b> 亿'
+    + (d ? ' <i>' + esc(d) + '</i>' : '');
+  b.title = '国家队名单 ' + inf.n + ' 只' + (d ? '（' + SH_D + '）' : '')
+    + '净申赎合计 ' + shNum(inf.s) + ' 亿 · 不随筛选/去重变化 · 点开看每日柱状图与历史累计';
 }
 
 /* ================= 急涨急跌 =================
@@ -12615,6 +12744,12 @@ document.body.addEventListener('click', function(e){
     var v = ix.getAttribute('data-ix');
     IXF = (IXF === v) ? null : v;
     renderList();
+    return;
+  }
+  // 国家队说明条里的「合计申赎」：打开全名单合计的份额弹窗（每日柱 + 累计）
+  var sts = e.target.closest('[data-stsum]');
+  if (sts){
+    shOpen('ST:*', true, '国家队名单合计');
     return;
   }
   // 份额单元格：点数字看每日柱状图。必须排在 tr[data-c] 那条前面，
