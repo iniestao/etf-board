@@ -2392,7 +2392,7 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
         <p>900 余只标的、12 列。点击表头排序，再次点击反向。两个口径需要单独说明：</p>
         <ul>
           <li><b>同指数去重</b>：同一指数默认只保留成交额最大的一只。名称后的 ×N 为当前有行情的同指数只数，点击展开对应行。</li>
-          <li><b>申赎</b>：当日净申购金额 = 份额变化 × 收盘价。红色为净申购，绿色为净赎回，份额折算日已做修正。去重行显示同指数合计并标注「合」字，点击查看近 250 个交易日柱状图，折算日柱顶标黄点。</li>
+          <li><b>申赎</b>：当日净申购金额 = 份额变化 × 收盘价。红色为净申购，绿色为净赎回，份额折算日已做修正。去重行显示同指数合计并标注「合」字，点击查看近 3 年（750 个交易日）柱状图，折算日柱顶标黄点。</li>
         </ul></div>
 
         <div class="hm"><h3>点开一只之后</h3>
@@ -5369,16 +5369,16 @@ function renderSectors(){
       几百亿的假申购。派生层已经用 (S_t − S_{t−1}×k)×close_t 把 k 除掉，
       前端拿到的就是真实净申购，折算那天只会剩一个小柱子。
 
-   数据分两个请求：last.json（当日值，约 100KB）先到先画；ix.json（249 组
-   250 天序列，约 310KB）跟上，去重行才有合计值。份额是 T 日盘后披露的，
+   数据分两个请求：last.json（当日值，约 150KB）先到先画；ix.json（249 组
+   750 天序列，约 900KB）跟上，去重行才有合计值。份额是 T 日盘后披露的，
    日期通常比行情晚一天，所以标题里必须写清楚是哪天，别让人以为是当天。
 */
 var SH_D = '';                  // 份额数据截至日
 var SH_F = {};                  // code -> 当日净申购（亿元）
 var SH_S = {};                  // code -> 最新份额（亿份）
 var SH_IXOF = {};               // code -> 跟踪指数名
-var SH_IX = null;               // 指数名 -> {v:[250 天], n:成员数}
-var SH_AX = [];                 // 250 天日期轴
+var SH_IX = null;               // 指数名 -> {v:[750 天], n:成员数}
+var SH_AX = [];                 // 750 天日期轴
 var SH_IXD = '';                // 指数汇总那份 ix.json 的末日（可能比 last.json 早一天）
 var SH_ST = 0;                  // 0 未请求 / 1 请求中 / 2 就绪 / -1 失败
 var SH_VIEW = null;             // 弹窗当前在看的序列
@@ -19507,7 +19507,7 @@ async function serveResearch(env) {
  * 覆盖不动——这类「配置层的静默失败」没法在代码里补救，只能绕开它：
  * 把 sha 写进源码，让它是「代码」而不是「配置」。
  */
-const INLINE_BUILD = '2026-12-24T03:24:37Z 29c6f67d-dirty';
+const INLINE_BUILD = '2026-12-24T09:15:10Z 8d92936b-dirty';
 function buildOf(env) {
   if (INLINE_BUILD && INLINE_BUILD !== '__BUILD_V__') return INLINE_BUILD;
   const v = env && env.BUILD;

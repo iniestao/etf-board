@@ -23,7 +23,7 @@
  * 用法
  *   node pipeline/gen_shares.mjs                  # 用现有份额算，输出 dist/shares
  *   node pipeline/gen_shares.mjs --fetch          # 先抓当日份额（收盘后跑）
- *   node pipeline/gen_shares.mjs --ax 250         # 轴长
+ *   node pipeline/gen_shares.mjs --ax 750         # 轴长
  *   node pipeline/gen_shares.mjs --dry            # 只打印统计不写盘
  */
 
@@ -37,7 +37,9 @@ const argv = process.argv.slice(2);
 const arg = (k, dv) => { const i = argv.indexOf('--' + k); return i >= 0 && argv[i + 1] ? argv[i + 1] : dv; };
 const flag = (k) => argv.includes('--' + k);
 
-const AX = parseInt(arg('ax', '250'), 10);
+// 2026-12-24 起轴长 250 → 750（约 3 年）：沪市份额已回补到 2015，弹窗要能看见
+// 2024 年初那波汇金买入的申赎。750 个交易日 ≈ 2023-11 至今。
+const AX = parseInt(arg('ax', '750'), 10);
 const OUT = path.join(ROOT, 'dist/shares');
 const DBF = arg('db', path.join(ROOT, 'data/etf.db'));
 const DRY = flag('dry');
@@ -469,12 +471,15 @@ async function repairHoles() {
 async function alignTails() {
   const all = await loadShares();
   if (all.length < 2) return;
-  const min = Math.min(...all.map((m) => m.d.length));
+  /* 按「末尾交易日」对齐，不是按长度：2026-12-24 沪市份额回补到 2015 之后，
+     两市轴不再同起点（沪 2910 天 / 深 296 天），拿长度当尺子会把沪市
+     2015-2025 整段当「多出来的尾巴」裁掉。 */
+  const minLast = all.map((m) => m.d[m.d.length - 1]).sort()[0];
   let n = 0;
   for (const m of all) {
-    if (m.d.length <= min) continue;
-    const lost = m.d.slice(min);
-    while (m.d.length > min) {
+    if (m.d[m.d.length - 1] <= minLast) continue;
+    const lost = m.d.filter((d) => d > minLast);
+    while (m.d.length && m.d[m.d.length - 1] > minLast) {
       m.d.pop();
       for (const arr of Object.values(m.c)) arr.pop();
     }
