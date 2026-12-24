@@ -1312,11 +1312,17 @@ letter-spacing:0}
 margin-top:9px;padding-top:9px;border-top:1px solid var(--line)}
 .shfoot b{color:var(--txt);font-weight:600;font-variant-numeric:tabular-nums}
 .shnote{font-size:var(--fs-xs);color:var(--txt3);line-height:1.6;margin-top:8px}
-/* 弹窗时间窗：一行三个小按钮，选中态实心。放图上方，不抢数据的视觉位。 */
-.shwin{display:flex;gap:6px;margin:0 0 8px}
+/* 弹窗时间窗：三个预设 + 自定义起止日期，选中态实心。放图上方，不抢数据的视觉位。 */
+.shwin{display:flex;gap:6px;margin:0 0 8px;flex-wrap:wrap;align-items:center}
 .shwin button{font:inherit;font-size:var(--fs-xs);padding:2px 9px;border:1px solid var(--line);
 border-radius:4px;background:transparent;color:var(--txt2);cursor:pointer}
 .shwin button.on{background:var(--line);color:var(--txt);font-weight:600}
+.shwin .shcus{display:inline-flex;align-items:center;gap:4px;margin-left:2px;font-size:var(--fs-xs);color:var(--txt3)}
+.shwin .shcus i{font-style:normal}
+.shwin .shcus input{font:inherit;font-size:var(--fs-xs);color:var(--txt);background:transparent;
+border:1px solid var(--line);border-radius:4px;padding:1px 4px;height:22px;box-sizing:border-box}
+html[data-theme="dark"] .shwin .shcus input{color-scheme:dark}
+.shwin.cus .shcus input{border-color:var(--accent);color:var(--txt);font-weight:600}
 /* 份额弹窗的图例：左轴柱、右轴折线各一条，不写清楚两根轴谁是谁会读反 */
 .shleg{display:flex;gap:2px 16px;flex-wrap:wrap;align-items:center;font-size:var(--fs-xs);color:var(--txt2);margin:0 0 2px}
 /* 两个图例项各是一条「图标 + 文字」的 flex，图标用 align-items 居中：
@@ -5420,6 +5426,8 @@ var SH_IXD = '';                // 指数汇总那份 ix.json 的末日（可能
 var SH_ST = 0;                  // 0 未请求 / 1 请求中 / 2 就绪 / -1 失败
 var SH_VIEW = null;             // 弹窗当前在看的序列
 var SH_WIN = 0;                 // 弹窗时间窗：0=全部（2015 年起），否则最近 N 个交易日
+var SH_CUS = false;             // 自选起止日期（优先于 SH_WIN）
+var SH_FROM = '', SH_TO = '';   // 自选区间（YYYY-MM-DD，含端点；非交易日由比较就近取）
 var SH_GEO = null;              // 柱状图的几何，hover 时按它反查下标
 
 function loadShares(){
@@ -5661,19 +5669,36 @@ function shRender(){
     cv = cv2;
   }
   /* 时间窗。全轴 2910 天（沪市 2015 起、深市 2016-12 起），2910 根柱挤在 700px
-     的图里只剩轮廓，所以给「近 1 年 / 近 3 年 / 全部」三档，默认全部。深市
+     的图里只剩轮廓，所以给「近 1 年 / 近 3 年 / 全部」三档，默认全部；另外可以
+     自选起止日期（含端点，落在周末/节假日就取区间内最近的交易日）。深市
      2016-12 前是一长段 null——不管哪一档都把前导空段跳过，否则左端全空。 */
   var allN = vals.length;
-  var w0 = (SH_WIN > 0 && allN > SH_WIN) ? allN - SH_WIN : 0;
-  while (w0 < allN - 1 && vals[w0] == null) w0++;
-  if (w0){
-    vals = vals.slice(w0);
-    dates = dates.slice(w0);
+  var w0 = 0, w1 = allN;
+  if (SH_CUS && SH_FROM && SH_TO && dates && dates.length === allN){
+    /* 日期是 YYYY-MM-DD，按字符串比较即可：lower_bound 找第一个 ≥ from，
+       upper_bound-1 找最后一个 ≤ to（跨周末自动落到区间内的交易日）。 */
+    var lo = 0, hi = allN;
+    while (lo < hi){ var md = (lo + hi) >> 1; if (dates[md] < SH_FROM) lo = md + 1; else hi = md; }
+    var a = lo;
+    lo = 0; hi = allN;
+    while (lo < hi){ var md2 = (lo + hi) >> 1; if (dates[md2] <= SH_TO) lo = md2 + 1; else hi = md2; }
+    var b = lo - 1;
+    /* 区间里一个交易日都没有（跨长假、或整个区间在该 ETF 上市之前）：画空图，
+       不要静默退回全历史——那会让人以为自选日期没生效。 */
+    if (a <= b && a < allN){ w0 = a; w1 = b + 1; }
+    else { w0 = 0; w1 = 0; }
+  } else if (SH_WIN > 0 && allN > SH_WIN){
+    w0 = allN - SH_WIN;
+  }
+  while (w0 < w1 - 1 && vals[w0] == null) w0++;
+  if (w0 > 0 || w1 < allN){
+    vals = vals.slice(w0, w1);
+    dates = dates.slice(w0, w1);
     if (cv){
       var cv3 = {};
       for (var kk3 in cv){
         var jj3 = parseInt(kk3, 10);
-        if (jj3 >= w0) cv3[String(jj3 - w0)] = cv[kk3];
+        if (jj3 >= w0 && jj3 < w1) cv3[String(jj3 - w0)] = cv[kk3];
       }
       cv = cv3;
     }
@@ -5683,28 +5708,53 @@ function shRender(){
     var i1 = ax.indexOf(d.dt), i2 = ax.indexOf(SH_D);
     if (i1 >= 0 && i2 > i1) lag = i2 - i1;
   }
+  /* 区间里没有任何有效值（跨长假、或落在上市前/未披露段）：只说清楚，不画空轴、
+     也不显示 "- 亿" 的页脚。自选日期框还留着原样，好让用户直接改。 */
+  var anyv = false;
+  for (var iv = 0; iv < vals.length; iv++){
+    if (vals[iv] != null && isFinite(vals[iv])){ anyv = true; break; }
+  }
+  if (!anyv){
+    SH_GEO = null;
+    document.getElementById('shSub').textContent = '截至 ' + (d.dt || SH_D || '-') + ' · 0 个交易日';
+    document.getElementById('shBody').innerHTML = shWinBar(dates)
+      + '<div class="iotip">所选区间内没有交易日或没有份额数据，换个日期试试</div>';
+    return;
+  }
   document.getElementById('shSub').textContent =
     (d.agg ? (d.stAgg ? '国家队同指数合计 · ' : '同指数合计 · ') : '') + '截至 ' + (d.dt || SH_D || '-') + ' · ' + vals.length + ' 个交易日'
     + (lag ? ' · 落后 ' + lag + ' 天' : '')
     + (d.agg && d.n ? ' · ' + d.n + ' 只合计' : '')
     + (d.s ? ' · 最新份额 ' + d.s.toFixed(2) + ' 亿份' : '');
-  document.getElementById('shBody').innerHTML = shWinBar() + shSvg(vals, dates, cv) + shFoot(vals, d, lag);
+  document.getElementById('shBody').innerHTML = shWinBar(dates) + shSvg(vals, dates, cv) + shFoot(vals, d, lag, dates);
   shBindHover();
 }
 
-/* 弹窗里的时间窗切换（近 1 年 / 近 3 年 / 全部）。和上面的走势图同一套数据，
-   只是截最后 N 个交易日，不额外发请求。 */
-function shWinBar(){
+/* 弹窗里的时间窗切换（近 1 年 / 近 3 年 / 全部）+ 自选起止日期。和上面的走势图
+   同一套数据，只是截取区间，不额外发请求。日期框里显示的是当前窗口真正画出来
+   的首尾交易日（不是用户输入的原值），所以选了周末也会看到被就近到哪天。 */
+function shWinBar(dates){
   var opts = [['近 1 年', 250], ['近 3 年', 750], ['全部', 0]];
-  var s = '<div class="shwin">';
+  var s = '<div class="shwin' + (SH_CUS ? ' cus' : '') + '">';
   for (var i = 0; i < opts.length; i++){
     var w = opts[i][1];
-    s += '<button data-shw="' + w + '"' + (SH_WIN === w ? ' class="on"' : '') + '>' + opts[i][0] + '</button>';
+    s += '<button data-shw="' + w + '"' + (!SH_CUS && SH_WIN === w ? ' class="on"' : '') + '>' + opts[i][0] + '</button>';
   }
+  var f = (dates && dates.length) ? dates[0] : (SH_CUS ? SH_FROM : '');
+  var t = (dates && dates.length) ? dates[dates.length - 1] : (SH_CUS ? SH_TO : '');
+  var mn = (SH_AX && SH_AX.length) ? SH_AX[0] : f;
+  var mx = (SH_AX && SH_AX.length) ? SH_AX[SH_AX.length - 1] : t;
+  s += '<span class="shcus"><i>自选</i>'
+    + '<input type="date" id="shFrom" value="' + esc(f) + '" min="' + esc(mn) + '" max="' + esc(mx) + '"'
+    + ' title="自选起始日（含当天）">'
+    + '<span>–</span>'
+    + '<input type="date" id="shTo" value="' + esc(t) + '" min="' + esc(mn) + '" max="' + esc(mx) + '"'
+    + ' title="自选结束日（含当天）">'
+    + '</span>';
   return s + '</div>';
 }
 
-function shFoot(v, d, lag){
+function shFoot(v, d, lag, dates){
   var last = null, s20 = 0, sAll = 0, pos = 0, neg = 0, nn = 0;
   for (var i = 0; i < v.length; i++){
     var x = v[i];
@@ -5718,15 +5768,19 @@ function shFoot(v, d, lag){
   var col = function(z){ return z > 0 ? 'var(--up)' : (z < 0 ? 'var(--down)' : 'var(--txt2)'); };
   var nCv = 0;
   if (d.cv) for (var k in d.cv) nCv++;
+  var lastD = (dates && dates.length) ? String(dates[dates.length - 1]).slice(5) : '';
+  var firstLbl = SH_CUS
+    ? ('区间末日（' + lastD + '）')
+    : ('最新一日' + (lag ? '（' + esc(String(d.dt || '').slice(5)) + '）' : ''));
   return '<div class="shfoot">'
-    + '<span>' + (lag ? '最新一日（' + esc(String(d.dt || '').slice(5)) + '）' : '最新一日')
+    + '<span>' + firstLbl
     + ' <b style="color:' + col(last) + '">' + shNum(last) + '</b> 亿</span>'
-    + '<span>近 20 日 <b style="color:' + col(s20) + '">' + shNum(s20) + '</b> 亿</span>'
+    + '<span>' + (SH_CUS ? '末 20 日' : '近 20 日') + ' <b style="color:' + col(s20) + '">' + shNum(s20) + '</b> 亿</span>'
     + '<span>区间累计（' + nn + ' 日） <b style="color:' + col(sAll) + '">' + shNum(sAll) + '</b> 亿</span>'
     + '<span>申购 <b style="color:var(--up)">' + pos + '</b> 天 / 赎回 <b style="color:var(--down)">' + neg + '</b> 天</span>'
     + (nCv ? '<span>含 ' + nCv + ' 次份额折算（已换算，柱子上方有小圆点）</span>' : '')
     + '</div>'
-    + '<div class="shnote">柱子 = 当日净申购金额（份额变化 × 收盘价），红申购绿赎回；蓝色折线 = 自窗口首日起把柱子逐日累加（右轴，零线与左轴同高，起点就是 0），切换时间窗时从头累起；折算日已按份额乘子对齐。'
+    + '<div class="shnote">柱子 = 当日净申购金额（份额变化 × 收盘价），红申购绿赎回；蓝色折线 = 自窗口首日起把柱子逐日累加（右轴，零线与左轴同高，起点就是 0），切换时间窗或改自选日期时从头累起；折算日已按份额乘子对齐。'
     + (d.agg ? (d.stAgg ? '合计按国家队名单内当前成员回溯，历史不重算。' : '合计按当前成员回溯，历史不重算。') : '')
     + (lag ? '这只的份额只到 ' + esc(String(d.dt || '')) + '，右边的空白是还没披露，不是零申赎。' : '')
     + '</div>';
@@ -5957,6 +6011,20 @@ function shBindHover(){
     var b = e.target && e.target.closest ? e.target.closest('button[data-shw]') : null;
     if (!b) return;
     SH_WIN = parseInt(b.getAttribute('data-shw'), 10) || 0;
+    SH_CUS = false;
+    shRender();
+  });
+  // 自选起止日期：改了任一端就进「自选」模式（预设按钮的选中态随之取消）。
+  // 两端反了就对调，不报错、不空白；清空则重画回当前区间。
+  box.addEventListener('change', function(e){
+    var id = e.target && e.target.id;
+    if (id !== 'shFrom' && id !== 'shTo') return;
+    var fa = document.getElementById('shFrom'), ta = document.getElementById('shTo');
+    if (!fa || !ta) return;
+    var a = fa.value, b = ta.value;
+    if (!a || !b) return;   // 还在输入中（空值）就先不动，别把输入框重画掉
+    if (a > b){ var tmp = a; a = b; b = tmp; }
+    SH_FROM = a; SH_TO = b; SH_CUS = true; SH_WIN = 0;
     shRender();
   });
 }
