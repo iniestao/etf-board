@@ -688,7 +688,6 @@ tr.hr:hover td{background:#f7f9fd}
 @keyframes fu{0%{background:#ffe3e3}100%{background:transparent}}
 @keyframes fd{0%{background:#d9f5ea}100%{background:transparent}}
 .fu{animation:fu .7s ease-out}.fd{animation:fd .7s ease-out}
-footer{margin-top:10px;display:flex;gap:16px;flex-wrap:wrap;font-size:var(--fs-xs);color:var(--txt3)}
 .err{color:var(--up)}
 .empty{padding:20px;text-align:center;color:var(--txt3);font-size:var(--fs-sm)}
 /* 现货整批缺失时压在期指表顶部的一行说明。左对齐、贴着表格，不要做成居中的空态——
@@ -2143,9 +2142,6 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
 <!-- 使用说明是独立页（/help），整块在 .wrap 之外，见文件后面的 #hsMask -->
 
 
-<footer>
-  <span id="fTs">-</span><span id="fSrc">-</span><span id="fErr" class="err"></span>
-</footer>
 </div>
 <div id="toast"></div>
 <div id="alertBox"></div>
@@ -10436,17 +10432,9 @@ function loadFull(){
     DATA_TS = j.ts || Date.now();
     if (retryTimer){ clearTimeout(retryTimer); retryTimer = null; }
 
-    var nPre = 0;
-    for (var z=0;z<items.length;z++) if (items[z].pre) nPre++;
-    var preNote = nPre > items.length * 0.5 ? ' · 非交易时段，现价取昨收' : '';
-
-    document.getElementById('fSrc').textContent = '数据源: '
-      + (j.src === 'eastmoney' ? '东方财富（含 IOPV）' : '新浪财经')
-      + ' · ' + items.length + ' 只' + preNote;
-    document.getElementById('fTs').textContent = (j.stale ? '旧数据 ' : '更新 ')
-      + new Date(DATA_TS).toLocaleTimeString('zh-CN');
-    document.getElementById('fErr').textContent = '';
-    // 横幅贴在卡片下面：表格很长，footer 里的提示根本看不见
+    // 页脚不再显示「更新 时间 · 数据源 · 只数」：时间戳已经在各卡片标题右侧，
+    // 数据源异常走下面的 stale 横幅与 /help 里的实测入口，不需要常驻一行。
+    // 横幅贴在卡片下面：表格很长，旧 footer 里的提示根本看不见
     setStale(j.stale
       ? '行情源暂时不可用，正在显示 ' + Math.max(1, Math.round((Date.now() - DATA_TS) / 60000))
         + ' 分钟前的快照，后台自动重试中（自选行情不受影响，走腾讯直连）'
@@ -10475,7 +10463,6 @@ function loadFull(){
     if (!SPD.rows.length && !SPD.loading) spdFetch();
   }).catch(function(e){
     setStale('行情源暂时不可用（' + e.message + '），15 秒后自动重试；自选行情走腾讯直连，不受影响', true);
-    document.getElementById('fErr').textContent = '';
     if (!DATA.length){
       var lbody = document.getElementById('listBody');
       lbody.innerHTML =
