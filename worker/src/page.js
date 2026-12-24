@@ -2581,9 +2581,32 @@ var IX_N  = {};                // 指数名 -> 该指数下 ETF 只数
   }
 })();
 
-var DEDUP = true;              // 默认开
+var DEDUP = true;              // 当前视图的去重开关（普通视图 / 国家队各记一份，见 DEDUP_MEM）
 var KEEP = {};                 // 指数名 -> 当前保留的 code
 var IXF = null;                // 当前展开的指数（点 ×N 标签进入，看该指数全部成员）
+
+/* ---------- 国家队名单自己的同指数分组 ----------
+   国家队不是「全市场按指数去重」的一个子集：名单只有 24 只，沪深300 在里面只有 4 只、
+   上证50 只有 2 只。拿全市场的代表（KEEP）来套，会出现「代表不在名单里 → 一只是筛掉
+   整个指数组」；拿全市场的成员数来标 ×N、拿全市场的同指数合计来填申赎，也都不等于
+   这一行代表的东西。所以国家队单独一套：分组只取名单内成员，代表在名单内选（成交额
+   最大，同样 15% 滞后），只数、展开、申赎合计、份额弹窗全部按名单内这几只算。 */
+var ST_GRP = {};               // 指数名 -> [国家队名单里的 code]
+var ST_IXOF = {};              // code -> 指数名（仅国家队名单内的）
+var ST_KEEP = {};              // 指数名 -> 国家队名单内的当前代表 code
+var ST_N = {};                 // 指数名 -> 当前快照里有行情的国家队成员数
+(function(){
+  for (var i = 0; i < STATE_HOLD.list.length; i++){
+    var c = STATE_HOLD.list[i][0], ix = IX_OF[c];
+    if (!ix) continue;
+    (ST_GRP[ix] || (ST_GRP[ix] = [])).push(c);
+    ST_IXOF[c] = ix;
+  }
+})();
+
+/* 去重开关的记忆分两套：普通视图 / 国家队。进国家队不覆盖用户在普通视图的选择，
+   退出也不把国家队的开关顺手写回普通视图（和之前的「强制关掉」正好相反）。 */
+var DEDUP_MEM = { main: true, state: true };
 /* 指数名 -> 当前快照里**真有行情**的成员数。
    徽章上的「×N」必须等于「点开能看到几行」，所以用它，不用静态映射的 IX_N。
    静态映射来自基金档案，里面有几类当天不会出现在行情里的成员：停牌、新发未上市、
@@ -2628,6 +2651,34 @@ function markKeep(items){
 
     KEEP[k] = best.c;
   }
+  markStateKeep(items);
+}
+
+/* 国家队名单内的代表：只从名单成员里选，规则与全市场一致（先有成交、按成交额、
+   15% 滞后），但结果存在 ST_KEEP，不碰 KEEP——两个视图互不影响。 */
+function markStateKeep(items){
+  var buckets = {}, i, x;
+  for (i = 0; i < items.length; i++){
+    x = items[i];
+    if (!STATE_SET[x.c] || !x.ix || !ST_GRP[x.ix]) continue;
+    (buckets[x.ix] || (buckets[x.ix] = [])).push(x);
+  }
+  ST_N = {};
+  var score = function(o){ return o.amt > 0 ? o.amt : (o.mc || 0); };
+  for (var k in buckets){
+    var list = buckets[k];
+    ST_N[k] = list.length;
+    if (list.length < 2){ ST_KEEP[k] = list[0].c; continue; }
+    var live = [];
+    for (i = 0; i < list.length; i++) if (list[i].amt > 0) live.push(list[i]);
+    var pool = live.length ? live : list;
+    var best = pool[0];
+    for (i = 1; i < pool.length; i++) if (score(pool[i]) > score(best)) best = pool[i];
+    var cur = null;
+    for (i = 0; i < list.length; i++) if (list[i].c === ST_KEEP[k]) cur = list[i];
+    if (cur && cur.amt > 0 && score(cur) >= score(best) * 0.85) best = cur;
+    ST_KEEP[k] = best.c;
+  }
 }
 
 /** 是不是这个跟踪指数的代表标的（成交额最大的那只）。
@@ -2637,10 +2688,25 @@ function isRep(x){
   return !x.ix || !KEEP[x.ix] || KEEP[x.ix] === x.c;
 }
 
+/** 国家队名单内是不是本组代表。名单外的代码（自选表里出现）一律按代表处理。 */
+function stIsRep(x){
+  if (!x.ix || !ST_IXOF[x.c]) return true;
+  return !ST_KEEP[x.ix] || ST_KEEP[x.ix] === x.c;
+}
+
 function dedupCount(){
-  // 参与去重、且不是代表标的的只数
-  var n = 0;
-  for (var i=0;i<DATA.length;i++) if (!isRep(DATA[i])) n++;
+  // 去重后还剩几行：普通视图按全市场算，国家队只数名单内成员
+  var n = 0, i, x, live = 0;
+  if (g === 'state'){
+    for (i = 0; i < DATA.length; i++){
+      x = DATA[i];
+      if (!STATE_SET[x.c]) continue;
+      live++;
+      if (!stIsRep(x)) n++;
+    }
+    return live - n;
+  }
+  for (i=0;i<DATA.length;i++) if (!isRep(DATA[i])) n++;
   return DATA.length - n;
 }
 
@@ -5382,12 +5448,32 @@ function loadShares(){
    去重开着、没展开某个指数、该指数下不止一只、而且这行就是本组代表——
    四个条件同时成立才算合计。展开（IXF 非空）后每一行都是具体一只，必须回到单只口径；
    搜 6 位代码时也会出现非代表行（如 588000），它占着 ×20 徽章但展示的是自己这一只，
-   套用合计就会把「科创50 全体」的数字记到 588000 名下。 */
+   套用合计就会把「科创50 全体」的数字记到 588000 名下。
+   国家队视图的合计是「名单内成员合计」，键带 ST: 前缀，口径与全市场分开。 */
 function shIsAgg(x){
-  return (DEDUP && !IXF && x.ix && ixCount(x.ix) > 1 && KEEP[x.ix] === x.c) ? x.ix : null;
+  if (!DEDUP || IXF) return null;
+  /* 国家队：合计只算名单内同指数成员，返回 'ST:' 前缀的键——shIxLast / 弹窗
+     看到前缀走名单内口径，不会混进全市场 ix.json 里的同指数合计。 */
+  if (g === 'state'){
+    if (!ST_IXOF[x.c] || !x.ix) return null;
+    var gm = ST_GRP[x.ix] || [];
+    return (gm.length > 1 && ST_KEEP[x.ix] === x.c) ? ('ST:' + x.ix) : null;
+  }
+  return (x.ix && ixCount(x.ix) > 1 && KEEP[x.ix] === x.c) ? x.ix : null;
 }
 
 function shIxLast(ix){
+  /* 国家队名单内的合计：成员逐只取最新一期净申赎再相加（亿元）。
+     和弹窗口径一致——弹窗那边也是把这几只的日序列逐日加起来。 */
+  if (ix && ix.indexOf('ST:') === 0){
+    var codes = ST_GRP[ix.slice(3)] || [], s = 0, got = false;
+    for (var j = 0; j < codes.length; j++){
+      var f = SH_F[codes[j]];
+      if (f == null || !isFinite(f)) continue;
+      s += f; got = true;
+    }
+    return got ? Math.round(s * 100) / 100 : null;
+  }
   var g = SH_IX && SH_IX[ix];
   if (!g || !g.v || !g.v.length) return null;
   var v = g.v[g.v.length - 1];
@@ -5409,9 +5495,16 @@ function shCell(x){
   var ix = shIsAgg(x);
   var v = ix ? shIxLast(ix) : (SH_F[x.c] == null ? null : SH_F[x.c]);
   var cls = (v == null || v === 0) ? '' : (v > 0 ? 'up' : 'down');
-  var tip = ix
-    ? '「' + ix + '」' + ixCount(ix) + ' 只合计 · ' + (SH_D || '-') + ' · 点开看柱状图'
-    : '本只净申赎（亿元）· ' + (SH_D || '-') + ' · 点开看柱状图';
+  var tip;
+  if (ix && ix.indexOf('ST:') === 0){
+    var stIx = ix.slice(3);
+    tip = '「' + stIx + '」国家队名单内 ' + (ST_GRP[stIx] || []).length + ' 只合计 · '
+      + (SH_D || '-') + ' · 点开看柱状图';
+  } else if (ix){
+    tip = '「' + ix + '」' + ixCount(ix) + ' 只合计 · ' + (SH_D || '-') + ' · 点开看柱状图';
+  } else {
+    tip = '本只净申赎（亿元）· ' + (SH_D || '-') + ' · 点开看柱状图';
+  }
   return '<td class="ctr shcell ' + cls + '" data-sh="' + (ix || x.c) + '"'
     + (ix ? ' data-agg="1"' : '') + ' title="' + tip + '">'
     + shNum(v) + (ix ? '<i class="shagg">合</i>' : '') + '</td>';
@@ -5442,7 +5535,9 @@ function shRepaint(){
 /* ---------------- 弹窗：每日增减柱状图 ---------------- */
 function shOpen(key, agg, nm, retry){
   var name = nm || key;
-  SH_VIEW = { key: key, agg: !!agg, name: name, v: null, cv: null, s: null, n: agg ? (ixCount(key) || 1) : 1 };
+  var stAgg = !!agg && key.indexOf('ST:') === 0;
+  SH_VIEW = { key: key, agg: !!agg, stAgg: stAgg, name: name, v: null, cv: null, s: null,
+    n: agg ? (stAgg ? ((ST_GRP[key.slice(3)] || []).length || 1) : (ixCount(key) || 1)) : 1 };
   // 窄屏标题栏只有 200 多像素，把「同指数合计」钉在标题上会折成两行，
   // 位置让给名字，口径交给副标题
   document.getElementById('shTitle').textContent = name;
@@ -5450,6 +5545,7 @@ function shOpen(key, agg, nm, retry){
   document.getElementById('shBody').innerHTML = '<div class="iotip">读取中…</div>';
   document.getElementById('shMask').classList.add('on');
 
+  if (stAgg){ shOpenStAgg(key); return; }
   if (agg){
     var g = SH_IX && SH_IX[key];
     if (g && g.v){ SH_VIEW.v = g.v; SH_VIEW.n = g.n || SH_VIEW.n; SH_VIEW.dt = SH_IXD || SH_D; shRender(); return; }
@@ -5471,6 +5567,57 @@ function shOpen(key, agg, nm, retry){
     SH_VIEW.cv = j.cv || null;
     SH_VIEW.s = j.s;
     SH_VIEW.dt = j.dt || '';
+    shRender();
+  }).catch(function(e){
+    if (!SH_VIEW || SH_VIEW.key !== key) return;
+    shFail(e.message || String(e));
+  });
+}
+
+/* 国家队名单内的「同指数合计」：没有预生成的 ix.json（那是全市场口径），
+   现场把名单内这几只的份额序列逐只拉下来、按日期轴对齐后逐日相加。
+   最多 4 只（沪深300/中证1000 各 4 只），一次并发 4 个请求，量级和单只弹窗相当。 */
+function shOpenStAgg(key){
+  var codes = (ST_GRP[key.slice(3)] || []).slice();
+  if (!codes.length){ shFail('这组没有成员'); return; }
+  Promise.all(codes.map(function(c){
+    return fetch('/api/shares?code=' + encodeURIComponent(c))
+      .then(function(r){ return r.json(); })
+      .catch(function(){ return null; });
+  })).then(function(list){
+    if (!SH_VIEW || SH_VIEW.key !== key) return;
+    var okList = [], i, j;
+    for (i = 0; i < list.length; i++){
+      if (list[i] && list[i].ok && list[i].v && list[i].v.length) okList.push(list[i]);
+    }
+    if (!okList.length) throw new Error('这组没有份额数据');
+    var ax = (SH_AX && SH_AX.length) ? SH_AX : null;
+    var n = ax ? ax.length : okList[0].v.length;
+    var sum = new Array(n), has = new Array(n), dt = '';
+    for (i = 0; i < n; i++){ sum[i] = 0; has[i] = false; }
+    var sSum = 0, sGot = false;
+    for (j = 0; j < okList.length; j++){
+      var o = okList[j], raw = o.v, off = 0;
+      if (ax){
+        var at = o.dt ? ax.indexOf(o.dt) : -1;
+        if (at >= 0) off = at - raw.length + 1;
+        else if (ax.length !== raw.length) off = ax.length - raw.length;
+      }
+      for (i = 0; i < raw.length; i++){
+        var t = off + i, v = raw[i];
+        if (t < 0 || t >= n || v == null || !isFinite(v)) continue;
+        sum[t] += v; has[t] = true;
+      }
+      if (o.dt && o.dt > dt) dt = o.dt;
+      if (o.s != null && isFinite(o.s)){ sSum += o.s; sGot = true; }
+    }
+    var v2 = new Array(n);
+    for (i = 0; i < n; i++) v2[i] = has[i] ? Math.round(sum[i] * 100) / 100 : null;
+    SH_VIEW.v = v2;
+    SH_VIEW.cv = null;
+    SH_VIEW.s = sGot ? sSum : null;
+    SH_VIEW.dt = dt || SH_D || '';
+    SH_VIEW.n = okList.length;
     shRender();
   }).catch(function(e){
     if (!SH_VIEW || SH_VIEW.key !== key) return;
@@ -5537,7 +5684,7 @@ function shRender(){
     if (i1 >= 0 && i2 > i1) lag = i2 - i1;
   }
   document.getElementById('shSub').textContent =
-    (d.agg ? '同指数合计 · ' : '') + '截至 ' + (d.dt || SH_D || '-') + ' · ' + vals.length + ' 个交易日'
+    (d.agg ? (d.stAgg ? '国家队同指数合计 · ' : '同指数合计 · ') : '') + '截至 ' + (d.dt || SH_D || '-') + ' · ' + vals.length + ' 个交易日'
     + (lag ? ' · 落后 ' + lag + ' 天' : '')
     + (d.agg && d.n ? ' · ' + d.n + ' 只合计' : '')
     + (d.s ? ' · 最新份额 ' + d.s.toFixed(2) + ' 亿份' : '');
@@ -5580,7 +5727,7 @@ function shFoot(v, d, lag){
     + (nCv ? '<span>含 ' + nCv + ' 次份额折算（已换算，柱子上方有小圆点）</span>' : '')
     + '</div>'
     + '<div class="shnote">柱子 = 当日净申购金额（份额变化 × 收盘价），红申购绿赎回；蓝色折线 = 自窗口首日起把柱子逐日累加（右轴，零线与左轴同高，起点就是 0），切换时间窗时从头累起；折算日已按份额乘子对齐。'
-    + (d.agg ? '合计按当前成员回溯，历史不重算。' : '')
+    + (d.agg ? (d.stAgg ? '合计按国家队名单内当前成员回溯，历史不重算。' : '合计按当前成员回溯，历史不重算。') : '')
     + (lag ? '这只的份额只到 ' + esc(String(d.dt || '')) + '，右边的空白是还没披露，不是零申赎。' : '')
     + '</div>';
 }
@@ -5822,8 +5969,18 @@ function shBindHover(){
 })();
 
 /* ---------- 渲染 ---------- */
-function ixBadge(x){
+/* st = 国家队视图：徽章只数代表名单内成员（ST_N），代表是 ST_KEEP。
+   自选表和普通视图不传 st，仍走全市场的 KEEP / ixCount。 */
+function ixBadge(x, st){
   if (!x.ix) return '';
+  if (st){
+    if (!ST_IXOF[x.c]) return '';
+    var sn = ST_N[x.ix] == null ? ((ST_GRP[x.ix] || []).length) : ST_N[x.ix];
+    if (!(sn > 1)) return '';
+    var sm = ST_KEEP[x.ix] === x.c;
+    return '<span class="ixb'+(sm?' mx':'')+'" data-ix="'+x.ix+'" title="跟踪 '+x.ix+' · 国家队名单内 '+sn+' 只'
+      + (sm ? ' · 代表' : '') + '">×'+sn+'</span>';
+  }
   var n = ixCount(x.ix);
   if (!(n > 1)) return '';
   var mx = KEEP[x.ix] === x.c;
@@ -5831,7 +5988,7 @@ function ixBadge(x){
     + (mx ? ' · 代表' : '') + '">×'+n+'</span>';
 }
 
-function rowHtml(x, withDel){
+function rowHtml(x, withDel, st){
   var lp = lastP[x.c], fl = '';
   if (lp!=null && x.p!==lp) fl = x.p>lp?'fu':'fd';
   lastP[x.c] = x.p;
@@ -5840,7 +5997,7 @@ function rowHtml(x, withDel){
     ? '<span class="act del" data-del="'+x.c+'" title="移除">×</span>'
     : '<span class="act" data-add="'+x.c+'" title="加自选">+</span>';
   return '<td class="l code">'+x.c+'</td>'
-    + '<td class="l nm"><span class="nmx">'+x.n+'</span>'+ixBadge(x)+'</td>'
+    + '<td class="l nm"><span class="nmx">'+x.n+'</span>'+ixBadge(x, st)+'</td>'
     + '<td class="'+cc(x.chg)+' '+fl+'">'+fp(x.p)+'</td>'
     + '<td class="'+cc(x.chg)+'">'+fpc(x.chg)+'</td>'
     + (withDel ? '<td class="hide-md t3cell" data-t3="'+x.c+'">'+top3Html(x.c)+'</td>' : '')
@@ -6497,29 +6654,35 @@ function syncSortUi(){
 function renderList(){
   syncSortUi();               // 表头箭头跟着 SORT 走，任何一次重绘都对得上
   var arr = DATA;
+  var stMode = (g === 'state');
   if (IXF){
-    /* 展开单个指数：列出该指数在**当前快照**里的全部成员，标出哪只是代表。 */
-    var all = arr.filter(function(x){ return x.ix === IXF; });
+    /* 展开单个指数：列出该指数在**当前快照**里的全部成员，标出哪只是代表。
+       国家队视图只展开名单内成员——徽章上的 ×N 就是按名单内只数画的，
+       多展开外面的人会让「写着 ×4、点开 30 行」。 */
+    var all = arr.filter(function(x){
+      return x.ix === IXF && (!stMode || STATE_SET[x.c]);
+    });
     arr = sortRows(all);
+    var keepExp = (stMode ? ST_KEEP : KEEP)[IXF];
     var body0 = document.getElementById('listBody');
     body0.innerHTML = arr.length
       ? arr.map(function(x){
-          return '<tr class="hr' + (KEEP[IXF] === x.c ? ' rep' : '') + '" data-c="'+x.c+'">'
-            + rowHtml(x, false) + '</tr>';
+          return '<tr class="hr' + (keepExp === x.c ? ' rep' : '') + '" data-c="'+x.c+'">'
+            + rowHtml(x, false, stMode) + '</tr>';
         }).join('')
       : '<tr><td colspan="12" class="empty">该指数今天没有行情</td></tr>';
     document.getElementById('listN').textContent =
-      '「' + IXF + '」' + arr.length + ' 只';
+      '「' + IXF + '」' + (stMode ? '国家队名单内 ' : '') + arr.length + ' 只';
     stampN('listN', DATA_TS, 'snap');
     return;
   }
   /* 「国家队」是一个独立维度，不和宽基/跨境/行业主题叠加：名单里全是宽基，
      两个条件一叠只剩宽基那部分，反而看不出名单本身有没有漏。
-     它也不参与同指数去重——汇金同时持有四只沪深300ETF，这四只是四个具体的
-     基金产品（规模、费率、跟踪误差都不同），去重成一只就把「国家队买了什么」
-     这件事抹掉了。 */
+     同指数去重在国家队里也做，但只在名单内部另起一套（ST_GRP / ST_KEEP）：
+     去重后留名单内成交额最大的那只，×N 只数、展开、申赎合计、份额弹窗
+     都只算名单内这几只；开关状态和普通视图分开记（DEDUP_MEM）。 */
   var stateLive = 0;
-  if (g === 'state'){
+  if (stMode){
     arr = arr.filter(function(x){ return STATE_SET[x.c]; });
     /* 记在 kw 过滤之前：名单里「今天有行情」是 17 只还是 15 只，与用户搜了什么
        无关。用过滤后的数量去算会得出「搜 510300 之后有 16 只没行情」。 */
@@ -6543,10 +6706,8 @@ function renderList(){
           排在 588080 后面），去重会把它藏掉，变成「搜代码查无此基」；
        ② 去重后一条不剩（搜的是某只非代表的部分代码）→ 退回不去重，别给空表。 */
   var matchedAll = arr.length;
-  if (DEDUP && g !== 'state' && !/^\d{6}$/.test(kw)){
-    var reps = arr.filter(function(x){
-      return !x.ix || !KEEP[x.ix] || KEEP[x.ix] === x.c;
-    });
+  if (DEDUP && !/^\d{6}$/.test(kw)){
+    var reps = arr.filter(function(x){ return stMode ? stIsRep(x) : isRep(x); });
     if (reps.length) arr = reps;
   }
   var dedupHid = matchedAll - arr.length;
@@ -6560,20 +6721,25 @@ function renderList(){
   } else {
     var buf = [];
     for (var i=0;i<arr.length;i++)
-      buf.push('<tr class="hr" data-c="'+arr[i].c+'">'+rowHtml(arr[i], false)+'</tr>');
+      buf.push('<tr class="hr" data-c="'+arr[i].c+'">'+rowHtml(arr[i], false, stMode)+'</tr>');
     body.innerHTML = buf.join('');
   }
   /* 名单是半年报的快照，而行情是今天的。两个数必须分开说：名单 17 只，今天
      有行情的可能只有 15 只（停牌、清盘、代码合并），混成一个「可用 15 只」
-     会让人以为名单本身缺了两只。 */
-  document.getElementById('listN').textContent = (g === 'state')
-    ? ('名单 ' + STATE_HOLD.list.length + ' 只 · 有行情 ' + stateLive + ' 只'
-       + (matched < stateLive ? ' · 筛出 ' + matched + ' 只' : ''))
+     会让人以为名单本身缺了两只。去重后还剩几行也单独写出来。 */
+  var listNEl = document.getElementById('listN');
+  if (stMode){
+    var stTxt = '名单 ' + STATE_HOLD.list.length + ' 只 · 有行情 ' + stateLive + ' 只';
+    if (kw) stTxt += ' · 筛出 ' + matchedAll + ' 只';
+    if (dedupHid > 0) stTxt += ' · 同指数去重后 ' + matched + ' 只（隐藏 ' + dedupHid + ' 只）';
+    listNEl.textContent = stTxt;
+  } else {
     /* 搜索时把「同指数隐藏了几只」写出来：只显示 1 行、却一句不解释，
        用户只会以为去重又没生效（或以为搜索坏了）。点 ×N 就能展开。 */
-    : (kw && dedupHid > 0
-        ? ('显示 ' + arr.length + ' / 匹配 ' + matchedAll + ' 只 · 同指数去重隐藏 ' + dedupHid + ' 只')
-        : ('显示 ' + arr.length + ' / 可用 ' + matched + ' 只'));
+    listNEl.textContent = (kw && dedupHid > 0)
+      ? ('显示 ' + arr.length + ' / 匹配 ' + matchedAll + ' 只 · 同指数去重隐藏 ' + dedupHid + ' 只')
+      : ('显示 ' + arr.length + ' / 可用 ' + matched + ' 只');
+  }
   stampN('listN', DATA_TS, 'snap');
   renderStateHint(stateLive);
 }
@@ -12404,7 +12570,8 @@ document.body.addEventListener('click', function(e){
     var shKey = shc.getAttribute('data-sh');
     var shAgg = shc.getAttribute('data-agg') === '1';
     var shRow = shc.closest('tr[data-c]');
-    var shNm = shAgg ? shKey
+    var shNm = shAgg
+      ? (shKey.indexOf('ST:') === 0 ? '国家队 · ' + shKey.slice(3) : shKey)
       : ((shRow && shRow.querySelector('td.nm .nmx'))
         ? shRow.querySelector('td.nm .nmx').textContent : shKey);
     shOpen(shKey, shAgg, shNm);
@@ -12438,8 +12605,8 @@ document.body.addEventListener('click', function(e){
   }
 });
 
-/* 去重开关的视觉同步。原本只有 dedupTag 自己 onclick 时改 class，选中国家队
-   会临时把它关掉，chip 却还亮着——「亮着但没生效」比不亮更难解释。 */
+/* 去重开关的视觉同步。开关分两套记忆（普通视图 / 国家队），进出国家队时
+   DEDUP 会换成对应那一套的值，chip 的亮/灭跟着 syncDedupTag 走。 */
 function syncDedupTag(){
   var t = document.getElementById('dedupTag');
   if (!t) return;
@@ -12449,11 +12616,6 @@ function syncDedupTag(){
     : '已显示全部 ETF。点击按同指数去重';
 }
 
-/* 进国家队模式时临时关掉去重：汇金同时持有四只沪深300ETF，这四只是四个具体
-   产品，去重成一只就等于把「国家队买了什么」删掉了四分之三。退出时恢复用户
-   原来的选择，不能把「我上次关了去重」这件事顺手改掉。 */
-var DEDUP_BACKUP = null;
-
 Array.prototype.forEach.call(document.querySelectorAll('.tag'), function(t){
   if (t.id === 'dedupTag') return;      // 去重开关有自己的处理
   t.onclick = function(){
@@ -12462,14 +12624,15 @@ Array.prototype.forEach.call(document.querySelectorAll('.tag'), function(t){
     t.classList.add('on');
     g = t.getAttribute('data-g');
     IXF = null;
-    if (g === 'state' && !wasState){
-      DEDUP_BACKUP = DEDUP;
-      DEDUP = false;
-    } else if (g !== 'state' && wasState){
-      if (DEDUP_BACKUP != null) DEDUP = DEDUP_BACKUP;
-      DEDUP_BACKUP = null;
+    var nowState = (g === 'state');
+    /* 两套开关记忆：先把当前视图的选择存回去，再换成目标视图的那一份。
+       国家队不再被强制关掉——它有自己的去重（名单内按指数分组），默认开。 */
+    if (nowState !== wasState){
+      DEDUP_MEM[wasState ? 'state' : 'main'] = DEDUP;
+      DEDUP = nowState ? DEDUP_MEM.state : DEDUP_MEM.main;
     }
     syncDedupTag();
+    renderCounts();
     renderList();
   };
 });
@@ -12510,18 +12673,24 @@ document.getElementById('limitSel').onchange = function(){ limit = parseInt(this
 (function(){
   var t = document.getElementById('dedupTag');
   if (!t) return;
-  try{ if (localStorage.getItem('etf_dedup') === '0') DEDUP = false; }catch(e){}
+  try{
+    if (localStorage.getItem('etf_dedup') === '0') DEDUP = false;
+    if (localStorage.getItem('etf_dedup_state') === '0') DEDUP_MEM.state = false;
+  }catch(e){}
+  DEDUP_MEM.main = DEDUP;
   syncDedupTag();
   t.onclick = function(){
-    /* 国家队模式下这个开关是被强制关掉的（见上面 DEDUP_BACKUP 那段）。
-       让它亮着但点了没反应，比点了给一句话更糟。 */
-    if (g === 'state'){ toast('国家队名单按产品列出，不做同指数去重'); return; }
     DEDUP = !DEDUP;
     IXF = null;
+    var st = (g === 'state');
+    DEDUP_MEM[st ? 'state' : 'main'] = DEDUP;
     syncDedupTag();
-    try{ localStorage.setItem('etf_dedup', DEDUP ? '1' : '0'); }catch(e){}
+    try{ localStorage.setItem(st ? 'etf_dedup_state' : 'etf_dedup', DEDUP ? '1' : '0'); }catch(e){}
     renderCounts(); renderList();
-    toast(DEDUP ? '已按同指数去重，每组只留成交额最大的一只（点名称后 ×N 看全部）' : '已显示全部 ETF');
+    toast(DEDUP
+      ? (st ? '国家队名单内已按同指数去重，每组只留成交额最大的一只（点 ×N 看名单内全部）'
+            : '已按同指数去重，每组只留成交额最大的一只（点名称后 ×N 看全部）')
+      : (st ? '已显示国家队名单全部 ' + STATE_HOLD.list.length + ' 只' : '已显示全部 ETF'));
   };
 })();
 var qt = null;

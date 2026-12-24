@@ -337,8 +337,16 @@ async function runContracts(base, pass) {
     bad('国家队名单没有 asOf：报告期不写到页面上，半年前的持仓会被当成实时');
   } else if (!pageSrc.includes('STATE_SET[x.c]')) {
     bad('国家队筛选没有走 STATE_SET，点下去会筛出空表');
-  } else if (!pageSrc.includes("DEDUP && g !== 'state'")) {
-    bad('国家队模式下仍会做同指数去重：四只沪深300ETF 只会剩一只');
+  } else if (pageSrc.includes("DEDUP && g !== 'state'")) {
+    bad('国家队模式下又把同指数去重整体关掉了');
+  } else if (!pageSrc.includes('ST_KEEP') || !pageSrc.includes('markStateKeep')
+      || !pageSrc.includes('shOpenStAgg')) {
+    /* 2026-12-24：国家队原来完全不做去重（汇金四只沪深300ETF 全摊开）。
+       现在改成名单内另起一套：代表 ST_KEEP、只数 ST_N、合计算名单内成员、
+       弹窗现场把这几只的序列加起来（shOpenStAgg），不借用全市场的 KEEP/ix。 */
+    bad('国家队缺名单内独立的同指数去重（代表/只数/合计/弹窗）');
+  } else if (pageSrc.includes('DEDUP_BACKUP') || !pageSrc.includes('DEDUP_MEM')) {
+    bad('国家队去重开关没有独立记忆：进出国家队会改写普通视图的开关');
   } else if (/DEDUP\s*&&\s*!kw/.test(pageSrc)) {
     /* 2026-12-24：搜索时曾经跳过去重，结果搜「科创50」出 20 行同指数 ETF、
        去重标签还亮着。开关亮着就必须生效，展开走 ×N。 */
@@ -346,7 +354,7 @@ async function runContracts(base, pass) {
   } else if (!pageSrc.includes('renderStateHint')) {
     bad('国家队模式没有报告期说明条');
   } else {
-    ok('国家队名单 ' + stUniq.size + ' 只（含报告期、无重复），筛选独立于分组与去重');
+    ok('国家队名单 ' + stUniq.size + ' 只（含报告期、无重复），名单内独立同指数去重');
   }
   let cookie = '';
 
