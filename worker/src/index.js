@@ -6909,6 +6909,17 @@ async function serveFut(env, ctx) {
     }
   }
 
+  /* 盘前 / 收盘后期权快照成交量归零，pcr = 沽量 ÷ 购量 分母为 0 → null，恐贪卡
+     的 PCR 分项就只剩「等待期权链」（6/7）。此刻展示的若就是收盘日档那一天
+     （td === last.td），拿日档里同品种同月份的 pcr 补上——那本来就是这天的值。 */
+  if (last && last.td === td && Array.isArray(last.opt) && last.opt.length) {
+    const pm = {};
+    for (const o of last.opt) if (o.pcr != null) pm[o.p + '|' + o.m] = o.pcr;
+    for (const o of optOut) {
+      if (o.pcr == null && pm[o.p + '|' + o.m] != null) o.pcr = pm[o.p + '|' + o.m];
+    }
+  }
+
   const cm = {};
   for (const p of FUT_PRODS) {
     const l = futOut.filter((x) => x.p === p && x.bp != null);

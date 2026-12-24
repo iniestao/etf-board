@@ -131,14 +131,17 @@ async function writeState(obj) {
  * 而 data 分支上三份都已经是 11-27 —— 清单天天在刷、这三块一直冻在前一天，
  * 页面上表现为「涨停清单有 27 号、行业/概念列和期权隐含分红还是 26 号」。
  * 当时是手工重下覆盖的，根因就是这张表里没有它们，这次一并补齐。
+ *
+ * 2026-12-24 补两份：mkt_intra / wp400。前者沙箱版停在 12-18（盘中折算量能比的
+ * 进度曲线是旧的），后者停在前一天（亚太行末的微盘400 成分表不换），都是同一类漏。
  */
 const TOP_FILES = [
   'manifest.json', 'research.json', 'hist/events.json',
-  'sec_daily.json', 'mkt_hist.json',
+  'sec_daily.json', 'mkt_hist.json', 'mkt_intra.json',
   'senti_hist.json', 'senti_base.json',
   'fut_last.json', 'fut_daily.json', 'etfopt_hist.json',
   'stk_concept.json', 'etf_base.json', 'etfopt_eod.json', 'idx_pe.json',
-  'stk/manifest.json',
+  'stk/manifest.json', 'wp400.json',
   'shares/last.json', 'shares/ix.json',
 ];
 
