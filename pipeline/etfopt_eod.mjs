@@ -104,17 +104,29 @@ const HQ = 'http://yunhq.sse.com.cn:32041';
 
 async function sseOne(code, tag, wantMth, wantYm) {
   /* 合约清单按「标的_月份」拉，一条给全该月所有档位（含 C/P）。
-     返回 [合约代码, 最新价, 前结价, 行权价]。 */
+     返回 [合约代码, 最新价, 前结价, 行权价, 成交量]。
+     volume 是后加的（2026-12-24）：为了攒 ETF 期权的 pcr，盘前它是 null。 */
   const key = code + '_' + String(wantMth).padStart(2, '0');
   const j = await jget(HQ + '/v1/sho/list/tstyle/' + key
-    + '?select=contractid,last,presetpx,exepx&order=contractid%2Case', 3).catch(() => null);
+    + '?select=contractid,last,presetpx,exepx,volume&order=contractid%2Case', 3).catch(() => null);
   const rows = (j && j.list) || [];
   if (!rows.length) return { err: '该月无合约（可能已到期或月份不对）' };
 
   /* 只认当月：yunhq 按「月」索引，跨年时 01 月会被 12 月的键混进来，
-     用合约 ID 里嵌的年月再筛一道。 */
+     用合约 ID 里嵌的年月再筛一道。
+     成交量按「当月全部行权价」合计（不是只要 ATM 那 5 档）——和股指期权的
+     pcr 同口径（fut_daily 的 pcr 也是整月认沽量 ÷ 整月认购量）。 */
   const byK = new Map();
-  for (const [id, last, , exepx] of rows) {
+  let volC = 0, volP = 0, vOk = false;
+  for (const [id, last, , exepx, vol] of rows) {
+    /* 成交量要把 A 字头的「调整合约」也算进去（510050 因分红有 22 条 A 型，
+       行权价是 2.603 这种非整档，仍在正常交易）；byK 只认 M 字头的标准合约，
+       那是合成隐含分红用的，两套口径互不影响。 */
+    const vm = /^(\d{6})([CP])(\d{4})[A-Z]/.exec(id);
+    if (vm && +vm[3] === wantYm && vol != null && isFinite(+vol)) {
+      vOk = true;
+      if (vm[2] === 'C') volC += +vol; else volP += +vol;
+    }
     const m = /^(\d{6})([CP])(\d{4})M/.exec(id);
     if (!m || +m[3] !== wantYm) continue;
     const k = +exepx, side = m[2];
@@ -128,7 +140,7 @@ async function sseOne(code, tag, wantMth, wantYm) {
   const S = pj && pj.list && pj.list[0] ? +pj.list[0][1] : 0;
   if (!(S > 0)) return { err: '标的价取不到' };
 
-  return { S, byK, rows, date: j.date };
+  return { S, byK, rows, date: j.date, volC, volP, vOk };
 }
 
 /* ---------------- 深市：深交所清单 + 新浪快照 ---------------- */
@@ -166,12 +178,17 @@ async function szList() {
 /* 深交所连不通时的候补清单。只借它拿「有哪些合约、行权价多少」，
    价格一律走新浪——东财的 kline 才是那个按 IP 限流的，slist 不是。
    2026-11-24 在 GitHub runner 上实测：szse.cn fetch failed（Azure 出口连不上），
-   而本沙箱能连——所以两条路都要有，不能只留一条。 */
+   而本沙箱能连——所以两条路都要有，不能只留一条。
+   2026-12-24 起顺带取 f5（成交量）/ f108（持仓量）：深市快照要攒 pcr，
+   而深交所清单和新浪 CON_OP 都不带量。同一 secid 一次运行内可能被清单与
+   成交量两处调用，缓存住结果，别发两遍。 */
+const _emCache = new Map();
 async function emChain(secid) {
+  if (_emCache.has(secid)) return _emCache.get(secid);
   const out = [];
   for (const spt of [9, 10]) {
     const u = 'https://push2.eastmoney.com/api/qt/slist/get?spt=' + spt
-      + '&fltt=2&invt=2&fields=f12,f13,f14,f161,f162&secid=' + secid + '&pn=1&pz=200&np=1&fid=f3';
+      + '&fltt=2&invt=2&fields=f12,f13,f14,f161,f162,f5,f108&secid=' + secid + '&pn=1&pz=200&np=1&fid=f3';
     try {
       const r = await fetch(u, {
         headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
@@ -184,11 +201,13 @@ async function emChain(secid) {
       for (const x of items) {
         const m = /([购沽])(\d+)月(\d+)/.exec(x.f14 || '');
         if (!m) continue;
-        out.push({ code: String(x.f12), side: m[1] === '购' ? 'C' : 'P', mth: +m[2], k: +m[3] / 1000 });
+        out.push({ code: String(x.f12), side: m[1] === '购' ? 'C' : 'P', mth: +m[2], k: +m[3] / 1000,
+          vol: +x.f5 || 0, oi: +x.f108 || 0 });
       }
     } catch (e) { /* 这一档不通就算了，两档合并 */ }
     await sleep(120);
   }
+  _emCache.set(secid, out);
   return out;
 }
 
@@ -316,14 +335,17 @@ async function main() {
       const dteD = dteOf(d);
       const ann = dteD >= 3 ? +(s.bp * 365 / dteD).toFixed(2) : null;
       const ok = okToPut(d);
+      const pcr = (r.vOk && r.volC > 0) ? +(r.volP / r.volC).toFixed(2) : null;
       if (ok) {
         put(d, code, {
           S: +r.S.toFixed(4), mth, dte: dteD, n: s.n,
           bp: +s.bp.toFixed(3), ann, src: FORCE ? 'sse-intraday' : (closed ? 'sse' : 'sse-prev'),
+          volC: r.volC, volP: r.volP, pcr,
         });
       }
       console.log('  ' + tag.padEnd(7) + ' S=' + r.S.toFixed(3) + '  ' + s.n + ' 档  bp='
-        + s.bp.toFixed(3) + '%  ' + d + (ok ? '' : '  （盘中，不落盘）'));
+        + s.bp.toFixed(3) + '%  pcr=' + (pcr == null ? '-' : pcr.toFixed(2))
+        + '  ' + d + (ok ? '' : '  （盘中，不落盘）'));
     } catch (e) {
       console.log('  ' + tag + ' 失败：' + e.message);
     }
@@ -368,7 +390,17 @@ async function main() {
     const codes = szItems.map((x) => x.code);
     console.log('  深市当月合约 ' + codes.length + ' 条');
     const q = await sinaCodes(codes);
+    /* 当月各合约的成交量（东财 f5，按合约代码对）。拿不到就 pcr=null，
+       价格和 bp 照旧——成交量只是给将来攒 ETF 期权 pcr 用的，不影响主数据。 */
+    const volOf = new Map();
+    for (const code of SZ) {
+      try {
+        for (const u of await emChain('0.' + code)) if (u.mth === mth) volOf.set(u.code, u.vol);
+      } catch (e) { /* 单只失败不影响其他 */ }
+      await sleep(120);
+    }
     const grp = new Map();      // 标的 -> Map(k -> {C,P})
+    const vols = new Map();     // 标的 -> {C,P} 当月认沽/认购成交量合计
     /* 快照里的时间戳就是这条数据的时刻，日期部分拿来当「数据日期」。
        深市原来用 TODAY 落盘：凌晨那批 closed=false、TODAY 又已是新的一天，
        okToPut(TODAY) 恒假 —— 所以深市快照一次都没写进去过，11-24 只有沪市 5 只。 */
@@ -385,6 +417,12 @@ async function main() {
       const m = grp.get(ul);
       if (!m.has(k)) m.set(k, {});
       m.get(k)[x.side] = z.last;
+      const v = volOf.get(x.code);
+      if (v != null) {
+        if (!vols.has(ul)) vols.set(ul, { C: 0, P: 0 });
+        const t = vols.get(ul);
+        if (x.side === 'C') t.C += v; else t.P += v;
+      }
     }
     for (const [ul, byK] of grp) {
       try {
@@ -396,14 +434,18 @@ async function main() {
         const dteD = dteOf(d);
         const ann = dteD >= 3 ? +(s.bp * 365 / dteD).toFixed(2) : null;
         const ok = okToPut(d);
+        const vv = vols.get(ul) || null;
+        const pcr = (vv && vv.C > 0) ? +(vv.P / vv.C).toFixed(2) : null;
         if (ok) {
           put(d, ul, {
             S: +S.toFixed(4), mth, dte: dteD, n: s.n,
             bp: +s.bp.toFixed(3), ann, src: (FORCE ? szSrc + '-intraday' : (closed ? szSrc : szSrc + '-prev')),
+            volC: vv ? vv.C : null, volP: vv ? vv.P : null, pcr,
           });
         }
         console.log('  ' + ul + '     S=' + S.toFixed(3) + '  ' + s.n + ' 档  bp='
-          + s.bp.toFixed(3) + '%  ' + d + (ok ? '' : '  （盘中，不落盘）'));
+          + s.bp.toFixed(3) + '%  pcr=' + (pcr == null ? '-' : pcr.toFixed(2))
+          + '  ' + d + (ok ? '' : '  （盘中，不落盘）'));
       } catch (e) {
         console.log('  ' + ul + ' 失败：' + e.message);
       }
@@ -420,15 +462,23 @@ async function main() {
   for (const [d, m] of Object.entries(days)) {
     merged[d] = merged[d] || {};
     for (const [code, rec] of Object.entries(m)) {
-      /* 已有的不动——同一天同一只跑第二遍，第一遍更接近「刚收盘」那一刻 */
-      if (!merged[d][code]) merged[d][code] = rec;
+      if (!merged[d][code]) { merged[d][code] = rec; continue; }
+      /* 已有的不动——同一天同一只跑第二遍，第一遍更接近「刚收盘」那一刻。
+         只补一个例外：pcr/volC/volP 是 2026-12-24 才加的字段，当天若已被旧脚本
+         写过（16:35 批次），晚上新脚本再跑一遍时把这一格补上，旧值仍不动。 */
+      const old = merged[d][code];
+      if (old.pcr == null && rec.pcr != null) {
+        old.volC = rec.volC; old.volP = rec.volP; old.pcr = rec.pcr;
+      }
     }
   }
   const out = {
     v: 1,
     gen: new Date().toISOString(),
     note: '每交易日收盘后从交易所行情落盘，只加不改。沪市走上交所 yunhq，深市走深交所合约清单 + 新浪快照。'
-      + '口径同 etfopt_backfill：只用当月合约、ATM ≤5 档、median(K+C−P)。',
+      + '口径同 etfopt_backfill：只用当月合约、ATM ≤5 档、median(K+C−P)。'
+      + '2026-12-24 起多存当月全档成交量 volC/volP 与 pcr=volP/volC（沪市 yunhq volume、深市东财 f5），'
+      + '为将来 ETF 期权 PCR 分项攒历史（历史逐合约行情不可得，只能从当天开始存）。',
     days: merged,
   };
 
