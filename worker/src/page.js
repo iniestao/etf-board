@@ -5828,13 +5828,14 @@ function shSvg(vals, dates, cv){
   /* 累计轴必须和左轴共用一条零线：各用各的 [min,max] 独立缩放时，柱子的 0
      在 y0、折线的 0 在另一个高度，于是「累计 -415」的谷底与「累计 0」的
      起点在图上看着几乎一样高——数值明明是负的，画出来却像平的。
-     这里以 y0 为零点，正值向上铺满、负值向下铺满，两端各留 12% / 8% 余量。 */
+     这里以 y0 为零点，而且正负两侧必须用同一个「每亿元多少像素」：
+     之前两侧各自铺满半格，正侧只有 +5.5 亿也会被拉到满格——沪深300 累计
+     最大 +5.5、最小 -10080，那 +5.5 在图上顶出一根看着像 +600 亿的尖刺。
+     取两侧里更紧的那个比例，小的一侧如实显小；两端各留 12% / 8% 余量。 */
   var cup = cmx > 0 ? cmx * 1.12 : 1;
   var cdn = cmn < 0 ? (-cmn) * 1.08 : 1;
-  var cyOf = function(v){
-    return v >= 0 ? y0 - (v / cup) * (y0 - mt)
-                  : y0 + ((-v) / cdn) * ((H - mb) - y0);
-  };
+  var csc = Math.min((y0 - mt) / cup, ((H - mb) - y0) / cdn);
+  var cyOf = function(v){ return y0 - v * csc; };
 
   var g = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '" xmlns="http://www.w3.org/2000/svg">';
   g += '<line x1="' + ml + '" y1="' + y0.toFixed(1) + '" x2="' + (W - mr) + '" y2="' + y0.toFixed(1)
@@ -5915,7 +5916,7 @@ function shSvg(vals, dates, cv){
   g += '</svg>';
 
   SH_GEO = { vals: vals, dates: dates, n: n, ml: ml, mr: mr, W: W, H: H, mt: mt, mb: mb,
-    lo: lo, hi: hi, bw0: bw0, cum: cum, cup: cup, cdn: cdn };
+    lo: lo, hi: hi, bw0: bw0, cum: cum, csc: csc };
   var legend = '<div class="shleg">'
     + '<span><i class="sw cb"></i>柱：当日净申购（左轴，亿）</span>'
     + '<span><i class="sw ln"></i>折线：自窗口首日累计净申购（右轴，亿）</span>'
@@ -5964,9 +5965,7 @@ function shHoverAt(e){
   if (dot){
     if (cvv == null) dot.style.display = 'none';
     else {
-      var cy = cvv >= 0
-        ? y0 - (cvv / geo.cup) * (y0 - geo.mt)
-        : y0 + ((-cvv) / geo.cdn) * ((geo.H - geo.mb) - y0);
+      var cy = y0 - cvv * geo.csc;
       dot.setAttribute('cx', px.toFixed(1)); dot.setAttribute('cy', cy.toFixed(1));
       dot.style.display = '';
     }
