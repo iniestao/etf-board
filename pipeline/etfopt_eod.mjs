@@ -52,13 +52,22 @@ const NAME = {
   159901: '深证100', 159915: '创业板', 159919: '深证300', 159922: '中证500',
 };
 
-/* ---- ETF 期权 PCR 的入分口径（2026-12-24 定） ----
+/* 标的指数：同一指数的多个期权品种只留成交量最大的那一个
+   （588000/588080 都跟科创50，510300/159919 都跟沪深300，510500/159922 都跟中证500）。 */
+const UNDERLYING = {
+  510050: '上证50', 510300: '沪深300', 510500: '中证500', 588000: '科创50', 588080: '科创50',
+  159901: '深证100', 159915: '创业板', 159919: '沪深300', 159922: '中证500',
+};
+
+/* ---- ETF 期权 PCR 的入分口径（2026-12-24 定，12-25 补同指数去重） ----
  * 9 只的成交量与 pcr 每天都存，但将来做恐贪的「期权 PCR」分项时**只取流动性好的**：
- * 近 20 个交易日「当月全档认购+认沽成交量」日均排名前 6 的品种参与计算，其余只存不计分。
- * 理由是流动性差的品种量只有几万张（深证100EC 认沽一天 4 千多张，pcr 0.16 这种数
- * 没有参考价值），既容易被单笔大单带偏，也和股指期权 IO/MO/HO 的口径不一个量级。
+ *   1) 同一标的指数的多个品种先去重，只留近 20 日「当月全档认购+认沽成交量」日均最大的
+ *      （科创50 留 588000 弃 588080；沪深300 留 510300 弃 159919；中证500 留 510500 弃 159922）；
+ *   2) 去重后按 20 日均量排序，取前 PCR_LIQ_TOP 只入分，其余只存不计分。
+ * 理由是流动性差的品种量只有几万张（深证100 认沽一天 4 千多张，pcr 0.16 这种数
+ * 没有参考价值），同指数的两个品种更不能重复计权。
  * 具体名单等历史攒够（60 天起做分位、250 天满样本入分）时按本函数算，不写死。 */
-const PCR_LIQ_TOP = 6;
+const PCR_LIQ_TOP = 5;
 function pcrLiqRank(days, asof) {
   const ds = Object.keys(days).filter((d) => d <= asof).sort().slice(-20);
   const acc = new Map();
@@ -70,9 +79,17 @@ function pcrLiqRank(days, asof) {
       a.sum += v; a.n++; a.last = d === asof ? v : a.last; acc.set(code, a);
     }
   }
-  return [...acc.entries()].map(([code, a]) => ({
-    code, name: NAME[code] || code, avg: a.sum / a.n, today: a.last, days: a.n,
+  const all = [...acc.entries()].map(([code, a]) => ({
+    code, name: NAME[code] || code, und: UNDERLYING[code] || code,
+    avg: a.sum / a.n, today: a.last, days: a.n,
   })).sort((x, y) => y.avg - x.avg);
+  /* 同指数只留量最大的：all 已按均量降序，第一个见到该指数的就是本组最佳 */
+  const seen = new Set(), keep = [], dup = [];
+  for (const x of all) {
+    if (seen.has(x.und)) { dup.push({ ...x, by: keep.find((k) => k.und === x.und) }); continue; }
+    seen.add(x.und); keep.push(x);
+  }
+  return { keep, dup };
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -506,7 +523,7 @@ async function main() {
       + '口径同 etfopt_backfill：只用当月合约、ATM ≤5 档、median(K+C−P)。'
       + '2026-12-24 起多存当月全档成交量 volC/volP 与 pcr=volP/volC（沪市 yunhq volume、深市东财 f5），'
       + '为将来 ETF 期权 PCR 分项攒历史（历史逐合约行情不可得，只能从当天开始存）。'
-      + '9 只全存；将来入恐贪 PCR 分项只用流动性前 6（近 20 日成交量日均排序），其余只存不计分。',
+      + '9 只全存；将来入恐贪 PCR 分项：同指数先去重（只留量最大的），再取 20 日均量前 5，其余只存不计分。',
     days: merged,
   };
 
@@ -518,13 +535,18 @@ async function main() {
   }
 
 
-  const rk = pcrLiqRank(merged, TODAY).filter((x) => x.today);
+  const { keep, dup } = pcrLiqRank(merged, TODAY);
+  const rk = keep.filter((x) => x.today);
   if (rk.length) {
-    console.log('  PCR 流动性（20 日均量，前 ' + PCR_LIQ_TOP + ' 将来入分）：'
+    console.log('  PCR 流动性（同指数去重后 20 日均量，前 ' + PCR_LIQ_TOP + ' 将来入分）：'
       + rk.slice(0, PCR_LIQ_TOP).map((x) => x.name + ' ' + Math.round(x.avg)).join(' · '));
-    const out6 = rk.slice(PCR_LIQ_TOP);
-    if (out6.length) {
-      console.log('  只存不计分：' + out6.map((x) => x.name + ' ' + Math.round(x.avg)).join(' · '));
+    const out = rk.slice(PCR_LIQ_TOP);
+    if (out.length) {
+      console.log('  只存不计分（流动性不足）：' + out.map((x) => x.name + ' ' + Math.round(x.avg)).join(' · '));
+    }
+    if (dup.length) {
+      console.log('  同指数只留量最大的，弃：'
+        + dup.map((x) => x.name + '（同指数 ' + x.by.name + ' ' + Math.round(x.by.avg) + ' 更大）').join(' · '));
     }
   }
 
