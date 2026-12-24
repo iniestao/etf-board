@@ -47,6 +47,11 @@ jobs:
             -o dist/manifest.json
           python3 -c "import json;m=json.load(open('dist/manifest.json'));print('manifest', m['last_trade_date'], m['items'].__len__(), '只')"
 
+      # 先把最近 14 天深市空洞/残表补一遍（用「基金规模」报表，可回查历史）
+      - name: 回补深市份额
+        continue-on-error: true
+        run: python3 tools/szse_hist_backfill.py --days 14
+
       # --fix-last：把轴末日（多半是 T-1）用深交所最终值覆盖
       # --fetch   ：把 T 日补上，此刻深交所给的已经是 T 日的最终值
       - name: 修正与追加

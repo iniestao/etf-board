@@ -37,9 +37,9 @@ const argv = process.argv.slice(2);
 const arg = (k, dv) => { const i = argv.indexOf('--' + k); return i >= 0 && argv[i + 1] ? argv[i + 1] : dv; };
 const flag = (k) => argv.includes('--' + k);
 
-// 2026-12-24 轴长 250 → 750（约 3 年）→ 全部可用历史：沪市份额已回补到 2015，
-// 弹窗要能看见 2015 股灾救市、2024 年初汇金扩容买入这几波。深市只有 2025-10 起，
-// 早段是 null（不插值），所以全轴 2910 天里深市前 2160 格是空的。
+// 2026-12-24 轴长 250 → 750（约 3 年）→ 全部可用历史：沪市份额回补到 2015，
+// 弹窗要能看见 2015 股灾救市、2024 年初汇金扩容买入这几波。深市 2026-12-24 起
+// 也回补到了 2016-12-26（深交所「基金规模」报表 scsj_fund_jjgm，早段是 null 不插值）。
 const AX_ARG = arg('ax', 'all');
 const AX = AX_ARG === 'all' ? 0 : parseInt(AX_ARG, 10);   // 0 = 不截断
 const OUT = path.join(ROOT, 'dist/shares');
@@ -467,8 +467,16 @@ async function repairHoles() {
     for (const i of holes) {
       const day = m.d[i];
       let g = null;
-      if (m.mkt === 'SZ') g = await fetchSZSE(day);
-      else { const r = await fetchSH(day); if (r.st === 'ok') g = r.data; }
+      if (m.mkt === 'SZ') {
+        /* 1945 只返回最新一张表，历史日回查不到（txtDate 被忽略）。深市历史缺口
+           走深交所「基金规模」报表：工作流在 gen_shares 之前跑
+           python3 tools/szse_hist_backfill.py --days 14；这里不再白试 1945。 */
+        if (day !== m.d[m.d.length - 1]) {
+          log(`    · ${day} 深市历史缺口 → 跑 tools/szse_hist_backfill.py 回补`);
+          continue;
+        }
+        g = await fetchSZSE(day);
+      } else { const r = await fetchSH(day); if (r.st === 'ok') g = r.data; }
       if (!g) { log(`    · ${day} 仍拿不到（未发布或接口不可用）`); continue; }
       let n = 0;
       for (const [code, v] of Object.entries(g)) {
@@ -500,7 +508,7 @@ async function alignTails() {
   const all = await loadShares();
   if (all.length < 2) return;
   /* 按「末尾交易日」对齐，不是按长度：2026-12-24 沪市份额回补到 2015 之后，
-     两市轴不再同起点（沪 2910 天 / 深 296 天），拿长度当尺子会把沪市
+     两市轴不再同起点（沪 2910 天 / 深 2427 天），拿长度当尺子会把沪市
      2015-2025 整段当「多出来的尾巴」裁掉。 */
   const minLast = all.map((m) => m.d[m.d.length - 1]).sort()[0];
   let n = 0;
@@ -755,6 +763,26 @@ async function main() {
   };
   await fs.writeFile(path.join(OUT, 'last.json'), JSON.stringify(last));
   await fs.writeFile(path.join(OUT, 'ix.json'), JSON.stringify({ ok: 1, d: dates[t], ax, ix: ixOut }));
+
+  /* 覆盖率快照（最近 40 天，两市分开数「有值只数」）：给 tools/check_fresh.mjs
+     抓空洞用。last.json 只能说明「轴到哪天」，看不出某天只写进 580/786 只——
+     2026-12-18/21/22 就是这么静默缺了几天，体检天天报 OK。 */
+  const win = ax.slice(-40);
+  const covDay = {};
+  for (const f of files) {
+    const im = new Map(f.d.map((d, i) => [d, i]));
+    covDay[f.mkt] = win.map((d) => {
+      const i = im.get(d);
+      if (i === undefined) return 0;
+      let n = 0;
+      for (const arr of Object.values(f.c)) if (arr[i] != null) n++;
+      return n;
+    });
+  }
+  await fs.writeFile(path.join(OUT, 'cover.json'), JSON.stringify({
+    ok: 1, d: dates[t],
+    days: win.map((d, k) => ({ d, sh: covDay.SH?.[k] ?? 0, sz: covDay.SZ?.[k] ?? 0 })),
+  }));
 
   log(`  写出 ${wrote} 个单只 + last.json + ix.json → ${path.relative(ROOT, OUT)}`);
 

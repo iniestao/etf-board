@@ -488,6 +488,14 @@ jobs:
         continue-on-error: true
         run: python3 tools/sse_hist.py --days 4
 
+      # 深市 1945 只返回最新一张表，历史日查不到；「基金规模」报表
+      # （scsj_fund_jjgm）支持 txtStart/txtEnd，能回查 2016-12-26 以来任意区间。
+      # 每轮先把最近 14 天里的空洞/残表补一遍（2026-12-18/21/22 就是缺了好几天
+      # 才被发现）；全量回补用 --start 2016-12-26 手动跑一次即可。
+      - name: 回补深市份额
+        continue-on-error: true
+        run: python3 tools/szse_hist_backfill.py --days 14
+
       - name: 生成份额日档
         continue-on-error: true
         run: |

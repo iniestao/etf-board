@@ -144,6 +144,11 @@ const ITEMS = [
   // 份额：上交所 ETF 份额报表常在 18:00 后才发布，深市 T+1 早间才给准数。
   // 硬要求它会天天误报，而「天天红」等于没有红。
   { key: 'shares',   name: '份额日档',      file: 'shares/last.json', level: 'soft', pick: (o) => o.d },
+  /* 份额逐日覆盖率（gen_shares 写的最近 40 天两市有值只数）。只看 last.json 的
+     日期，只能知道「轴到哪天」——2026-12-18/21/22 深市分别只有 580/0/580 只
+     （应为 784/783/783），日期照常前进，体检天天报 OK。这里按「比前后 5 天
+     最大值少 10% 以上」判空洞，抓到就记进 issues（体检变红）。 */
+  { key: 'sharecov', name: '份额覆盖',     file: 'shares/cover.json', level: 'soft', pick: (o) => o.d },
   // 同刻基准只回溯东财涨停池 14 个交易日，缺一天不影响任何正确性，只是盘中
   // 「此刻历史」少一条参照线。
   { key: 'sentibase', name: '同刻基准',     file: 'senti_base.json', level: 'soft', pick: (o) => {
@@ -188,6 +193,7 @@ export async function collect({ dir = null, ref = null, nowUtc = new Date() } = 
   }
 
   const rows = [];
+  const shareHoles = [];
   /* 10 次回源，串行最坏要等 4 分钟（每次都有 3 次重试）。并发 3 够快，也不至于
      让 raw.githubusercontent 觉得在扫站。 */
   const queue = ITEMS.slice();
@@ -217,6 +223,22 @@ export async function collect({ dir = null, ref = null, nowUtc = new Date() } = 
           } catch (e) {
             extra = { base: baseYmd };
           }
+        }
+        if (it.key === 'sharecov') {
+          const days = o.days || [];
+          const hs = [];
+          for (const mkt of ['sh', 'sz']) {
+            for (let i = 0; i < days.length; i++) {
+              const n = days[i][mkt] || 0;
+              let mx = 0;
+              for (let j = Math.max(0, i - 5); j <= Math.min(days.length - 1, i + 5); j++) {
+                if (j !== i) mx = Math.max(mx, days[j][mkt] || 0);
+              }
+              if (mx >= 100 && n < mx * 0.9) hs.push(`${mkt.toUpperCase()} ${days[i].d} 只有 ${n}/${mx} 只`);
+            }
+          }
+          extra = { holes: hs };
+          shareHoles.push(...hs);
         }
         if (it.key === 'etfopt') {
           /* 只看日期轴末端会漏东西：11-19 那轮日期轴到了 19 号，9 只里却有 3 只
@@ -251,6 +273,7 @@ export async function collect({ dir = null, ref = null, nowUtc = new Date() } = 
   } catch (e) {
     issues.push('日期轴交叉校验取不到文件：' + e.message);
   }
+  if (shareHoles.length) issues.push(`份额覆盖有空洞：${shareHoles.join('；')}`);
 
   const hardBad = rows.filter((r) => r.level === 'hard' && (!r.last || (refDay && r.last < refDay)));
   const softBad = rows.filter((r) => r.level === 'soft' && (!r.last || (refDay && r.last < refDay)));
@@ -270,7 +293,8 @@ function fmt(rows, refDay) {
     const ex = r.extra
       ? '  ' + (r.key === 'mkt' ? `涨${r.extra.up}/跌${r.extra.down}`
         : r.key === 'senti' ? `涨停${r.extra.zt}/曾触${r.extra.touch}`
-          : r.key === 'etfopt' ? `${r.extra.n}天`
+          : r.key === 'sharecov' ? (r.extra.holes.length ? `空洞 ${r.extra.holes.length} 天` : '逐日覆盖正常')
+            : r.key === 'etfopt' ? `${r.extra.n}天`
             + (r.extra.miss && r.extra.miss.length
               ? `，缺 ${r.extra.miss.length} 只（${r.extra.miss.join(' ')}）` : '') : '')
       : '';

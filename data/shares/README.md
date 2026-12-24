@@ -4,21 +4,23 @@ ETF 的**每日份额**。份额增加 = 净申购（资金进来），份额减
 
 ```
 data/shares/
-  sz_hist.json   785 只 · 296 个交易日 · 2.1 MB    深市（用户导出 Excel，一次性；之后每日采集）
-  sh_hist.json  1030 只 · 2910 个交易日 · 18.9 MB  沪市（上交所报表，可回补到 2015）
+  sz_hist.json   833 只 · 2427 个交易日 · 13 MB     深市（深交所「基金规模」报表，可回补到 2016-12-26）
+  sh_hist.json  1030 只 · 2910 个交易日 · 18.9 MB   沪市（上交所报表，可回补到 2015）
 ```
 
-**日期轴不再等长（2026-12-24 起）**：沪市用 `tools/sse_hist_backfill.py` 从 2015-01-05
-起逐日回补了 2614 个交易日，深市仍是 2025-10-09 起（深交所 1945 报表的 `txtDate`
-只认最近一两天，更早一律返回最新一张表——日频历史补不了，只能靠用户导出的 Excel
-+ 上线后每天采集）。所以：
+**日期轴不再等长（2026-12-24 起）**：沪市用 `tools/sse_hist_backfill.py` 回补到 2015-01-05
+（2910 天）；深市用 `tools/szse_hist_backfill.py` 回补到 2016-12-26（2427 天）。
+深市当时用的是深交所**「基金规模」报表**（`scsj_fund_jjgm`，`txtStart/txtEnd` 可查任意
+历史区间）——不是抓当日用的 1945 报表（那张没有日期条件，`txtDate` 被忽略，永远只给
+最新一张表）。所以：
 
-- 沪市轴 `2015-01-05 ~ 今`（2910 天），深市轴 `2025-10-09 ~ 今`（296 天）；
-- `gen_shares.mjs` 按日期并集对齐，深市 2015~2025 段是 `null`（不插值）；
-- 早期「同指数合计」只含沪市成员（如沪深300 的 159919 从 2025-10 才有值）；
-- `alignTails()` 按**末尾交易日**对齐，不能按长度（否则会把沪市 2015-2025 当尾巴裁掉）。
+- `gen_shares.mjs` 按日期并集对齐：沪市 `2015-01-05 ~ 今`，深市 `2016-12-26 ~ 今`，
+  深市更早的 484 格是 `null`（不插值）；
+- 早期「同指数合计」只含沪市成员（如沪深300 的 159919 从 2016-12 才有值）；
+- `alignTails()` 按**末尾交易日**对齐，不能按长度（否则会把沪市 2015 年当尾巴裁掉）。
 
-回补工具：`python3 tools/sse_hist_backfill.py --from 2015-01-05`（幂等，已有日期跳过）。
+回补工具（幂等，已有日期可覆盖成交易所值）：
+`python3 tools/sse_hist_backfill.py --from 2015-01-05` / `python3 tools/szse_hist_backfill.py --start 2016-12-26`。
 
 ## 格式
 
@@ -46,10 +48,10 @@ data/shares/
 
 | | 深市 | 沪市 |
 |---|---|---|
-| 来源 | 用户从行情终端导出的「基金子份额份数」表（`unit_total`） | 上交所 ETF 规模报表 `COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L` |
-| 接口 | — | `query.sse.com.cn/commonQuery.do?sqlId=...&STAT_DATE=`（需 `Referer: http://www.sse.com.cn/`） |
+| 来源 | 深交所「基金规模」报表 `scsj_fund_jjgm`（`jjlb=ETF`）；最初是用户导出的 `unit_total` 表，后被全量回补覆盖 | 上交所 ETF 规模报表 `COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L` |
+| 接口 | `fund.szse.cn/api/report/ShowReport?SHOWTYPE=xlsx&CATALOGID=scsj_fund_jjgm&TABKEY=tab1&jjlb=ETF&txtStart=&txtEnd=`（季度窗口最稳，返回 xlsx） | `query.sse.com.cn/commonQuery.do?sqlId=...&STAT_DATE=`（需 `Referer: http://www.sse.com.cn/`） |
 | 原始单位 | 份 | 万份（`TOT_VOL`，脚本 ÷1e4 换算） |
-| 可回溯 | 只有这一份，**不会再导第二次** | 2023 年起任意交易日，可重抓 |
+| 可回溯 | 2016-12-26 起任意交易日（此前无数据） | 2015-01-05 起任意交易日（更早只有 2012~2014 零星 29~61 只） |
 
 两份都按**收盘口径**：T 日的份额是 T 日盘后定稿值，不是盘中快照。
 
@@ -80,10 +82,11 @@ dist/shares/
   last.json        132 KB   {d, ax, c:{份额亿份}, f:{当日净流入亿元}, ix:{指数名}}
   <code>.json      16~20 KB {c, n, s, v:[每日净流入], cv:{下标:折算乘子}}
   ix.json          3.5 MB   {d, ax, ix:{指数名:{v:[每日汇总], n:成员数}}}
+  cover.json       4 KB     最近 40 天两市逐日有值只数（check_fresh 抓空洞用）
 ```
 
-日期轴 `ax` = 全部可用历史（2026-12-24 起 2910 天，2015-01-05 起）：沪市回补到了 2015，
-深市只有 2025-10-09 起，早段是 `null`（不插值）。此前轴长是 250 → 750 天，均为滚动窗口。
+日期轴 `ax` = 全部可用历史（2026-12-24 起 2910 天，2015-01-05 起）：沪市 2015 起、
+深市 2016-12-26 起，深市更早段是 `null`（不插值）。此前轴长是 250 → 750 天，均为滚动窗口。
 
 ```bash
 node pipeline/gen_shares.mjs            # 用现有份额算
@@ -144,13 +147,18 @@ node pipeline/gen_shares.mjs --dry      # 只打印统计
 # 每日抓取的源与退路（都写死在 gen_shares.mjs 里）：
 #   深市  东财 f38  →  失败则深交所 1945 报表的 dqgm（78 页 / 772 只，约 45 秒）
 #   沪市  上交所 STAT_DATE  →  失败则东财 f38
-# 深市之所以要有第二源：它断一天就再也补不回来。沪市不一样，随时能用
-# sse_hist.py 按 STAT_DATE 回查历史。
+# 深市断档由 szse_hist_backfill.py 按日回补（用「基金规模」报表，2016-12-26 起）；
+# 沪市由 sse_hist.py 按 STAT_DATE 回补。两者都幂等。
 
 # 沪市：随时可以重抓，幂等（已有的日期会覆盖成交易所值）
 python3 tools/sse_hist.py --date 2026-11-11        # 只补一天
 python3 tools/sse_hist.py --days 60                # 补最近 60 个交易日
 python3 tools/sse_hist.py --start 2026-01-01       # 从某天起
+
+# 深市：随时可以重抓，幂等（已有日期会覆盖成交易所值）
+python3 tools/szse_hist_backfill.py --days 14        # 补最近 14 天里的空洞/残表（CI 每轮跑）
+python3 tools/szse_hist_backfill.py --start 2016-12-26   # 全量回补
+python3 tools/szse_hist_backfill.py --check          # 只看逐日覆盖，不抓
 
 # 深市：如果又拿到一份新导出的 Excel（比如换了区间）
 python3 tools/xlsx2shares.py 新导出.xlsx -o data/shares/sz_hist.json --stats
