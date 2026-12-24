@@ -6128,7 +6128,7 @@ function gatePage(next, err) {
 <meta name="robots" content="noindex,nofollow,noarchive">
 <meta name="color-scheme" content="dark">
 <title>需要口令</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2214%22%20fill%3D%22%2315181d%22%2F%3E%3Crect%20x%3D%2210%22%20y%3D%2238%22%20width%3D%2212%22%20height%3D%2216%22%20rx%3D%223%22%20fill%3D%22%232ebd6b%22%2F%3E%3Crect%20x%3D%2226%22%20y%3D%2226%22%20width%3D%2212%22%20height%3D%2228%22%20rx%3D%223%22%20fill%3D%22%2394a3b8%22%2F%3E%3Crect%20x%3D%2242%22%20y%3D%2212%22%20width%3D%2212%22%20height%3D%2242%22%20rx%3D%223%22%20fill%3D%22%23ef4444%22%2F%3E%3C%2Fsvg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20x%3D%2210%22%20y%3D%2238%22%20width%3D%2212%22%20height%3D%2216%22%20rx%3D%223%22%20fill%3D%22%23ef4444%22%2F%3E%3Crect%20x%3D%2226%22%20y%3D%2226%22%20width%3D%2212%22%20height%3D%2228%22%20rx%3D%223%22%20fill%3D%22%23ef4444%22%2F%3E%3Crect%20x%3D%2242%22%20y%3D%2212%22%20width%3D%2212%22%20height%3D%2242%22%20rx%3D%223%22%20fill%3D%22%23ef4444%22%2F%3E%3C%2Fsvg%3E">
 <style>
 :root{--bg:#0f1115;--bg2:#161a21;--line:#262c37;--txt:#e6e9ef;--txt2:#9aa4b2;--txt3:#5f6b7d;--acc:#3b82f6}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -6182,9 +6182,8 @@ code{background:#0f1115;border:1px solid #262c37;border-radius:5px;padding:2px 6
 </div></body></html>`;
 
 const FAVICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
-  + '<rect width="64" height="64" rx="14" fill="#15181d"/>'
-  + '<rect x="10" y="38" width="12" height="16" rx="3" fill="#2ebd6b"/>'
-  + '<rect x="26" y="26" width="12" height="28" rx="3" fill="#94a3b8"/>'
+  + '<rect x="10" y="38" width="12" height="16" rx="3" fill="#ef4444"/>'
+  + '<rect x="26" y="26" width="12" height="28" rx="3" fill="#ef4444"/>'
   + '<rect x="42" y="12" width="12" height="42" rx="3" fill="#ef4444"/>'
   + '</svg>';
 
@@ -6200,7 +6199,7 @@ async function gateCheck(request, env, url) {
   // 静态噪音直接吞掉，不必过门禁
   if (p === '/favicon.ico' || p === '/favicon.svg') {
     /* 页面里已用 data URI 内联同一张图，这里是给直接请求 /favicon.ico 的
-       客户端兜底。三条柱：绿 / 灰 / 红，从左到右走高——和页面红涨绿跌一致。 */
+       客户端兜底。三根红柱背景透明，从左到右走高。 */
     return new Response(FAVICON_SVG, {
       headers: {
         'Content-Type': 'image/svg+xml; charset=utf-8',
