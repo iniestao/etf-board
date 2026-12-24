@@ -6128,7 +6128,7 @@ function gatePage(next, err) {
 <meta name="robots" content="noindex,nofollow,noarchive">
 <meta name="color-scheme" content="dark">
 <title>需要口令</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22g%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%220%22%20y2%3D%221%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%23ff8a7a%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%23c62f34%22%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Crect%20x%3D%2210%22%20y%3D%2238%22%20width%3D%2212%22%20height%3D%2216%22%20rx%3D%223%22%20fill%3D%22url%28%23g%29%22%2F%3E%3Crect%20x%3D%2226%22%20y%3D%2226%22%20width%3D%2212%22%20height%3D%2228%22%20rx%3D%223%22%20fill%3D%22url%28%23g%29%22%2F%3E%3Crect%20x%3D%2242%22%20y%3D%2212%22%20width%3D%2212%22%20height%3D%2242%22%20rx%3D%223%22%20fill%3D%22url%28%23g%29%22%2F%3E%3C%2Fsvg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22g%22%20gradientUnits%3D%22userSpaceOnUse%22%20x1%3D%2210%22%20y1%3D%220%22%20x2%3D%2254%22%20y2%3D%220%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%23ff8a7a%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%23c62f34%22%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Crect%20x%3D%2210%22%20y%3D%2238%22%20width%3D%2212%22%20height%3D%2216%22%20rx%3D%223%22%20fill%3D%22url%28%23g%29%22%2F%3E%3Crect%20x%3D%2226%22%20y%3D%2226%22%20width%3D%2212%22%20height%3D%2228%22%20rx%3D%223%22%20fill%3D%22url%28%23g%29%22%2F%3E%3Crect%20x%3D%2242%22%20y%3D%2212%22%20width%3D%2212%22%20height%3D%2242%22%20rx%3D%223%22%20fill%3D%22url%28%23g%29%22%2F%3E%3C%2Fsvg%3E">
 <style>
 :root{--bg:#0f1115;--bg2:#161a21;--line:#262c37;--txt:#e6e9ef;--txt2:#9aa4b2;--txt3:#5f6b7d;--acc:#3b82f6}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -6182,7 +6182,7 @@ code{background:#0f1115;border:1px solid #262c37;border-radius:5px;padding:2px 6
 </div></body></html>`;
 
 const FAVICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
-  + '<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">'
+  + '<defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="10" y1="0" x2="54" y2="0">'
   + '<stop offset="0" stop-color="#ff8a7a"/><stop offset="1" stop-color="#c62f34"/>'
   + '</linearGradient></defs>'
   + '<rect x="10" y="38" width="12" height="16" rx="3" fill="url(#g)"/>'
@@ -6202,7 +6202,7 @@ async function gateCheck(request, env, url) {
   // 静态噪音直接吞掉，不必过门禁
   if (p === '/favicon.ico' || p === '/favicon.svg') {
     /* 页面里已用 data URI 内联同一张图，这里是给直接请求 /favicon.ico 的
-       客户端兜底。三根红柱（上亮下深渐变）背景透明，从左到右走高。 */
+       客户端兜底。三根红柱背景透明，从左到右走高；横向渐变（左浅右深，userSpaceOnUse 跨三柱）。 */
     return new Response(FAVICON_SVG, {
       headers: {
         'Content-Type': 'image/svg+xml; charset=utf-8',
