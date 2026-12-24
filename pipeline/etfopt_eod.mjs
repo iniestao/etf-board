@@ -47,6 +47,33 @@ const SSE = [
   ['588080', '科创板50'],
 ];
 const SZ = ['159901', '159915', '159919', '159922'];
+const NAME = {
+  510050: '50ETF', 510300: '300ETF', 510500: '500ETF', 588000: '科创50', 588080: '科创板50',
+  159901: '深证100', 159915: '创业板', 159919: '深证300', 159922: '中证500',
+};
+
+/* ---- ETF 期权 PCR 的入分口径（2026-12-24 定） ----
+ * 9 只的成交量与 pcr 每天都存，但将来做恐贪的「期权 PCR」分项时**只取流动性好的**：
+ * 近 20 个交易日「当月全档认购+认沽成交量」日均排名前 6 的品种参与计算，其余只存不计分。
+ * 理由是流动性差的品种量只有几万张（深证100EC 认沽一天 4 千多张，pcr 0.16 这种数
+ * 没有参考价值），既容易被单笔大单带偏，也和股指期权 IO/MO/HO 的口径不一个量级。
+ * 具体名单等历史攒够（60 天起做分位、250 天满样本入分）时按本函数算，不写死。 */
+const PCR_LIQ_TOP = 6;
+function pcrLiqRank(days, asof) {
+  const ds = Object.keys(days).filter((d) => d <= asof).sort().slice(-20);
+  const acc = new Map();
+  for (const d of ds) {
+    for (const [code, r] of Object.entries(days[d] || {})) {
+      const v = (r.volC || 0) + (r.volP || 0);
+      if (!v) continue;
+      const a = acc.get(code) || { sum: 0, n: 0, last: 0 };
+      a.sum += v; a.n++; a.last = d === asof ? v : a.last; acc.set(code, a);
+    }
+  }
+  return [...acc.entries()].map(([code, a]) => ({
+    code, name: NAME[code] || code, avg: a.sum / a.n, today: a.last, days: a.n,
+  })).sort((x, y) => y.avg - x.avg);
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const bjNow = () => new Date(Date.now() + 8 * 3600e3);
@@ -478,7 +505,8 @@ async function main() {
     note: '每交易日收盘后从交易所行情落盘，只加不改。沪市走上交所 yunhq，深市走深交所合约清单 + 新浪快照。'
       + '口径同 etfopt_backfill：只用当月合约、ATM ≤5 档、median(K+C−P)。'
       + '2026-12-24 起多存当月全档成交量 volC/volP 与 pcr=volP/volC（沪市 yunhq volume、深市东财 f5），'
-      + '为将来 ETF 期权 PCR 分项攒历史（历史逐合约行情不可得，只能从当天开始存）。',
+      + '为将来 ETF 期权 PCR 分项攒历史（历史逐合约行情不可得，只能从当天开始存）。'
+      + '9 只全存；将来入恐贪 PCR 分项只用流动性前 6（近 20 日成交量日均排序），其余只存不计分。',
     days: merged,
   };
 
@@ -487,6 +515,17 @@ async function main() {
   for (const d of dn.slice(-3)) {
     console.log('  ' + d + '  ' + Object.keys(merged[d]).length + ' 只  '
       + Object.entries(merged[d]).map(([c, v]) => c + ':' + v.bp).join(' '));
+  }
+
+
+  const rk = pcrLiqRank(merged, TODAY).filter((x) => x.today);
+  if (rk.length) {
+    console.log('  PCR 流动性（20 日均量，前 ' + PCR_LIQ_TOP + ' 将来入分）：'
+      + rk.slice(0, PCR_LIQ_TOP).map((x) => x.name + ' ' + Math.round(x.avg)).join(' · '));
+    const out6 = rk.slice(PCR_LIQ_TOP);
+    if (out6.length) {
+      console.log('  只存不计分：' + out6.map((x) => x.name + ' ' + Math.round(x.avg)).join(' · '));
+    }
   }
 
   if (!Object.keys(days).length) {
