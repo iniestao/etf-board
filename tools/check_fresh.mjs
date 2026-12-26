@@ -194,6 +194,7 @@ export async function collect({ dir = null, ref = null, nowUtc = new Date() } = 
 
   const rows = [];
   const shareHoles = [];
+  const etfVolBad = [];
   /* 10 次回源，串行最坏要等 4 分钟（每次都有 3 次重试）。并发 3 够快，也不至于
      让 raw.githubusercontent 觉得在扫站。 */
   const queue = ITEMS.slice();
@@ -249,6 +250,19 @@ export async function collect({ dir = null, ref = null, nowUtc = new Date() } = 
             .filter(([, v]) => (v.nb || [])[i] == null).map(([c]) => c);
           extra = { n: (o.d || []).length, miss };
         }
+        if (it.key === 'etfopteo') {
+          /* 成交量防呆（2026-12-26）：当月认购/认沽成交量任一边为 0，只可能是取数
+             失败（东财 f5 盘前/异常时给 0），不能当有效值。这里盯末日这 9 只：
+             有 0 或少 pcr 都算异常，直接让体检变红，别让坏值悄悄进历史。 */
+          const dd = Object.keys(o.days || {}).sort().at(-1);
+          const m = (o.days || {})[dd] || {};
+          const bad = Object.entries(m).filter(([, r]) => {
+            if (r.volC === 0 || r.volP === 0) return true;
+            return ('volC' in r) && r.pcr == null;
+          }).map(([c, r]) => c + (r.volC === 0 || r.volP === 0 ? '(量为0)' : '(缺pcr)'));
+          extra = { bad };
+          if (bad.length) etfVolBad.push(`${dd} ${bad.join(' ')}`);
+        }
       } catch (e) {
         err = e.message;
       }
@@ -274,6 +288,7 @@ export async function collect({ dir = null, ref = null, nowUtc = new Date() } = 
     issues.push('日期轴交叉校验取不到文件：' + e.message);
   }
   if (shareHoles.length) issues.push(`份额覆盖有空洞：${shareHoles.join('；')}`);
+  if (etfVolBad.length) issues.push(`期权快照成交量异常（按缺失处理，需重跑）：${etfVolBad.join('；')}`);
 
   const hardBad = rows.filter((r) => r.level === 'hard' && (!r.last || (refDay && r.last < refDay)));
   const softBad = rows.filter((r) => r.level === 'soft' && (!r.last || (refDay && r.last < refDay)));
@@ -296,7 +311,9 @@ function fmt(rows, refDay) {
           : r.key === 'sharecov' ? (r.extra.holes.length ? `空洞 ${r.extra.holes.length} 天` : '逐日覆盖正常')
             : r.key === 'etfopt' ? `${r.extra.n}天`
             + (r.extra.miss && r.extra.miss.length
-              ? `，缺 ${r.extra.miss.length} 只（${r.extra.miss.join(' ')}）` : '') : '')
+              ? `，缺 ${r.extra.miss.length} 只（${r.extra.miss.join(' ')}）` : '')
+            : r.key === 'etfopteo' ? (r.extra.bad && r.extra.bad.length
+              ? `成交量异常 ${r.extra.bad.length} 只（${r.extra.bad.join(' ')}）` : '量价齐全') : '')
       : '';
     lines.push(`  ${st}${r.name.padEnd(w)}${String(r.last || '—').padEnd(12)}`
       + `${gap === null ? '' : gap > 0 ? `落后 ${gap} 天` : '最新'}${ex}`

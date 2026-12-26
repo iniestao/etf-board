@@ -342,6 +342,11 @@ async function main() {
    * 所以判据不是「现在几点」，而是「这条数据的日期是不是已经收盘了」：
    * 非收盘时段只接受日期早于今天的快照，当天的盘中价一律不收。 */
   const days = {};
+  /* 成交量防呆（2026-12-26）：ETF 期权当月认购、认沽每天都有成交，合计任一边为 0
+     只可能是取数失败（东财 f5 盘前/异常时给 0 或 '-'，+x.f5 || 0 会兜成 0）。
+     0 不是真值：不写 0、不算 pcr，三字段一律写 null，下一轮重跑时按「补缺」补上。
+     注意判的是「整月合计」，单个虚值合约零成交是正常的。 */
+  const volBad = [];
 
   const mth = frontMonth(TODAY);
   const y = +TODAY.slice(0, 4);
@@ -379,16 +384,19 @@ async function main() {
       const dteD = dteOf(d);
       const ann = dteD >= 3 ? +(s.bp * 365 / dteD).toFixed(2) : null;
       const ok = okToPut(d);
-      const pcr = (r.vOk && r.volC > 0) ? +(r.volP / r.volC).toFixed(2) : null;
+      const volOk = r.vOk && r.volC > 0 && r.volP > 0;
+      if (!volOk && ok) volBad.push(code + (r.vOk ? '（有一边为 0）' : '（未取到）'));
+      const pcr = volOk ? +(r.volP / r.volC).toFixed(2) : null;
       if (ok) {
         put(d, code, {
           S: +r.S.toFixed(4), mth, dte: dteD, n: s.n,
           bp: +s.bp.toFixed(3), ann, src: FORCE ? 'sse-intraday' : (closed ? 'sse' : 'sse-prev'),
-          volC: r.volC, volP: r.volP, pcr,
+          volC: volOk ? r.volC : null, volP: volOk ? r.volP : null, pcr,
         });
       }
       console.log('  ' + tag.padEnd(7) + ' S=' + r.S.toFixed(3) + '  ' + s.n + ' 档  bp='
         + s.bp.toFixed(3) + '%  pcr=' + (pcr == null ? '-' : pcr.toFixed(2))
+        + (volOk ? '' : (r.vOk ? '  ⚠成交量有一边为0，按缺失' : '  成交量未取到'))
         + '  ' + d + (ok ? '' : '  （盘中，不落盘）'));
     } catch (e) {
       console.log('  ' + tag + ' 失败：' + e.message);
@@ -478,17 +486,20 @@ async function main() {
         const dteD = dteOf(d);
         const ann = dteD >= 3 ? +(s.bp * 365 / dteD).toFixed(2) : null;
         const ok = okToPut(d);
-        const vv = vols.get(ul) || null;
-        const pcr = (vv && vv.C > 0) ? +(vv.P / vv.C).toFixed(2) : null;
+        const vv0 = vols.get(ul) || null;
+        const volOk = !!(vv0 && vv0.C > 0 && vv0.P > 0);
+        if (!volOk && ok) volBad.push(ul + (vv0 ? '（有一边为 0）' : '（未取到）'));
+        const pcr = volOk ? +(vv0.P / vv0.C).toFixed(2) : null;
         if (ok) {
           put(d, ul, {
             S: +S.toFixed(4), mth, dte: dteD, n: s.n,
             bp: +s.bp.toFixed(3), ann, src: (FORCE ? szSrc + '-intraday' : (closed ? szSrc : szSrc + '-prev')),
-            volC: vv ? vv.C : null, volP: vv ? vv.P : null, pcr,
+            volC: volOk ? vv0.C : null, volP: volOk ? vv0.P : null, pcr,
           });
         }
         console.log('  ' + ul + '     S=' + S.toFixed(3) + '  ' + s.n + ' 档  bp='
           + s.bp.toFixed(3) + '%  pcr=' + (pcr == null ? '-' : pcr.toFixed(2))
+          + (volOk ? '' : (vv0 ? '  ⚠成交量有一边为0，按缺失' : '  成交量未取到'))
           + '  ' + d + (ok ? '' : '  （盘中，不落盘）'));
       } catch (e) {
         console.log('  ' + ul + ' 失败：' + e.message);
@@ -511,7 +522,10 @@ async function main() {
          只补一个例外：pcr/volC/volP 是 2026-12-24 才加的字段，当天若已被旧脚本
          写过（16:35 批次），晚上新脚本再跑一遍时把这一格补上，旧值仍不动。 */
       const old = merged[d][code];
-      if (old.pcr == null && rec.pcr != null) {
+      /* 2026-12-26 起：旧格 volC/volP 任一边为 0 也视作缺格（取数失败被兜成 0 的
+         历史坏值），允许被新一轮的好值覆盖；正常旧值一律不动。 */
+      const oldBad = old.volC === 0 || old.volP === 0;
+      if ((old.pcr == null || oldBad) && rec.pcr != null) {
         old.volC = rec.volC; old.volP = rec.volP; old.pcr = rec.pcr;
       }
     }
@@ -528,6 +542,9 @@ async function main() {
   };
 
   const dn = Object.keys(merged).sort();
+  if (volBad.length) {
+    console.log('\n  ! 成交量异常（按缺失写 null，不写 0、不算 pcr，重跑可补）：' + volBad.join('、'));
+  }
   console.log('\n日期 ' + (dn[0] || '-') + ' ~ ' + (dn[dn.length - 1] || '-') + '  共 ' + dn.length + ' 天');
   for (const d of dn.slice(-3)) {
     console.log('  ' + d + '  ' + Object.keys(merged[d]).length + ' 只  '
