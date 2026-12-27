@@ -1,6 +1,6 @@
 # 因子实验室（factor_lab）
 
-ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 20 轮。
+ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 21 轮。
 **统一总览见 `/workspace/因子研究总览.html`（精简版）**；逐轮详细报告在 `../*.html`。
 2026-12-15 做过一次清理：一次性探索脚本与中间缓存已删，保留主线代码与最终结果（见文末）。
 
@@ -34,6 +34,12 @@ ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 20 轮。
   采样 top15 中 8 个 out |t_IC|≥2（`std(std(lv,60),5)` −5.06、`std(delta(la,60),5)` −4.34、`corr(ar1,r20,60)` −2.86）；
   组合：50/50 等权被稀释（净 10.7%→10.2%），**α=0.2 插值 out 净 10.69%→13.06%**（`corr(ar1,r5,60)`，t_IC 2.10→2.35，换手 8.8→9.7×），
   筛子法 out 超额 14.1%/t 2.27（基准 13.35%/1.96）→ **「相关惩罚 + 小权重插值」流水线可用**。
+- **第 21 轮（#23 东方证券《高维环境下的最优因子择时》→ 4 因子池检验）**：4 个同族因子腿（+ILLIQ20 / −AMT20 / −MAX20 / −VOL20，实际 2 簇：0.87、0.93）、
+  7 个信号（因子 3m/12m 收益、6m 波动 + 市场 3m 收益、60d 波动、diffusion、flow_breadth），4×7+4=32 个择时组合、51 个月训练 / 34 个月 OOS；
+  回归 t：in 段 4/28 |t|>2（全是 flow_breadth，2.3~3.0），**out 段 0/28**（max 1.40）；
+  三层收缩（LW + ridge λ验证 + 总敞口归一）OOS：+ILLIQ20 单因子 **12.55%/1.19**、4 因子等权 5.86%、静态 MVO 9.37%、
+  择时多空 4.77%/0.52（扣费 2.95%）、纯多 12.28%/0.98（扣费 10.86%）→ 无一打过单因子；λ=0 时换手 9.45×、扣费 4.26%；
+  → **无择时信号，框架自动退化为静态；不采纳**；可拿走的只有「timing portfolio + λ 验证」合成写法。
 - **arXiv 100 篇**：61 个可测试信号里只有 `ARX_VR20_60_W120`（方差比多尺度差）过全部门槛
   （out 净 10.24%/年，t 4.82，maxcorr 0.317）；但因 2026 贡献约一半超额，仍按候选/watch 跟踪。
 - **当前准入：admitted 0，watch 2（PE、a028）**；另加 watch 候选 `ARX_VR20_60_W120`。
@@ -72,6 +78,7 @@ ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 20 轮。
 | 18 | 华福 #4 微盘择时复现（`wp_timing/`）：MA15 趋势锚 + 底部拐点 + 顶部拐点 + 当 `+ILLIQ20` 的 gate | 至研报止点：买入持有 18.3%/0.66/−46.7%；MA15 19.4%/1.11/−17.6%；**MA15+底部 23.9%/1.31/−16.4%**；+顶部 14.3%/0.96。底部 14 次信号/胜率 92.9%（研报 16/93.75%）。顶部 10 口径全负（高位样本内触发 2.06% vs 非触发 2.18%）。gate：月频超额 −3.2%；日频 overlay 2024-26 夏普 0.88→1.90，2020-23 33.7%→16.6%，全段 30.9%→25.4%/回撤 −38.5%→−16.2% | 趋势锚+底部可用（需日频执行）；顶部否决；gate 只是风险开关 || 18 | 华福 #4 微盘择时复现（`wp_timing/`）：MA15 趋势锚 + 底部拐点 + 顶部拐点 + 当 `+ILLIQ20` 的 gate | 至研报止点：买入持有 18.3%/0.66/−46.7%；MA15 19.4%/1.11/−17.6%；**MA15+底部 23.9%/1.31/−16.4%**；+顶部 14.3%/0.96。底部 14 次信号/胜率 92.9%（研报 16/93.75%）。顶部 10 口径全负（高位样本内触发 2.06% vs 非触发 2.18%）。gate：月频超额 −3.2%；日频 overlay 2024-26 夏普 0.88→1.90，2020-23 33.7%→16.6%，全段 30.9%→25.4%/回撤 −38.5%→−16.2% | 趋势锚+底部可用（需日频执行）；顶部否决；gate 只是风险开关 |
 | 19 | #32 DFQ~TimesNet 零件：FFT 周期特征（`cycle/sprint_cycle.py`） | 18 个特征（谱/外推/残差/R²）：in 最高 |t_IC| 2.1，无过门槛；分域无差异；`amt_surp` −0.048/−0.063 但 = 简单 z（相关 0.758，z 更强 −0.080）；z 换手 21×、插进 ILLIQ20 净 12.18%→11.05% | 周期无增量，不采纳 |
 | 20 | #33 GFlowNet 低相关挖掘（`gflownet/sprint_gfn.py`）：1,962 表达式 + 相关惩罚 + TB | 无惩罚 top15 maxcorr 0.93 → 惩罚后 0.38；GFN 保真度 0.825；采样 top15 中 8 个 out |t_IC|≥2，最强 `std(std(lv,60),5)` −5.06、`std(delta(la,60),5)` −4.34；α=0.2 插值 out 净 10.69%→13.06%（`corr(ar1,r5,60)`）、筛子法 14.1%/2.27 | 流水线可用（小权重插值，非替代） |
+| 21 | #23 高维因子择时（`timing/sprint_timing.py`）：4 因子 × 7 信号 timing portfolio + 三层收缩 | 4 腿 2 簇（0.87/0.93）；28 个回归 in 4/28 \|t\|>2（flow_breadth 2.3~3.0）、**out 0/28**；OOS：+ILLIQ20 12.55%/1.19、4 因子等权 5.86%、静态 MVO 9.37%、择时多空 4.77%/0.52（扣费 2.95%）、纯多 12.28%/0.98；λ=0 换手 9.45× 净 4.26% | 无择时信号，不采纳；方法留作合成护栏 |
 
 ## 当前保留的"活着"的东西
 
@@ -94,6 +101,7 @@ ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 20 轮。
 | 第 11 轮挖掘 | `sprint_{size,pcf,mom,calendar,dividend,ml,val,vol,crowd}.py`、`sprint_ledger.csv` |
 | arXiv | `arxiv_fetch.py` `arxiv_map.py` `arxiv_map2.py` `arxiv_try.py` `arxiv_try2.py` `arxiv_diag2.py` `arxiv_vr_check.py`、`arxiv_factor_map.csv` / `arxiv_selected100.csv` / `arxiv_papers.csv` |
 | 第 18 轮 | `wp_timing/build_panel.py`（万得微盘指数 + 自建 400 成分面板 → `panel.csv`）、`wp_timing/sprint_wp.py`（三段式/底部事件/顶部 10 口径/MA 遍历）、`wp_timing/sprint_wp_gate.py`（+ILLIQ20 重建 + 月频/日频 gate）、`build_wp_report.py`；`wp_timing/wp_index.csv`、`wp_timing/panel.csv` |
+| 第 21 轮 | `timing/sprint_timing.py`（4 因子月超额 + 7 信号 + 28 回归 t + timing portfolio 三层收缩 OOS + λ 选择）、`build_timing_report.py`；输出 `out_timing_*.csv` |
 | 第 19-20 轮 | `cycle/sprint_cycle.py`（FFT 18 特征 + 分域 + 对照 + 组合）、`gflownet/sprint_gfn.py`（DSL 枚举 + reward + GFlowNet TB + 全样本验证 + 组合）、`gflownet/sprint_gfn_combo.py`（α 插值 / 筛子）、`build_cycle_gfn_report.py` |
 | 第 14-17 轮 | `sprint_fe.py` `sprint_fe_models.py` `sprint_fe_seq.py`；`sprint_fe_stk.py` `sprint_fe_stk_models.py` `sprint_fe_stk_extra.py`；`sprint_hold_stk.py` `sprint_hold_stk_extra.py`；`build_fe_report.py` `build_fe_stk_report.py` `build_hold_report.py`；`fetch_stk_meta.py`（申万行业+总市值快照 → `stock_meta.csv`）、`sprint_r17_neutral.py`（R17 中性化检验） |
 | 文献调研 | `lit_review/lit.py`（三态台账 + arXiv/S2/Crossref 检索）、`lit_review/ledger.csv`、`lit_review/rounds/<id>/`（brief + candidates） |
@@ -119,6 +127,8 @@ python3 fetch_stk_meta.py && python3 sprint_r17_neutral.py
 python3 wp_timing/build_panel.py && python3 wp_timing/sprint_wp.py && python3 wp_timing/sprint_wp_gate.py && python3 build_wp_report.py
 # 7) 第 19-20 轮（周期特征 45s；GFlowNet 357s 含枚举 240s；组合 33s）
 python3 cycle/sprint_cycle.py && python3 gflownet/sprint_gfn.py && python3 gflownet/sprint_gfn_combo.py && python3 build_cycle_gfn_report.py
+# 8) 第 21 轮（因子择时检验，13s）
+python3 timing/sprint_timing.py && python3 build_timing_report.py
 ```
 
 第 14-16 轮的大型 npz/bin 缓存（`fe_cache.npz`、`stk_fe_X.bin` 等）已删，按上面顺序重跑即可再生（14 轮 57s / 15 轮约 11 分钟 / 16 轮约 1 分钟）。
