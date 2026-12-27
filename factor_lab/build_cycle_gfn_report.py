@@ -267,7 +267,7 @@ amt_surp 的 IC 在 in −0.048（t −2.89）、out −0.063（t −3.39），�
 maxcorr 0.92~1.0，和因子池里 AMT 类完全同族；加上 <code>6·max(0, maxcorr−0.35)</code> 的惩罚后，
 top 15 换成 <code>corr(ar1,r5/r20,60)</code>（收益幅度与动量的匹配度）、<code>delta(max(la/lv,60),60)</code>、
 <code>std(delta(la,60),5)</code> 这些 maxcorr 0.15~0.5 的表达式，|t_IC| 4.0~5.4。</li>
-<li><b>GFlowNet（Trajectory Balance）在 1,962 个表达式上学出的采样分布 P_F，与 reward 的 log 相关 {fid:.3f}（loss {loss0:.1f} → {loss1:.2f}）。</b>
+<li><b>GFlowNet（Trajectory Balance）在 1,962 个表达式上学出的采样分布 P_F，与 reward 的 Spearman 相关 {fid:.3f}（loss {loss0:.1f} → {loss1:.2f}）。</b>
 采样 top 15 在全样本 out 段有 <b>{len(out_ok)} 个 |t_IC| ≥ 2</b>：最强的是
 <code>std(delta(la,60),5)</code>（in t −4.55 → out <b>−4.34</b>）、<code>std(std(lv,60),5)</code>（−4.06 → <b>−5.06</b>）、
 <code>corr(ar1,r20,60)</code>（−4.61 → −2.86）、<code>corr(ar1,r20,20)</code>（−4.48 → −2.77）、<code>corr(ar1,r5,60)</code>（−5.06 → −2.58）。
@@ -349,7 +349,7 @@ IC 有增益，但换手 8.9 → 14.6×，15bp × 2 的成本把增益吃掉了�
 <li>7 步自回归 token 序列：<code>lvl</code>(单层/嵌套/二元) → <code>op1</code> → <code>b1</code> → <code>w1</code> → <code>op2</code> → <code>b2</code> → <code>w2</code>；
 前缀约束 mask（合法路径 = 上面的 1,962 个表达式），每条路径唯一 → 树状 DAG 上 backward 为常数项，TB 退化为 <code>P_F(x) ∝ R(x)</code></li>
 <li>小 MLP（每步一个 head，64 隐藏单元）+ 可学习 logZ；<code>loss = (logZ + Σlog π(a_t|s_t) − logR(x))²</code></li>
-<li>B=128 × 2,000 步；<b>loss {loss0:.1f} → {loss1:.2f}，logZ {TR['logZ'].iloc[-1]:.2f}，保真度 corr(logP_F, logR) = {fid:.3f}</b></li>
+<li>B=128 × 2,000 步；<b>loss {loss0:.1f} → {loss1:.2f}，logZ {TR['logZ'].iloc[-1]:.2f}，保真度 Spearman(logP_F, logR) = {fid:.3f}</b></li>
 <li><b>搜索只用 in 段</b>（全样本 4,347 只 × 2020-01..2023-12 × 48 个 20 日非重叠格点）；out 只做最后检验</li>
 </ul>
 </div>
