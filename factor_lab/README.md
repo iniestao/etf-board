@@ -1,6 +1,6 @@
 # 因子实验室（factor_lab）
 
-ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 18 轮。
+ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 20 轮。
 **统一总览见 `/workspace/因子研究总览.html`（精简版）**；逐轮详细报告在 `../*.html`。
 2026-12-15 做过一次清理：一次性探索脚本与中间缓存已删，保留主线代码与最终结果（见文末）。
 
@@ -23,6 +23,17 @@ ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 18 轮。
   高位样本内触发 vs 非触发 10 日收益 2.06% vs 2.18%）→ 缺盘口主力资金。当 `+ILLIQ20` 月频组合的 gate：
   月频执行是灾难（超额 11.6%→−3.2%），日频 overlay 在 2024-26 夏普 0.88→1.90，但 2020-23 年化 33.7%→16.6%；
   全段 2020-26 30.9%→25.4%/−38.5%→−16.2% → **是风险开关，不是 alpha**。
+- **第 19 轮（#32 DFQ~TimesNet 零件）**：60 日 rfft 造 18 个周期特征（谱占比/熵/相位/主频振幅/FFT 外推/周期残差/R²），
+  in 段最高 |t_IC| 2.1、无一过门槛，分域（高/低周期强度）无差异；
+  `amt_surp`（当日成交额 − 周期拟合）IC −0.048/−0.063（t −2.9/−3.4），但与简单 z
+  `(ln 成交额−60日均)/60日std` 相关 0.758 且弱于 z（out −0.080/t −3.83），对 z 正交后 t −0.56
+  → **周期拟合无增量，信号是成交额 z 值**；z 换手 21×、净 −15~−21%，插进 +ILLIQ20 后净 12.18%→11.05%（不采纳）。
+- **第 20 轮（#33 GFlowNet 低相关挖掘）**：DSL 1,962 个表达式（6 base × 6 op × 4 win 单层 144 + 嵌套 1,728 + 二元 90），
+  reward = |t_IC| − 6·max(0, maxcorr−0.35)；无惩罚 top15 全是 `max(la,*)` 族（maxcorr 0.93~1.0），惩罚后 top15 降到 0.38；
+  GFlowNet(TB) 7 步 token 生成、2,000 步收敛（loss 51.3→0.17、logZ 8.49、Spearman(logP_F,logR) 0.825）；
+  采样 top15 中 8 个 out |t_IC|≥2（`std(std(lv,60),5)` −5.06、`std(delta(la,60),5)` −4.34、`corr(ar1,r20,60)` −2.86）；
+  组合：50/50 等权被稀释（净 10.7%→10.2%），**α=0.2 插值 out 净 10.69%→13.06%**（`corr(ar1,r5,60)`，t_IC 2.10→2.35，换手 8.8→9.7×），
+  筛子法 out 超额 14.1%/t 2.27（基准 13.35%/1.96）→ **「相关惩罚 + 小权重插值」流水线可用**。
 - **arXiv 100 篇**：61 个可测试信号里只有 `ARX_VR20_60_W120`（方差比多尺度差）过全部门槛
   （out 净 10.24%/年，t 4.82，maxcorr 0.317）；但因 2026 贡献约一半超额，仍按候选/watch 跟踪。
 - **当前准入：admitted 0，watch 2（PE、a028）**；另加 watch 候选 `ARX_VR20_60_W120`。
@@ -58,7 +69,9 @@ ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 18 轮。
 | 15 | 灵均复盘（二）：4,348 只 A 股 | 77 因子×7 变换=525 特征；ET 仅 rk：IC 0.0952（t_IC 5.94）、净 3.49%（平滑 4.19%）；单因子 ILLIQ20 净 8.55%、AMT20 7.69%；特征加得越多越差 | 模型打不过单因子 |
 | 16 | 持有期 × 换手约束（组合层） | 20 日持有 IC +30~50%、换手 −30~50%；+ILLIQ20 月频 top10% 净 **11.70%/t 1.88**、AMT20 8.87%、comp4 6.27%、ET 5.64% | 当前最优可执行配置（R17 后降级） |
 | 17 | 文献调研 R17：ILLIQ20 行业+市值中性化（`sprint_r17_neutral.py`） | 中性化后 out 净 7.31%/t 2.29、IC 0.035，但五分位 −0.6/−0.2/−3.5/−3.0/+7.4 不单调；仅行业 11.71%、仅市值 6.76%、log 口径 0.98%；与 size 相关 −0.755 | 未过门槛，否决（非纯 size beta） |
-| 18 | 华福 #4 微盘择时复现（`wp_timing/`）：MA15 趋势锚 + 底部拐点 + 顶部拐点 + 当 `+ILLIQ20` 的 gate | 至研报止点：买入持有 18.3%/0.66/−46.7%；MA15 19.4%/1.11/−17.6%；**MA15+底部 23.9%/1.31/−16.4%**；+顶部 14.3%/0.96。底部 14 次信号/胜率 92.9%（研报 16/93.75%）。顶部 10 口径全负（高位样本内触发 2.06% vs 非触发 2.18%）。gate：月频超额 −3.2%；日频 overlay 2024-26 夏普 0.88→1.90，2020-23 33.7%→16.6%，全段 30.9%→25.4%/回撤 −38.5%→−16.2% | 趋势锚+底部可用（需日频执行）；顶部否决；gate 只是风险开关 |
+| 18 | 华福 #4 微盘择时复现（`wp_timing/`）：MA15 趋势锚 + 底部拐点 + 顶部拐点 + 当 `+ILLIQ20` 的 gate | 至研报止点：买入持有 18.3%/0.66/−46.7%；MA15 19.4%/1.11/−17.6%；**MA15+底部 23.9%/1.31/−16.4%**；+顶部 14.3%/0.96。底部 14 次信号/胜率 92.9%（研报 16/93.75%）。顶部 10 口径全负（高位样本内触发 2.06% vs 非触发 2.18%）。gate：月频超额 −3.2%；日频 overlay 2024-26 夏普 0.88→1.90，2020-23 33.7%→16.6%，全段 30.9%→25.4%/回撤 −38.5%→−16.2% | 趋势锚+底部可用（需日频执行）；顶部否决；gate 只是风险开关 || 18 | 华福 #4 微盘择时复现（`wp_timing/`）：MA15 趋势锚 + 底部拐点 + 顶部拐点 + 当 `+ILLIQ20` 的 gate | 至研报止点：买入持有 18.3%/0.66/−46.7%；MA15 19.4%/1.11/−17.6%；**MA15+底部 23.9%/1.31/−16.4%**；+顶部 14.3%/0.96。底部 14 次信号/胜率 92.9%（研报 16/93.75%）。顶部 10 口径全负（高位样本内触发 2.06% vs 非触发 2.18%）。gate：月频超额 −3.2%；日频 overlay 2024-26 夏普 0.88→1.90，2020-23 33.7%→16.6%，全段 30.9%→25.4%/回撤 −38.5%→−16.2% | 趋势锚+底部可用（需日频执行）；顶部否决；gate 只是风险开关 |
+| 19 | #32 DFQ~TimesNet 零件：FFT 周期特征（`cycle/sprint_cycle.py`） | 18 个特征（谱/外推/残差/R²）：in 最高 |t_IC| 2.1，无过门槛；分域无差异；`amt_surp` −0.048/−0.063 但 = 简单 z（相关 0.758，z 更强 −0.080）；z 换手 21×、插进 ILLIQ20 净 12.18%→11.05% | 周期无增量，不采纳 |
+| 20 | #33 GFlowNet 低相关挖掘（`gflownet/sprint_gfn.py`）：1,962 表达式 + 相关惩罚 + TB | 无惩罚 top15 maxcorr 0.93 → 惩罚后 0.38；GFN 保真度 0.825；采样 top15 中 8 个 out |t_IC|≥2，最强 `std(std(lv,60),5)` −5.06、`std(delta(la,60),5)` −4.34；α=0.2 插值 out 净 10.69%→13.06%（`corr(ar1,r5,60)`）、筛子法 14.1%/2.27 | 流水线可用（小权重插值，非替代） |
 
 ## 当前保留的"活着"的东西
 
@@ -81,6 +94,7 @@ ETF 指数 + A 股个股的因子研究，2026-11 ~ 2026-12 共 18 轮。
 | 第 11 轮挖掘 | `sprint_{size,pcf,mom,calendar,dividend,ml,val,vol,crowd}.py`、`sprint_ledger.csv` |
 | arXiv | `arxiv_fetch.py` `arxiv_map.py` `arxiv_map2.py` `arxiv_try.py` `arxiv_try2.py` `arxiv_diag2.py` `arxiv_vr_check.py`、`arxiv_factor_map.csv` / `arxiv_selected100.csv` / `arxiv_papers.csv` |
 | 第 18 轮 | `wp_timing/build_panel.py`（万得微盘指数 + 自建 400 成分面板 → `panel.csv`）、`wp_timing/sprint_wp.py`（三段式/底部事件/顶部 10 口径/MA 遍历）、`wp_timing/sprint_wp_gate.py`（+ILLIQ20 重建 + 月频/日频 gate）、`build_wp_report.py`；`wp_timing/wp_index.csv`、`wp_timing/panel.csv` |
+| 第 19-20 轮 | `cycle/sprint_cycle.py`（FFT 18 特征 + 分域 + 对照 + 组合）、`gflownet/sprint_gfn.py`（DSL 枚举 + reward + GFlowNet TB + 全样本验证 + 组合）、`gflownet/sprint_gfn_combo.py`（α 插值 / 筛子）、`build_cycle_gfn_report.py` |
 | 第 14-17 轮 | `sprint_fe.py` `sprint_fe_models.py` `sprint_fe_seq.py`；`sprint_fe_stk.py` `sprint_fe_stk_models.py` `sprint_fe_stk_extra.py`；`sprint_hold_stk.py` `sprint_hold_stk_extra.py`；`build_fe_report.py` `build_fe_stk_report.py` `build_hold_report.py`；`fetch_stk_meta.py`（申万行业+总市值快照 → `stock_meta.csv`）、`sprint_r17_neutral.py`（R17 中性化检验） |
 | 文献调研 | `lit_review/lit.py`（三态台账 + arXiv/S2/Crossref 检索）、`lit_review/ledger.csv`、`lit_review/rounds/<id>/`（brief + candidates） |
 | 数据 | `stocks.db`（1.1GB，4,348 只日线）、`pcf.db`、`shares.db`、`futures.db`、`wf_ex.parquet`、`state.parquet`、`orth_ex.parquet`、`alpha101_index.parquet` |
@@ -103,6 +117,8 @@ python3 sprint_hold_stk.py && python3 sprint_hold_stk_extra.py
 python3 fetch_stk_meta.py && python3 sprint_r17_neutral.py
 # 6) 第 18 轮（微盘择时复现，panel 14s + 回测 0.6s + gate 11s）
 python3 wp_timing/build_panel.py && python3 wp_timing/sprint_wp.py && python3 wp_timing/sprint_wp_gate.py && python3 build_wp_report.py
+# 7) 第 19-20 轮（周期特征 45s；GFlowNet 357s 含枚举 240s；组合 33s）
+python3 cycle/sprint_cycle.py && python3 gflownet/sprint_gfn.py && python3 gflownet/sprint_gfn_combo.py && python3 build_cycle_gfn_report.py
 ```
 
 第 14-16 轮的大型 npz/bin 缓存（`fe_cache.npz`、`stk_fe_X.bin` 等）已删，按上面顺序重跑即可再生（14 轮 57s / 15 轮约 11 分钟 / 16 轮约 1 分钟）。
