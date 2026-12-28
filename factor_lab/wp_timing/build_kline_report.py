@@ -60,7 +60,7 @@ def main():
                                     amp=('amp', 'median'), amp_cal=('amp_cal', 'median'),
                                     close=('close', 'last'))
     g['ydd'] = d.groupby(d.index.year).ret.apply(ydd)
-    ww = p['ret'].reindex(d.index).dropna()      # 只取到 11-05，和自编对齐
+    ww = p['ret'].reindex(d.index).dropna()      # 只取到 K 线止点，和自编对齐
     g['wind'] = ww.groupby(ww.index.year).apply(lambda s: (1 + s).prod() - 1)
     rows = []
     for y in g.index:
@@ -106,7 +106,7 @@ def main():
     DATA = json.dumps(D, ensure_ascii=False, separators=(',', ':'))
 
     kpi = f'''
-    <div class="kpi"><b>{cum*100:.0f}%</b><span>区间累计（2016-12-27 → 2026-11-05）</span><em>年化 {ann*100:.1f}% · 末值 {d.close.iloc[-1]:,.0f}</em></div>
+    <div class="kpi"><b>{cum*100:.0f}%</b><span>区间累计（2016-12-27 → 2026-12-25）</span><em>年化 {ann*100:.1f}% · 末值 {d.close.iloc[-1]:,.0f}</em></div>
     <div class="kpi"><b>{ddp.min()*100:.1f}%</b><span>最大回撤</span><em>{peak.date()} → {trough.date()}</em></div>
     <div class="kpi"><b>{sharpe:.2f}</b><span>夏普（rf=0）</span><em>波动 {vol*100:.1f}% / 年</em></div>
     <div class="kpi"><b>{corr:.4f}</b><span>与万得微盘日收益相关</span><em>跟踪误差 {te*100:.1f}%/年 · 万得 {wcum*100:.0f}%（年化 {wann*100:.1f}%）</em></div>
