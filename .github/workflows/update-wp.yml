@@ -78,7 +78,7 @@ jobs:
         run: python factor_lab/wp_timing/update_wp_index.py
 
       - name: 刷新静态表（总股本变动史 + ST 区间，每月 1 日或手动）
-        if: github.event.schedule == '10 11 1 * *' || (github.event_name == 'workflow_dispatch' && inputs.refresh_static)
+        if: github.event.schedule == '10 11 1 * *' || (github.event_name == 'workflow_dispatch' && inputs.refresh_static == true)
         continue-on-error: true        # 抓取失败就沿用旧表，不阻塞 K 线
         run: |
           pip install --quiet akshare
