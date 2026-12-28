@@ -1,10 +1,18 @@
-name: 更新自编微盘 K 线
+name: 更新自编微盘 K 线（v2）
 
-# 每个交易日晚上（北京 19:40）把自编微盘 400 指数多算一天，提交到 main：
-#   stocks.db（Release 基线 + factor-data 增量）→ panel.csv → member_mask
-#   → fetch_ohlc（新浪 klc）→ wp_kline.csv
+# 每个交易日晚上（北京 19:40）把自编微盘 400（v2）指数多算一天，提交到 main：
+#   stocks.db（Release 基线 + factor-data 增量）→ build_panel_v2.py
+#   （沪深全 A 5,338 只 + 每日剔 ST + point-in-time 总市值）→ panel_v2.csv / members_v2.npz / member_codes_v2.txt
+#   → fetch_ohlc.mjs（新浪 klc，全量成分约 2,076 只）→ build_kline_v2.py → wp_kline_v2.csv
 #
-# 为什么单独一条流水线：要下 375MB 基线和跑 3 分钟的 build_kline，塞进
+# 与 v1 的区别：口径换成 v2（补齐全 A 样本空间、每日剔 ST、PIT 总股本）。
+# v1 的 build_panel / build_members / build_kline 及 panel.csv / wp_kline.csv 留在仓库，不再自动更新。
+#
+# 静态表（equity_hist.csv.gz 总股本变动史、st_spells_*.csv ST 区间）每月 1 日顺带刷新一次
+# （新上市股票要补股本记录、新戴帽/摘帽要更新 ST 区间），约多花 5 分钟；也可以
+# workflow_dispatch 时勾选 refresh_static 手动触发。失败不阻塞 K 线（沿用旧表）。
+#
+# 为什么单独一条流水线：要下 375MB 基线和跑几分钟的 build_kline，塞进
 # update-data.yml（已 45~60 分钟）会把 job 上限撞破；这条挂了只影响 K 线，
 # 不影响看盘页面。
 #
@@ -12,13 +20,19 @@ name: 更新自编微盘 K 线
 # factor-data：当天没推到就停在上一交易日（产物不变、不提交），下一轮自动
 # 补齐（update_stocks.sh / 各步骤都是幂等的）。
 #
-# 不生成 HTML 报告：build_kline_report.py 的输出路径是沙箱的 /workspace，
+# 不生成 HTML 报告：build_kline_report_v2.py 的输出路径是沙箱的 /workspace，
 # GitHub runner 上没有，报告在本地按需重建。
 
 on:
   schedule:
-    - cron: '40 11 * * 1-5'          # UTC 11:40 = 北京 19:40
+    - cron: '40 11 * * 1-5'          # UTC 11:40 = 北京 19:40，每交易日
+    - cron: '10 11 1 * *'            # UTC 11:10 = 北京 19:10，每月 1 日顺带刷新静态表
   workflow_dispatch:
+    inputs:
+      refresh_static:
+        description: '同时刷新总股本变动史 / ST 区间（约 5 分钟）'
+        type: boolean
+        default: false
 
 concurrency:
   group: wp-kline
@@ -63,31 +77,42 @@ jobs:
         continue-on-error: true        # 接口挂了不影响自编 K 线，沿用原文件
         run: python factor_lab/wp_timing/update_wp_index.py
 
-      - name: 重算面板 / 成分掩码
+      - name: 刷新静态表（总股本变动史 + ST 区间，每月 1 日或手动）
+        if: github.event.schedule == '10 11 1 * *' || (github.event_name == 'workflow_dispatch' && inputs.refresh_static)
+        continue-on-error: true        # 抓取失败就沿用旧表，不阻塞 K 线
         run: |
-          python factor_lab/wp_timing/build_panel.py
-          python factor_lab/wp_timing/build_members.py
+          pip install --quiet akshare
+          python factor_lab/wp_timing/fetch_equity_hist.py
+          python factor_lab/wp_timing/fetch_st_hist.py
 
-      - name: 抓成分 OHLC（新浪 klc，约 40 秒）
+      - name: 重算面板 v2（全 A + 剔 ST + PIT 总市值，约 1 分钟）
+        run: python factor_lab/wp_timing/build_panel_v2.py
+
+      - name: 抓成分 OHLC（新浪 klc，约 2,076 只，约 1 分钟）
         run: |
           node factor_lab/wp_timing/fetch_ohlc.mjs \
-            factor_lab/wp_timing/member_codes.txt /tmp/wp_ohlc.ndjson
+            factor_lab/wp_timing/member_codes_v2.txt /tmp/wp_ohlc_v2_all.ndjson
 
-      - name: 合成 K 线（约 3 分钟）
-        run: python factor_lab/wp_timing/build_kline.py
+      - name: 合成 K 线 v2
+        run: python factor_lab/wp_timing/build_kline_v2.py
 
       - name: 提交到 main
         run: |
           set -e
           git config user.name "etf-board-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add factor_lab/wp_timing/wp_index.csv factor_lab/wp_timing/panel.csv \
-                  factor_lab/wp_timing/member_codes.txt factor_lab/wp_timing/wp_kline.csv
+          git add factor_lab/wp_timing/wp_index.csv \
+                  factor_lab/wp_timing/panel_v2.csv factor_lab/wp_timing/panel_v2_full.csv \
+                  factor_lab/wp_timing/members_v2.npz factor_lab/wp_timing/member_codes_v2.txt \
+                  factor_lab/wp_timing/wp_kline_v2.csv \
+                  factor_lab/wp_timing/equity_hist.csv.gz \
+                  factor_lab/wp_timing/st_spells_sz.csv factor_lab/wp_timing/st_spells_sh.csv \
+                  factor_lab/wp_timing/sh_former_names.csv
           if git diff --cached --quiet; then
             echo "K 线没有变化（增量还没到，或今天休市）"
             exit 0
           fi
-          git commit -q -m "wp kline $(TZ=Asia/Shanghai date +%F)"
+          git commit -q -m "wp kline v2 $(TZ=Asia/Shanghai date +%F)"
           # 与 update-data 的「回写内联快照」可能同时写 main：被拒后 rebase 重试
           for i in 1 2 3; do
             if git push -q origin HEAD:main; then
@@ -107,8 +132,8 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           import pandas as pd
-          p = Path('factor_lab/wp_timing/wp_kline.csv')
+          p = Path('factor_lab/wp_timing/wp_kline_v2.csv')
           if p.exists():
               d = pd.read_csv(p)
-              print(f"wp_kline: {len(d)} 行，{d.date.iloc[0]} → {d.date.iloc[-1]}")
+              print(f"wp_kline_v2: {len(d)} 行，{d.date.iloc[0]} → {d.date.iloc[-1]}，末值 {d.close.iloc[-1]:.0f}")
           PY

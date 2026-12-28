@@ -222,6 +222,10 @@ def build(n_pick=400, min_listed=60):
     if min_listed == 60 and not any(_o2.environ.get(k) for k in ('EVERST','FLOAT','SUPS','NOST','EVERSH','EX')):
         np.savez_compressed(HERE / 'members_v2.npz', dates=dates.values.astype('datetime64[D]').astype(str),
                             codes=codes.values, member=member)
+        u = np.where(member.any(0))[0]
+        pd.DataFrame({'code': codes.values[u]}).to_csv(HERE / 'member_codes_v2.txt',
+                                                        index=False, header=False)
+        print('member_codes_v2.txt', len(u), 'codes', flush=True)
     import os as _o
     tag = ('_ex_' + _o.environ['EX']) if _o.environ.get('EX') else ''
     tag += ('_eversh' if _o.environ.get('EVERSH') else '')
