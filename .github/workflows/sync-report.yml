@@ -1,0 +1,55 @@
+name: 同步市场日报
+
+# reports/ 是市场日报在仓库里的落盘：WorkBuddy 15:10 的日报任务写完文字后
+# 跑 factor_lab/wp_timing/publish_report.py → 把 dist/report/<date>.json 复制到
+# reports/（连同 index.json）并 push main。本 workflow 接住这次 push：
+#   1. 校验每份日报 JSON（文件名 = date 字段、data 四栏齐）
+#   2. 重算 reports/index.json（dates 倒序 / latest / missing_text）
+#   3. 索引有变化才提交（GITHUB_TOKEN 的 push 不会再触发其他 workflow）
+#
+# 看板的 /report 页由 Worker 直接读 raw.githubusercontent.com 上的 reports/，
+# 所以日报入库不需要重新部署 Worker；只有改 Worker 代码才走 deploy-worker.yml。
+#
+# 手动触发：改了校验逻辑、或要重建索引时在 Actions 页面 Run workflow。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'reports/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: report-index
+  cancel-in-progress: false
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 校验日报并重算索引
+        run: python3 tools/sync_reports.py
+
+      - name: 提交索引
+        run: |
+          set -e
+          git add reports/index.json
+          if git diff --cached --quiet; then
+            echo "索引无变化"
+            exit 0
+          fi
+          git config user.name "etf-board-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "reports index $(TZ=Asia/Shanghai date +%F)"
+          git push -q origin HEAD:main
+          echo "已提交索引"

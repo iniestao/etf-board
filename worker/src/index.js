@@ -7888,6 +7888,45 @@ async function serveFear(env) {
   return res;
 }
 
+// ---------------------------------------------------------------- 市场日报
+// 日报 JSON 沉淀在仓库 reports/（WorkBuddy 15:10 写完文字后由 publish_report.py
+// 推回 main）。Worker 只做透传：无 date 返回 index.json，带 date 返回当日 JSON。
+// 不内嵌：一年 250 份 × 20KB 会把 worker.js 撑大 5MB，而 raw 一次 + 边缘缓存
+// 和 HIST_BASE 读 data 分支是同一套路。
+const REPORT_BASE_DEFAULT = 'https://raw.githubusercontent.com/iniestao/etf-board/main/reports';
+
+async function reportText(env, key) {
+  const base = String((env && env.REPORT_BASE) || REPORT_BASE_DEFAULT).replace(/\/+$/, '');
+  const r = await fetch(base + '/' + key, {
+    headers: { 'User-Agent': 'etf-board-worker' },
+    signal: AbortSignal.timeout(5000),
+    cf: { cacheTtl: 300, cacheEverything: true },
+  });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error('上游 HTTP ' + r.status);
+  return await r.text();
+}
+
+async function serveReport(url, env) {
+  const d = (url.searchParams.get('date') || url.searchParams.get('d') || '').trim();
+  try {
+    if (!d) {
+      const t = await reportText(env, 'index.json');
+      if (t === null) return json({ ok: false, error: '还没有日报' });
+      const j = JSON.parse(t);
+      return json({ ok: true, updated: j.updated, latest: j.latest,
+        dates: j.dates || [], missing_text: j.missing_text || [] });
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return json({ ok: false, error: 'date 需为 YYYY-MM-DD' });
+    const t = await reportText(env, d + '.json');
+    if (t === null) return json({ ok: false, error: '没有这一天的日报：' + d });
+    const j = JSON.parse(t);
+    return json({ ok: true, ...j });
+  } catch (e) {
+    return json({ ok: false, error: '日报读取失败：' + String((e && e.message) || e) });
+  }
+}
+
 // ---------------------------------------------------------------- 路由
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -7932,11 +7971,12 @@ export default {
     const gate = await gateCheck(request, env, url);
     if (gate) return gate;
 
-    // /research 与首页共用同一个 HTML：前端按 pathname 决定是整页因子面板
+    // /research、/help、/report 与首页共用同一个 HTML：前端按 pathname 决定是整页因子面板
     // 还是盯盘首页。一份模板，样式和渲染代码不会两边走偏。
     if (p === '/' || p === '/index.html'
         || p === '/research' || p === '/research/' || p === '/r' || p === '/r/'
-        || p === '/help' || p === '/help/' || p === '/h' || p === '/h/') {
+        || p === '/help' || p === '/help/' || p === '/h' || p === '/h/'
+        || p === '/report' || p === '/report/' || p === '/rp' || p === '/rp/') {
       const etag = htmlEtag();
       if (request.headers.get('If-None-Match') === etag) {
         return new Response(null, { status: 304, headers: { ETag: etag, Vary: 'Cookie', 'Cache-Control': 'private, no-cache' } });
@@ -7997,6 +8037,10 @@ export default {
 
     if (p === '/api/events') {
       return serveEvents(env, ctx);
+    }
+
+    if (p === '/api/report') {
+      return serveReport(url, env);
     }
 
     if (p === '/api/status') {

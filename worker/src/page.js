@@ -1429,6 +1429,110 @@ background:var(--bg);color:var(--txt);outline:none;box-sizing:border-box}
 .iobar{display:flex;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap}
 .iobar .iom{font-size:var(--fs-xs);color:var(--txt3);margin-left:auto}
 
+/* ---- 市场日报（/report） ----
+   与 /help 同一套独立页形态：.wrap 收起、#rpMask 进文档流、顶部自己的 sticky 栏。
+   内容由 /api/report 动态取（仓库 reports/ 的 JSON），历史可切。 */
+#rpMask{display:none}
+.rphd{display:flex;align-items:center;gap:10px;padding:12px 20px;
+  border-bottom:1px solid var(--line);flex-wrap:wrap}
+.rphd b{font-size:var(--fs-md);white-space:nowrap;flex:0 0 auto}
+.rphd .sub{font-size:var(--fs-xs);color:var(--txt3);font-family:var(--mono);
+  min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto}
+.rpback{font-size:var(--fs-xs);color:var(--txt2);text-decoration:none;padding:2px 8px;
+  border:1px solid var(--line);border-radius:5px;white-space:nowrap}
+.rpback:hover{color:var(--txt)}
+.rpnav{display:flex;align-items:center;gap:4px;flex:0 0 auto}
+.rpnav select{font-size:var(--fs-xs);padding:3px 6px;border:1px solid var(--line);
+  border-radius:5px;background:var(--bg2);color:var(--txt);font-family:inherit}
+.rpnav a{cursor:pointer;padding:2px 9px;border:1px solid var(--line);border-radius:5px;
+  font-size:var(--fs-xs);color:var(--txt2);user-select:none;line-height:1.5}
+.rpnav a:hover{color:var(--txt);border-color:var(--line2)}
+.rpnav a.off{opacity:.35;pointer-events:none}
+body.rpmode{overflow:auto}
+body.rpmode .wrap{display:none}
+body.rpmode .evf,body.rpmode .rpf,body.rpmode #evPanel{display:none}
+body.rpmode #rpMask{display:block;max-width:1120px;margin:0 auto}
+body.rpmode .rphd{position:sticky;top:0;z-index:5;background:var(--bg)}
+.rpbody{padding:20px 20px 70px;font-size:var(--fs-sm);line-height:var(--lh-body);color:var(--txt)}
+.rp-hero{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;border-bottom:2px solid var(--txt);
+  padding-bottom:12px;margin-bottom:16px}
+.rp-hero h1{font-size:30px;margin:0;letter-spacing:.04em;border:0;padding:0}
+.rp-hero .d{font-size:var(--fs-md);font-weight:700}
+.rp-hero .m{font-size:var(--fs-xs);color:var(--txt3)}
+.rp-brief{background:var(--bg2);border:1px solid var(--line);border-left:4px solid var(--accent);
+  border-radius:8px;padding:14px 18px;margin-bottom:16px}
+.rp-brief em{display:block;font-style:normal;font-size:var(--fs-2xs);letter-spacing:.14em;
+  color:var(--accent);font-weight:700;margin-bottom:6px}
+.rp-brief ol{list-style:none;margin:0;padding:0;counter-reset:rpb}
+.rp-brief li{counter-increment:rpb;position:relative;padding:6px 0 6px 30px;
+  font-size:var(--fs-sm);line-height:1.75;border-bottom:1px dashed var(--line)}
+.rp-brief li:last-child{border-bottom:0}
+.rp-brief li:before{content:counter(rpb, decimal-leading-zero);position:absolute;left:0;top:7px;
+  font-size:var(--fs-2xs);font-weight:700;color:var(--txt3);font-variant-numeric:tabular-nums}
+.rp-brief .rpn{font-size:var(--fs-sm);color:var(--txt3)}
+.rp-sec{background:var(--bg2);border:1px solid var(--line);border-radius:10px;
+  padding:14px 18px;margin-bottom:12px}
+.rp-sec h2{font-size:var(--fs-md);margin:0 0 8px;letter-spacing:var(--ls-h);
+  display:flex;align-items:center;gap:8px}
+.rp-sec h2:before{content:"";width:6px;height:6px;background:var(--accent);
+  display:inline-block;transform:rotate(45deg);flex:none}
+.rp-sec p{margin:0 0 4px}
+.rp-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.rp-chip{border:1px solid var(--line);border-radius:6px;padding:4px 9px;
+  font-size:var(--fs-2xs);background:var(--bg1);line-height:1.5}
+.rp-chip b{font-weight:600;margin-right:5px;color:var(--txt2)}
+.rp-chip span{font-variant-numeric:tabular-nums}
+.rp-attn{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px}
+.rp-ab{border:1px solid var(--line);border-radius:8px;background:var(--bg1);padding:8px 11px}
+.rp-ab em{display:block;font-style:normal;font-size:var(--fs-cap);color:var(--txt3);
+  letter-spacing:.04em;margin-bottom:3px}
+.rp-ab>div{font-size:var(--fs-xs);line-height:1.85}
+.rp-ab b{font-weight:600}
+.rp-ab i{font-style:normal;color:var(--txt3);font-size:var(--fs-2xs);margin-left:3px}
+.rp-ab .it{display:inline-block;margin-right:10px}
+.rp-tbl{width:100%;border-collapse:collapse;font-size:var(--fs-xs);margin-top:10px}
+.rp-tbl th,.rp-tbl td{text-align:left;padding:5px 7px;border-bottom:1px solid var(--grid);vertical-align:top}
+.rp-tbl th{color:var(--txt3);font-weight:600;font-size:var(--fs-cap)}
+.rp-tbl td.r,.rp-tbl th.r{text-align:right;font-variant-numeric:tabular-nums}
+.rp-pill{display:inline-block;font-size:var(--fs-cap);padding:1px 8px;border-radius:10px;
+  font-weight:600;border:1px solid transparent}
+.rp-pill.ok{background:var(--down-bg);color:var(--down-ink);border-color:var(--down-line)}
+.rp-pill.no{background:var(--up-bg);color:var(--up-ink);border-color:var(--up-line)}
+.rp-pill.wait{background:var(--warn-bg);color:var(--warn);border-color:var(--warn-line)}
+.rp-status{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:4px}
+.rp-status .big{font-size:28px;font-weight:800;font-variant-numeric:tabular-nums;letter-spacing:var(--ls-n)}
+.rp-lv{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:10px}
+.rp-lv .lv{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--bg1)}
+.rp-lv em{display:block;font-style:normal;font-size:var(--fs-cap);color:var(--txt3)}
+.rp-lv b{display:block;font-size:var(--fs-md);font-variant-numeric:tabular-nums;margin-top:1px}
+.rp-lv i{display:block;font-style:normal;font-size:var(--fs-cap);color:var(--txt3)}
+.rp-note{font-size:var(--fs-2xs);color:var(--txt3);line-height:1.65;margin-top:16px;
+  border-top:1px solid var(--line);padding-top:10px}
+.rp-foot{text-align:center;color:var(--txt3);font-size:var(--fs-cap);margin-top:14px}
+.rp-empty{padding:60px 20px;text-align:center;color:var(--txt3);font-size:var(--fs-sm)}
+@media(max-width:760px){
+  .rpbody{padding:12px 12px 56px}
+  .rp-attn{grid-template-columns:1fr}
+  .rp-lv{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .rp-hero h1{font-size:24px}
+  .rphd{padding:9px 12px}
+}
+/* 日报浮标：在「异动」正上方（bottom 让开 .evf 的高度），点开 /report */
+.rpf{position:fixed;right:16px;bottom:58px;z-index:997;display:flex;align-items:center;gap:6px;
+  padding:7px 13px 7px 11px;border-radius:22px;border:1px solid var(--line);
+  background:var(--bg2);box-shadow:0 4px 16px rgba(16,24,40,.14);cursor:pointer;
+  font-size:var(--fs-xs);color:var(--txt2);user-select:none;text-decoration:none;
+  transition:box-shadow .16s ease,transform .16s ease}
+.rpf:hover{box-shadow:0 6px 22px rgba(16,24,40,.2);transform:translateY(-1px);color:var(--txt)}
+.rpf i{width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none}
+@media(max-width:700px){.rpf{right:12px;bottom:52px;padding:6px 11px 6px 9px}}
+@media print{
+  body.rpmode .rphd{position:static}
+  body.rpmode #rpMask{max-width:none}
+  .rp-sec,.rp-brief{border-color:#bbb}
+  .rpbody{padding:0 4mm}
+}
+
 /* ---- 使用说明（/help） ----
    版式与 /research 完全一致：整份页面切到独立页状态，主站 header 一起收起，
    顶部换成自己的 sticky 栏 + 返回按钮。早先是保留首页外壳、只把说明区块放出来，
@@ -2160,6 +2264,8 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
 <div id="alertBox"></div>
 <!-- 今日异动：浮标只说条数，点开是右侧抽屉。
      列表默认是空的、浮标上是 0，这是对的——它要表达的就是「今天没什么事」。 -->
+<!-- 日报浮标：在「异动」正上方，点开是 /report 独立页 -->
+<a class="rpf" id="rpFloat" href="/report" title="每日收盘市场日报"><i></i><span>日报</span></a>
 <div class="evf" id="evFloat" title="今日异动清单：量能、折溢价、位置、横截面，按类型筛">
   <i id="evDot"></i><b id="evN">0</b><span>异动</span><em id="evSub"></em>
 </div>
@@ -2377,6 +2483,23 @@ input:focus-visible,textarea:focus-visible,select:focus-visible{outline-offset:-
       <button class="hx" id="rsClose" title="关闭 (Esc)" style="margin-left:auto">×</button>
     </div>
     <div class="rsbody" id="rsBody"></div>
+  </div>
+</div>
+
+<!-- 市场日报（/report）：与 /help 同一套独立页形态，内容由 /api/report 动态渲染。 -->
+<div id="rpMask">
+  <div class="rppanel">
+    <div class="rphd">
+      <a class="rpback" href="/">← 盯盘</a>
+      <b>市场日报</b>
+      <span class="sub" id="rpSub">每日收盘生成</span>
+      <span class="rpnav">
+        <a id="rpPrev" title="更早一份">‹</a>
+        <select id="rpDate" aria-label="选择日期"></select>
+        <a id="rpNext" title="更新一份">›</a>
+      </span>
+    </div>
+    <div class="rpbody" id="rpBody"><div class="rp-empty">正在读取…</div></div>
   </div>
 </div>
 
@@ -13870,7 +13993,8 @@ function markHS(){
 (function cvSync(){
   var pn = location.pathname;
   if (pn === '/help' || pn === '/help/' || pn === '/h' || pn === '/h/'
-    || pn === '/research' || pn === '/research/' || pn === '/r' || pn === '/r/') return;   // 说明页/因子页没有这九个区块
+    || pn === '/research' || pn === '/research/' || pn === '/r' || pn === '/r/'
+    || pn === '/report' || pn === '/report/' || pn === '/rp' || pn === '/rp/') return;   // 说明页/因子页/日报页没有这九个区块
   var secs = document.querySelectorAll('.sec');
   if (!secs.length || !window.CSS || !CSS.supports('contain-intrinsic-size', 'auto 1px')) return;
   var tm = 0;
@@ -13912,6 +14036,320 @@ loadOvernight();
 setInterval(function(){ if (!document.hidden) loadOvernight(); }, 60000);
 document.addEventListener('visibilitychange', function(){ if (!document.hidden) loadOvernight(); });
 
+/* ---------- 市场日报（/report） ----------
+   数据走 /api/report（Worker 透传仓库 reports/ 下的 JSON），页面只做展示：
+   今日要点 + 四栏（大盘与风格 / 板块与情绪 / ETF 与基金 / 微盘择时）。
+   数字口径与离线预览 build_report_html.py 一致；没写文字时显示底稿并标「文字待生成」。 */
+var RP = { dates: [], cur: '', miss: {} };
+
+function rpEsc(s){
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function rpFmt(v, nd){
+  if (v == null || !isFinite(v)) return '—';
+  var s = Number(v).toFixed(nd == null ? 0 : nd);
+  var p = s.split('.');
+  var a = p[0], neg = a.charAt(0) === '-';
+  if (neg) a = a.slice(1);
+  var r = '';
+  while (a.length > 3){ r = ',' + a.slice(-3) + r; a = a.slice(0, -3); }
+  r = a + r;
+  if (neg) r = '-' + r;
+  return r + (p.length > 1 ? '.' + p[1] : '');
+}
+function rpSgn(v, nd){
+  if (v == null || !isFinite(v)) return '—';
+  var n = Number(v);
+  var s = (n > 0 ? '+' : '') + n.toFixed(nd == null ? 2 : nd) + '%';
+  var c = n > 0 ? 'up' : (n < 0 ? 'down' : '');
+  return '<span class="' + c + ' num">' + s + '</span>';
+}
+function rpChip(k, v){
+  return '<span class="rp-chip"><b>' + rpEsc(k) + '</b><span>' + v + '</span></span>';
+}
+function rpNum(v, nd){
+  if (v == null || !isFinite(v)) return '—';
+  return Number(v).toFixed(nd == null ? 1 : nd);
+}
+function rpSigned(v, nd){
+  if (v == null || !isFinite(v)) return '—';
+  var n = Number(v);
+  return (n > 0 ? '+' : '') + n.toFixed(nd == null ? 1 : nd);
+}
+
+function rpErr(msg){
+  var b = document.getElementById('rpBody');
+  if (b) b.innerHTML = '<div class="rp-empty">' + rpEsc(msg) + '</div>';
+}
+
+function rpInit(){
+  fetch('/api/report').then(function(r){ return r.json(); }).then(function(j){
+    if (!j || !j.ok){ rpErr((j && j.error) || '读取失败'); return; }
+    RP.dates = j.dates || [];
+    (j.missing_text || []).forEach(function(x){ RP.miss[x] = 1; });
+    var sel = document.getElementById('rpDate');
+    if (!RP.dates.length){ rpErr('还没有日报：等第一个交易日 15:10 收盘后生成'); return; }
+    if (sel){
+      sel.innerHTML = RP.dates.map(function(d){
+        return '<option value="' + d + '">' + d + (RP.miss[d] ? '（文字待生成）' : '') + '</option>';
+      }).join('');
+      sel.onchange = function(){ rpLoad(sel.value, true); };
+    }
+    var q = qs('d') || j.latest || RP.dates[0];
+    if (RP.dates.indexOf(q) < 0) q = j.latest || RP.dates[0];
+    if (sel) sel.value = q;
+    var p = document.getElementById('rpPrev'), n = document.getElementById('rpNext');
+    if (p) p.onclick = function(){ rpStep(1); };
+    if (n) n.onclick = function(){ rpStep(-1); };
+    rpLoad(q, false);
+  }).catch(function(e){ rpErr('读取失败：' + e); });
+}
+
+function rpStep(k){
+  var i = RP.dates.indexOf(RP.cur);
+  if (i < 0) return;
+  var ni = i + k;
+  if (ni < 0 || ni >= RP.dates.length) return;
+  var sel = document.getElementById('rpDate');
+  if (sel) sel.value = RP.dates[ni];
+  rpLoad(RP.dates[ni], true);
+}
+
+function rpLoad(d, push){
+  RP.cur = d;
+  if (push && history.replaceState) history.replaceState(null, '', '/report?d=' + d);
+  var sub = document.getElementById('rpSub');
+  if (sub) sub.textContent = '每日收盘生成 · ' + d;
+  var body = document.getElementById('rpBody');
+  if (body) body.innerHTML = '<div class="rp-empty">正在读取 ' + rpEsc(d) + ' …</div>';
+  fetch('/api/report?date=' + encodeURIComponent(d))
+    .then(function(r){ return r.json(); })
+    .then(function(j){
+      if (!j || !j.ok){ rpErr((j && j.error) || '读取失败'); return; }
+      RP.j = j;
+      rpPaint(j);
+      var i = RP.dates.indexOf(d);
+      var p = document.getElementById('rpPrev'), n = document.getElementById('rpNext');
+      if (p) p.className = (i >= RP.dates.length - 1) ? 'off' : '';
+      if (n) n.className = (i <= 0) ? 'off' : '';
+    })
+    .catch(function(e){ rpErr('读取失败：' + e); });
+}
+
+function rpPaint(j){
+  var d = j.data || {}, m = d.market || {}, s = d.sectors || {}, e = d.etf || {}, h = d.microcap || {};
+  var t = j.text || {}, secs = t.sections || {};
+  var rv = s.review || null;
+  var out = [];
+
+  out.push('<div class="rp-hero"><h1>市场日报</h1>'
+    + '<span class="d">' + rpEsc(j.date) + ' 周' + rpEsc(j.weekday || '') + '</span>'
+    + '<span class="m">收盘后生成 ' + rpEsc(String(j.generated_at || '').slice(11, 16))
+    + ' · 数据来自收盘快照</span></div>');
+
+  var hl = t.headline || [];
+  if (hl.length){
+    out.push('<div class="rp-brief"><em>今日要点</em><ol>'
+      + hl.map(function(x){ return '<li>' + rpEsc(x) + '</li>'; }).join('')
+      + '</ol></div>');
+  } else {
+    out.push('<div class="rp-brief"><em>今日要点</em><div class="rpn">文字待生成：底稿数字已出，要点与栏目结论等次日早晨补写。</div></div>');
+  }
+
+  /* ---- 大盘与风格 ---- */
+  var mc = (m.indices || []).map(function(x){
+    return rpChip(x.name, rpFmt(x.close, 2) + ' ' + rpSgn(x.chg, 2));
+  }).join('');
+  if (m.up != null) mc += rpChip('涨 / 跌 / 平', m.up + ' / ' + m.down + ' / ' + (m.flat == null ? '—' : m.flat));
+  if (m.amount != null) mc += rpChip('全 A 成交', rpFmt(m.amount / 1e8, 0) + ' 亿（前 ' + rpFmt(m.amount_prev, 0) + ' 亿）');
+  if (m.style_spread != null) mc += rpChip('大小盘 19 日差', rpSgn(m.style_spread, 2) + ' / 5日均 ' + rpSgn(m.style_ma5, 2));
+  out.push('<div class="rp-sec"><h2>大盘与风格</h2>'
+    + (secs.market ? '<p>' + rpEsc(secs.market) + '</p>' : '')
+    + '<div class="rp-chips">' + mc + '</div></div>');
+
+  /* ---- 板块与情绪 ---- */
+  var ph = '';
+  if (rv){
+    var sc = Number(rv.score) || 0;
+    var pcl = sc < -1 ? 'no' : (sc <= 2 ? 'wait' : 'ok');
+    ph = ' <span class="rp-pill ' + pcl + '">' + rpEsc(rv.phase) + '</span>';
+  }
+  var sc2 = [];
+  if (rv){
+    var pm = rv.prem || {};
+    sc2.push(rpChip('情绪分', (rv.score > 0 ? '+' : '') + rv.score));
+    sc2.push(rpChip('涨停 / 炸板 / 跌停', rv.n_zt + ' / ' + rv.n_zb + ' / ' + rv.n_dt));
+    sc2.push(rpChip('炸板率', rpNum(rv.zb_rate, 1) + '%'));
+    sc2.push(rpChip('最高连板', rv.max_lbc + ' 板'));
+    sc2.push(rpChip('封成比中位', rpNum(rv.med_fcr, 2) + '（虚封 ' + Math.round(Number(rv.weak_rate) || 0) + '%）'));
+    sc2.push(rpChip('昨涨停溢价', rpSigned(pm.mean, 2) + '%'));
+    sc2.push(rpChip('红盘率 / 晋级率', Math.round(Number(pm.red_rate) || 0) + '% / ' + Math.round(Number(pm.advance_rate) || 0) + '%'));
+  } else {
+    if (s.zt != null) sc2.push(rpChip('涨停 / 炸板 / 跌停', s.zt + ' / ' + s.zb + ' / ' + s.dt));
+    if (s.zt_max_board != null) sc2.push(rpChip('最高连板', s.zt_max_board + ' 板'));
+    if (s.seal_rate != null) sc2.push(rpChip('封板率', Math.round(Number(s.seal_rate) * 100) + '%'));
+  }
+  var secExtra = '';
+  if (rv){
+    var th = (rv.themes || []).map(function(x){
+      return '<span class="it"><b>' + rpEsc(x.name) + '</b> ' + x.n + ' 家<i>最高 ' + x.maxlbc + ' 板</i></span>';
+    }).join('');
+    var top = (s.top || []).slice(0, 3).map(function(x){ return rpEsc(x.name) + ' ' + rpSgn(x.pct, 2); }).join('、');
+    var bot = (s.bottom || []).slice(0, 3).map(function(x){ return rpEsc(x.name) + ' ' + rpSgn(x.pct, 2); }).join('、');
+    if (th || top || bot){
+      secExtra = '<div class="rp-attn">'
+        + (th ? '<div class="rp-ab"><em>题材主线（涨停家数）</em><div>' + th + '</div></div>' : '')
+        + ((top || bot) ? '<div class="rp-ab"><em>行业涨跌（新浪行业口径）</em><div>'
+            + (top ? '<span class="it"><b>领涨</b> ' + top + '</span>' : '')
+            + (bot ? '<span class="it"><b>领跌</b> ' + bot + '</span>' : '')
+            + '</div></div>' : '')
+        + '</div>';
+    }
+  }
+  out.push('<div class="rp-sec"><h2>板块与情绪' + ph + '</h2>'
+    + (secs.sectors ? '<p>' + rpEsc(secs.sectors) + '</p>' : '')
+    + (sc2.length ? '<div class="rp-chips">' + sc2.join('') + '</div>' : '')
+    + secExtra + '</div>');
+
+  /* ---- ETF 与基金 ---- */
+  var b = e.breadth || {}, pool = e.pool || {}, ev = e.events || {}, v = e.valuation || {};
+  var g = e.groups || {}, flow = e.flow || {};
+  var ec = [];
+  if (e.n != null) ec.push(rpChip('权益 ETF', rpFmt(e.n, 0) + ' 只'));
+  if (b.up != null) ec.push(rpChip('涨 / 跌', b.up + ' / ' + b.down));
+  if (b.median != null) ec.push(rpChip('中位涨跌', rpSgn(b.median, 2)));
+  if (e.equity_amount != null) ec.push(rpChip('权益成交', rpFmt(e.equity_amount / 1e8, 0) + ' 亿'));
+  if (pool.n){
+    ec.push(rpChip('位置中位', pool.median + '（0=新低）'));
+    ec.push(rpChip('低位 <20 / 高位 >80', pool.low + ' / ' + pool.high));
+    ec.push(rpChip('一年新高 / 新低', pool.hi250 + ' / ' + pool.lo250));
+    ec.push(rpChip('放量 ≥1.3x', pool.vr13 + ' 只'));
+  }
+  var blocks = [];
+  if (pool.n){
+    blocks.push('<div class="rp-ab"><em>位置诊断 · 代表池 ' + pool.n + ' 只（基线 ' + rpEsc(pool.date) + '）</em><div>'
+      + '<span class="it">中位位置 <b>' + pool.median + '</b>（0=新低）· 低位&lt;20 ' + pool.low + ' / 高位&gt;80 ' + pool.high + '</span>'
+      + '<span class="it">一年新高 ' + pool.hi250 + ' / 新低 ' + pool.lo250 + ' ｜ 20日新高 ' + pool.hi20 + ' / 新低 ' + pool.lo20 + '</span>'
+      + '<span class="it">站上MA20 ' + pool.ma20_above + '（刚上 ' + pool.ma20_up + ' / 刚破 ' + pool.ma20_dn + '）· 连阳3+ ' + pool.streak_up + ' / 连阴3+ ' + pool.streak_dn + '</span>'
+      + '</div></div>');
+  }
+  if (ev.volume && ev.volume.length){
+    blocks.push('<div class="rp-ab"><em>今日异动 · 放量（成交 ÷ 20 日均额，≥1.3x，成交≥1亿）</em><div>'
+      + ev.volume.map(function(x){
+          return '<span class="it"><b>' + rpEsc(x.name) + '</b> ' + rpSgn(x.chg, 2) + '<i>' + rpNum(x.vr, 2) + 'x · ' + rpNum(x.amount / 1e8, 1) + '亿</i></span>';
+        }).join('')
+      + '</div></div>');
+  }
+  if ((ev.hi20 && ev.hi20.length) || (ev.lo250 && ev.lo250.length) || (ev.ma20_dn && ev.ma20_dn.length)){
+    var hh = (ev.hi20 || []).slice(0, 4).map(function(x){
+      return '<b>' + rpEsc(x.name) + '</b> ' + rpSgn(x.chg, 2) + '<i>' + (x.pos == null ? '' : Math.round(x.pos)) + '</i>';
+    }).join('、');
+    var ll = (ev.lo250 || []).slice(0, 3).map(function(x){ return '<b>' + rpEsc(x.name) + '</b> ' + rpSgn(x.chg, 2); }).join('、');
+    var md = (ev.ma20_dn || []).slice(0, 3).map(function(x){
+      return '<b>' + rpEsc(x.name) + '</b> ' + rpSgn(x.chg, 2) + '<i>' + Math.round(Number(x.amount) / 1e8) + '亿</i>';
+    }).join('、');
+    blocks.push('<div class="rp-ab"><em>今日异动 · 突破 / 破位（括号内为位置）</em><div>'
+      + (hh ? '<span class="it"><b>20日新高</b> ' + hh + '</span>' : '')
+      + (ll ? '<span class="it"><b>一年新低</b> ' + ll + '</span>' : '')
+      + (md ? '<span class="it"><b>刚跌破MA20</b> ' + md + '</span>' : '')
+      + '</div></div>');
+  }
+  if (v.low || v.high){
+    var vlo = (v.low || []).slice(0, 4).map(function(x){ return '<b>' + rpEsc(x.name) + '</b><i>' + rpNum(x.p5, 1) + '%</i>'; }).join('、');
+    var vhi = (v.high || []).slice(0, 4).map(function(x){ return '<b>' + rpEsc(x.name) + '</b><i>' + rpNum(x.p5, 0) + '%</i>'; }).join('、');
+    blocks.push('<div class="rp-ab"><em>估值分位（关联指数 5 年 PE 分位，' + rpEsc(v.date || '') + '）</em><div>'
+      + (vlo ? '<span class="it"><b>低分位 ' + v.low_n + ' 只</b> ' + vlo + '</span>' : '')
+      + (vhi ? '<span class="it"><b>高分位 ' + v.high_n + ' 只</b> ' + vhi + '</span>' : '')
+      + '</div></div>');
+  }
+  var eAtt = blocks.length ? '<div class="rp-attn">' + blocks.join('') + '</div>' : '';
+
+  var gHtml = '';
+  if ((g.top && g.top.length) || (g.bottom && g.bottom.length)){
+    var trs = '';
+    (g.top || []).slice(0, 5).forEach(function(x){
+      trs += '<tr><td>' + rpEsc(x.name) + '</td><td class="r">' + rpSgn(x.chg, 2) + '</td><td class="r">' + rpNum(x.amt, 1) + '</td><td class="r">' + x.n + '</td></tr>';
+    });
+    (g.bottom || []).slice(0, 5).forEach(function(x){
+      trs += '<tr><td>' + rpEsc(x.name) + '</td><td class="r">' + rpSgn(x.chg, 2) + '</td><td class="r">' + rpNum(x.amt, 1) + '</td><td class="r">' + x.n + '</td></tr>';
+    });
+    gHtml = '<table class="rp-tbl"><tr><th>赛道（板块地图口径，同指数去重）</th><th class="r">成交额加权涨跌</th><th class="r">成交(亿)</th><th class="r">只数</th></tr>' + trs + '</table>';
+  }
+
+  var fHtml = '';
+  function rpFlow(arr){
+    return (arr || []).map(function(x){
+      var net = Number(x.net) || 0;
+      var s5 = x.net5 == null ? '' : '<i>5日 ' + rpSigned(x.net5, 1) + '</i>';
+      return '<span class="it"><b>' + rpEsc(x.name) + '</b> <span class="' + (net > 0 ? 'up' : 'down') + ' num">' + rpSigned(net, 1) + '亿</span>' + s5 + '</span>';
+    }).join('');
+  }
+  if (flow.in || flow.out){
+    fHtml = '<div class="rp-attn">'
+      + '<div class="rp-ab"><em>份额净申购 · ' + rpEsc(flow.date || 'T-1') + '（T-1）</em><div>' + rpFlow(flow.in) + '</div></div>'
+      + '<div class="rp-ab"><em>份额净赎回 · ' + rpEsc(flow.date || 'T-1') + '（T-1）</em><div>' + rpFlow(flow.out) + '</div></div>'
+      + '</div>';
+  }
+  out.push('<div class="rp-sec"><h2>ETF 与基金</h2>'
+    + (secs.etf ? '<p>' + rpEsc(secs.etf) + '</p>' : '')
+    + (ec.length ? '<div class="rp-chips">' + ec.join('') + '</div>' : '')
+    + eAtt + gHtml + fHtml + '</div>');
+
+  /* ---- 微盘择时 ---- */
+  var hf = h.conditions || {}, ov = hf.oversold || {}, fd = hf.funds || {}, cf = hf.confirm || {}, cr = hf.crisis || {};
+  var stc = h.status_code === 'long' ? 'ok' : (h.status_code === 'locked_top' ? 'wait' : 'no');
+  var stPill = '<span class="rp-pill ' + stc + '">' + rpEsc(h.status || '—') + '</span>';
+  var condRows = '';
+  function rpCrow(layer, cur, th, ok){
+    return '<tr><td><b>' + layer + '</b></td><td>' + cur + '</td><td>' + th + '</td><td>'
+      + '<span class="rp-pill ' + (ok ? 'ok' : 'no') + '">' + (ok ? '满足' : '未满足') + '</span></td></tr>';
+  }
+  var trendRow = '';
+  if (h.ma15 != null){
+    var dist = Number(h.dist_ma15) * 100;
+    trendRow = '<tr><td><b>趋势锚</b>（MA15）</td><td>收 ' + rpFmt(h.index && h.index.close, 0) + '，MA15 ' + rpFmt(h.ma15, 0)
+      + '，' + (dist < 0 ? '低 ' : '高 ') + Math.abs(dist).toFixed(1) + '%</td><td>收盘 &gt; MA15 才持有</td><td>'
+      + '<span class="rp-pill ' + (h.status_code === 'long' ? 'ok' : 'no') + '">' + (h.status_code === 'long' ? '站上' : '未站上') + '</span></td></tr>';
+  }
+  if (h.conditions){
+    condRows += rpCrow('普通底部·超跌',
+      'dd60 ' + rpNum(Number(ov.dd60) * 100, 1) + '% · MA20 偏离 ' + rpNum(Number(ov.dev20) * 100, 1) + '% · RSI7 ' + rpNum(ov.rsi7, 1),
+      'dd60&lt;-10%、偏离&lt;-3%、RSI7≤45（10日记忆）', !!ov.ok);
+    condRows += rpCrow('普通底部·资金',
+      '广度两日均 ' + rpNum(Number(fd.fb_2d) * 100, 1) + '% · 改善 ' + rpNum(Number(fd.fb_imp) * 100, 1) + '% · 净流入率两日均 ' + rpNum(Number(fd.mnr_2d) * 100, 1) + '%',
+      '≥55% · ≥+5% · &gt;0', !!fd.ok);
+    condRows += rpCrow('普通底部·价格确认',
+      '收盘 ' + rpFmt(h.index && h.index.close, 0) + '，前 ' + h.confirm_n + ' 日高 ' + rpFmt(cf.level, 0) + '（差 ' + rpSigned(Number(cf.need) * 100, 1) + '%）',
+      '收盘 &gt; 前 ' + h.confirm_n + ' 日最高（' + (h.confirm_n === 3 ? '小盘占优' : '大盘占优') + '）', !!cf.ok);
+    condRows += rpCrow('危机型底部',
+      'dd60 ' + rpNum(Number(ov.dd60) * 100, 1) + '% · 偏离 ' + rpNum(Number(ov.dev20) * 100, 1) + '% · 当日 ' + rpSigned(Number(cr.ret) * 100, 2) + '%',
+      'dd60≤-35%（约 ' + rpNum(Number(cr.dd_level) / 1e4, 1) + ' 万）· 偏离≤-20%（约 ' + rpNum(Number(cr.dev_level) / 1e4, 1) + ' 万）· 当日≥+5%', !!cr.ok);
+  }
+  var lv = '';
+  if (h.ma15 != null){
+    lv = '<div class="rp-lv">'
+      + '<div class="lv"><em>MA15 趋势线</em><b>' + rpFmt(h.ma15, 0) + '</b><i>现价下方 ' + Math.abs(Number(h.dist_ma15) * 100).toFixed(1) + '%</i></div>'
+      + '<div class="lv"><em>底部确认位（前' + h.confirm_n + '日高）</em><b>' + rpFmt(cf.level, 0) + '</b><i>还需 ' + rpSigned(Number(cf.need) * 100, 1) + '%</i></div>'
+      + '<div class="lv"><em>危机型参考位</em><b>' + rpNum(Number(cr.dd_level) / 1e4, 1) + ' 万</b><i>dd60/偏离双门槛约 42 万</i></div>'
+      + '<div class="lv"><em>顶部锁定</em><b>' + rpEsc((h.lock || {}).until || '—') + '</b><i>锁定期满 ' + rpEsc((h.lock || {}).reeval || '—') + ' 再评估（剩 ' + ((h.lock || {}).left == null ? '—' : h.lock.left) + ' 日）</i></div>'
+      + '</div>';
+  }
+  out.push('<div class="rp-sec"><h2>微盘择时 ' + stPill + '</h2>'
+    + '<div class="rp-status"><span class="big">' + rpFmt(h.index && h.index.close, 0) + '</span>'
+    + '<span>' + rpSgn(Number(h.index && h.index.ret) * 100, 2) + '</span>'
+    + '<span style="font-size:var(--fs-xs);color:var(--txt3)">万得微盘股指数 8841431.WI · 自编 400 ' + rpSgn(Number(h.eq_ret) * 100, 2) + '</span></div>'
+    + (secs.microcap ? '<p>' + rpEsc(secs.microcap) + '</p>' : '')
+    + (condRows ? '<table class="rp-tbl"><tr><th style="width:20%">层级</th><th style="width:32%">当前</th><th style="width:32%">阈值</th><th>判定</th></tr>' + trendRow + condRows + '</table>' : '')
+    + lv + '</div>');
+
+  out.push('<div class="rp-note">' + rpEsc(t.disclaimer || '复现口径见 factor_lab/wp_timing/METHODOLOGY.md。') + '</div>');
+  out.push('<div class="rp-foot">ETF 看板 · 市场日报 · 仅作复盘记录，不构成投资建议</div>');
+
+  var body = document.getElementById('rpBody');
+  if (body) body.innerHTML = out.join('');
+}
+
 /* /research 走独立页面：同一个 HTML，只是把因子面板提到文档流里。
    URL 直接可分享，也不占一个弹窗的注意力。 */
 var _pn = location.pathname;
@@ -13919,6 +14357,7 @@ var RS_MODE = (_pn === '/research' || _pn === '/research/' || _pn === '/r' || _p
 /* /help 也共用这份 HTML，但与 /research 走同一套独立页形态：hsmode 把 .wrap
    整个收起，#hsMask 以静态流铺开。说明页不发任何行情请求，接口全挂也不会白屏。 */
 var HELP_MODE = (_pn === '/help' || _pn === '/help/' || _pn === '/h' || _pn === '/h/');
+var RP_MODE = (_pn === '/report' || _pn === '/report/' || _pn === '/rp' || _pn === '/rp/');
 
 if (HELP_MODE){
   document.body.classList.add('hsmode');
@@ -13929,6 +14368,10 @@ if (HELP_MODE){
   renderRs();
   document.getElementById('rsMask').classList.add('on');
   pullResearch();
+} else if (RP_MODE){
+  document.body.classList.add('rpmode');
+  document.title = '市场日报 · ETF 全市场';
+  rpInit();
 } else {
   pullWatch();
   loadShares();          // 与全量行情并行：它是独立接口，别等 loadFull 回来
