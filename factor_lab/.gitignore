@@ -1,6 +1,8 @@
 __pycache__/
 *.pyc
 *.parquet
+!wp_timing/daily_extra.parquet
+!wp_timing/meta_extra.parquet
 out_*.csv
 out_*.json
 lab_data.json
