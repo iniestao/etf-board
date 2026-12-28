@@ -7,31 +7,21 @@ jobs:
       - run: |
           pip install --quiet requests
           python3 - <<'PY'
-          import requests, time
+          import requests, time, json
           ut='b2884a393a59ad64002292a3e90d46a5'
-          q=dict(lmt='0',klt='101',secid='0.000001',fields1='f1,f2,f3,f7',
-                 fields2='f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65',
-                 ut=ut,_=int(time.time()*1000))
           hs={'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/81.0.4044.138 Safari/537.36',
               'Referer':'https://data.eastmoney.com/'}
-          urls=[
-           'https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get',
-           'https://push2.eastmoney.com/api/qt/stock/fflow/daykline/get',
-           'https://push2his.eastmoney.com/api/qt/stock/fflow/kline/get',
-           'https://push2.eastmoney.com/api/qt/stock/fflow/kline/get',
-           'https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get?cb=jQuery1124',
-          ]
-          for u in urls:
-              try:
-                  r=requests.get(u,params=q,headers=hs,timeout=15)
-                  t=r.text
-                  print(u.split('//')[1].split('?')[0], r.status_code, len(t), t[:120].replace('\n',' '))
-              except Exception as e:
-                  print(u.split('//')[1].split('?')[0],'ERR',type(e).__name__,str(e)[:80])
-          # datacenter guesses
-          for rn in ['RPT_STOCK_MONEYFLOW','RPT_A_MONEYFLOW','RPT_MF_STOCK','RPT_MUTUAL_STOCK_FUNDFLOW','RPT_DMSK_MONEYFLOW']:
-              try:
-                  r=requests.get('https://datacenter-web.eastmoney.com/api/data/v1/get',params={'reportName':rn,'columns':'ALL','pageSize':3},headers=hs,timeout=15)
-                  print(rn, r.status_code, len(r.text), r.text[:120].replace('\n',' '))
-              except Exception as e: print(rn,'ERR',str(e)[:80])
+          for secid in ['0.000001','0.300536','1.600000']:
+              for attempt in range(2):
+                  p=dict(cb='jQuery1',lmt='0',klt='101',secid=secid,fields1='f1,f2,f3,f7',
+                         fields2='f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65',
+                         ut=ut,_=int(time.time()*1000))
+                  try:
+                      r=requests.get('https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get',params=p,headers=hs,timeout=20)
+                      t=r.text; a=t.find('('); b=t.rfind(')'); j=json.loads(t[a+1:b])
+                      d=j.get('data') or {}; k=d.get('klines') or []
+                      print(secid, r.status_code, len(t), d.get('name'), 'n=',len(k), (k[0][:40] if k else None), (k[-1][:40] if k else None))
+                      break
+                  except Exception as e:
+                      print(secid, 'attempt', attempt, 'ERR', type(e).__name__, str(e)[:100])
           PY
