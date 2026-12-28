@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>自编微盘 400（v2）· 日 K 线（2016-12-27 → 2026-12-25）</title>
+<style>
+:root{--bg:#f4f6fa;--card:#fff;--ink:#1a2332;--mut:#5b6b82;--line:#e3e8f0;--blue:#2563eb;--red:#c53030}
+*{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--ink);font-family:'Noto Sans CJK SC','Microsoft YaHei',system-ui,sans-serif;line-height:1.65}
+.wrap{max-width:1240px;margin:0 auto;padding:0 22px 60px}
+header{background:linear-gradient(135deg,#0f2b5b,#1e4e8c 55%,#2563eb);color:#fff;padding:38px 22px 32px;margin-bottom:24px}
+header .wrap{padding:0 22px} h1{margin:0 0 8px;font-size:26px}
+.sub{opacity:.88;font-size:14.5px} .kpis{display:flex;gap:14px;margin-top:20px;flex-wrap:wrap}
+.kpi{background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.22);border-radius:12px;padding:12px 18px;min-width:0;flex:1 1 168px}
+header code{background:rgba(255,255,255,.18);color:#fff}
+.kpi b{display:block;font-size:24px;line-height:1.2} .kpi span{font-size:12.5px;opacity:.86} .kpi em{display:block;font-size:11.5px;opacity:.7;font-style:normal;margin-top:2px}
+h2{font-size:21px;margin:34px 0 14px;padding-left:11px;border-left:5px solid var(--blue)}
+h3{font-size:15px;margin:18px 0 8px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px 22px;box-shadow:0 2px 8px rgba(20,40,80,.04);margin-bottom:18px}
+.quote{background:#fff8e6;border-left:4px solid #d69e2e;padding:12px 16px;border-radius:8px;margin:12px 0;font-size:14.5px}
+.good{background:#f0fdf4;border-left:4px solid #16a34a;padding:12px 16px;border-radius:8px;margin:12px 0;font-size:14.5px}
+table{width:100%;border-collapse:collapse;font-size:13px;background:#fff}
+th{background:#eef3fb;color:#203a5c;text-align:left;padding:8px 9px;border-bottom:2px solid #d7e2f2;white-space:nowrap}
+td{padding:7px 9px;border-bottom:1px solid #eef1f6;vertical-align:top}
+tr:hover td{background:#f7faff}
+code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;background:#f1f5f9;padding:1px 5px;border-radius:4px}
+pre{background:#0f1e33;color:#dbe6f5;border-radius:10px;padding:14px 16px;font-size:12.5px;overflow-x:auto;line-height:1.7;margin:10px 0}
+pre .n{color:#7ee2b8} pre .c{color:#8fa3bd}
+ul{margin:8px 0 8px 18px;padding:0} li{margin:6px 0}
+.muted{color:var(--mut);font-size:13px}
+.bad{color:var(--red);font-weight:600} .ok{color:#166534;font-weight:600}
+.scroll{overflow-x:auto} .hl{background:#f0fdf4 !important}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 10px}
+.bar .lab{font-size:12.5px;color:var(--mut);margin-right:2px}
+.sep{flex:1}
+.btn{background:#fff;border:1px solid #cfd8e6;border-radius:8px;padding:5px 12px;font-size:13px;cursor:pointer;color:#203a5c}
+.btn:hover{border-color:#8fb0e8}
+.btn.on{background:#2563eb;border-color:#2563eb;color:#fff}
+.two{display:flex;gap:16px;flex-wrap:wrap} .two>div{flex:1;min-width:420px}
+footer{color:var(--mut);font-size:12.5px;margin-top:30px;padding-top:14px;border-top:1px solid var(--line)}
+</style></head><body>
+
+<header><div class="wrap">
+<h1>自编微盘 400（v2）· 日 K 线</h1>
+<div class="sub">沪深全 A 5,338 只 · 每日剔除 ST 后按 point-in-time 总市值取最小 400 只 · 等权 · 收盘再平衡 · 后复权 · 2016-12-27 → 2026-12-25（2,426 个交易日）
+· 与万得微盘股指数 8841431.WI 日收益相关 0.9993 · 数据 <code>stocks.db</code> + 东财 F10 股本变动史 + 新浪 <code>hisdata_klc2</code>（2,076 只成分股）· <code>wp_timing/build_kline_v2.py</code></div>
+<div class="kpis">__KPI__
+</div>
+</div></header>
+
+<main class="wrap">
+
+<div class="panel">
+  <div class="bar">
+    <span class="lab">区间</span>
+    <button class="btn" data-r="1">近 1 年</button>
+    <button class="btn" data-r="3">近 3 年</button>
+    <button class="btn on" data-r="5">近 5 年</button>
+    <button class="btn" data-r="0">全部</button>
+    <span class="sep"></span>
+    <span class="lab">影线</span>
+    <button class="btn on" data-c="1">校准（默认）</button>
+    <button class="btn" data-c="0">原始合成（上界）</button>
+  </div>
+  <div id="kl" style="width:100%;height:660px"></div>
+  <p class="muted">红涨绿跌。上格：日 K（实体=开→收，影线=全日高低），叠 MA5 / MA15 / MA60；下格：成分成交额合计（亿元）。
+  影线是两个版本：<b>校准版</b>把成分高低点的均值按国证 2000 的影线比例缩了（×0.13 / ×0.22），否则上界会虚高，说明见下文。</p>
+</div>
+
+<h2>年度表现</h2>
+<div class="panel scroll">
+<table><thead><tr><th>年份</th><th>自编微盘 400</th><th>万得微盘股</th><th>差</th><th>日均振幅（校准）</th><th>年内最大回撤</th><th>年末点位</th></tr></thead>
+<tbody>
+__TABLE__
+</tbody></table>
+<p class="muted">2016 年只有 4 个交易日不列；2026 年截至 12-25。全期一行的「差」是累计差（pp）。</p>
+</div>
+
+<h2>编得准不准：自编 vs 万得（归一 100，对数轴）</h2>
+<div class="panel">
+  <div id="cmp" style="width:100%;height:330px"></div>
+  <p class="muted">日收益相关 0.9993、年跟踪误差 1.05%（v1 是 0.9922 / 3.9%）。差异只剩 2020（+6.3pp）、2021（+3.9pp）和 2026（−1.4pp），其余年份都在 ±2pp 内：
+  两者都是每日等权，样本空间、ST 剔除、总市值都按万得口径重建（见《自编微盘400 vs 万得微盘_对比细节》报告），净值曲线基本重合。</p>
+</div>
+
+<h2>极端的 5 天</h2>
+<div class="panel" style="max-width:720px">
+<div class="scroll"><table><thead><tr><th>大涨日</th><th>涨幅</th><th>大跌日</th><th>跌幅</th></tr></thead><tbody>
+__EXT__
+</tbody></table></div>
+<p class="muted">全在 2024–2025：2024-02 微盘流动性冲击、2024-09-30 政策反弹、2025-04-07 关税日。</p>
+</div>
+
+<h2>怎么编的（口径）</h2>
+<div class="panel">
+<h3>1. 成分与权重 —— 和 panel_v2_full.csv 的 proxy_ret 同一条线</h3>
+<ul>
+<li>样本：沪深全 A <b>5,338 只</b>（补齐了之前缺的 991 只，含已退市股），每日剔除 ST/*ST/退市警示，按 <b>point-in-time 总市值</b>取最小的 400 只（上市满 60 个交易日、当日有成交）；<b>次日等权</b>持有，每日收盘再平衡。</li>
+<li>总市值：<code>mcap_t = close_t × 总股本_t</code>（东财 F10 股本变动史 53 万条，按变动日向前填充；与 2026-12-17 快照中位偏差 0.00%）。</li>
+<li>ST 区间：深市用交易所简称变更表（935 段 / 691 只，精确）；沪市用曾用名 + 风险警示公告还原（254 段 / 222 只，公告日≈生效日）。</li>
+<li>停牌/无行情的成分当天剔除、权重再归一；收益落在实现日（用 t−1 收盘确定的成分算 t 日收益）。</li>
+</ul>
+<h3>2. 开/高/低怎么来（stocks.db 只有 close，没有 OHLC）</h3>
+<p style="font-size:14px">从新浪 <code>hisdata_klc2/klc_kl.js</code> 抓了 2,076 只「曾经进过成分」的股票全历史未复权 OHLC（<code>fetch_ohlc.mjs</code>），再用
+<code>f_t = close_adj / close</code> 逐日复权（与 stocks.db 的后复权价严格对齐）：</p>
+<pre><span class="c"># 对 t 日、t−1 日收盘的成员做等权平均（与 close 的算法完全一致）</span>
+open_t  = close_<span class="n">t-1</span> × ( 1 + mean_i( open_i,t  / close_adj_i,<span class="n">t-1</span> − 1 ) )
+high_t  = close_<span class="n">t-1</span> × ( 1 + mean_i( high_i,t  / close_adj_i,<span class="n">t-1</span> − 1 ) )
+low_t   = close_<span class="n">t-1</span> × ( 1 + mean_i( low_i,t   / close_adj_i,<span class="n">t-1</span> − 1 ) )
+close_t = close_<span class="n">t-1</span> × ( 1 + proxy_ret_t )        <span class="c"># 直接取 panel.csv</span></pre>
+<p class="muted">校验收敛：close 与 panel 的 proxy_close 偏差 0.0；high ≥ max(open, close)、low ≤ min(open, close) 全部满足，共 2,426 根。</p>
+
+<h3>3. 为什么影线要校准</h3>
+<div class="quote"><code>mean(high)</code> 不是「同一时刻的指数高点」，是<b>每个成分各自最高点的均值</b> → 数学上是真实高点的上界。
+对照同区间国证 2000（399303）：上影中位 <b>0.17%</b>、下影 <b>0.25%</b>（实体 0.80%）；我们合成的是 <b>1.26% / 1.12%</b>（实体 0.88%）。
+→ 校准版把上影 ×0.13、下影 ×0.22（只缩影线，不动开、收、实体）。原始版随时可切。</div>
+<p class="muted">校准后日均振幅从 3.43% 落到 1.31%，跟国证 2000 的 1.46% 一个量级；这是「看起来像真指数」的尺度，不是真实数据。</p>
+</div>
+
+<h2>读数注意</h2>
+<div class="panel">
+<ul>
+<li><b>交易日历</b>：stocks.db 有 3 天不在万得微盘的日历里（2021-06-27 是个周日、2026-08-21、2026-08-31）→ 已剔除，剩 2,426 天与 panel 严格对齐；
+　panel 里 2021-06-28 的 <code>proxy_ret</code> 原本是 NaN（受那行错日期拖累），K 线里 close 取 level 口径，不影响。</li>
+<li><b>止点 2026-12-25</b>：stocks.db 的基线是 2026-11-06 快照，之后的日线增量每天推到 <code>factor-data</code> 分支、不会自动回写本地库；已用 <code>factor_lab/update_stocks.sh</code> 合到 12-25。续更新的步骤：<code>update_stocks.sh</code> → <code>build_panel_v2.py</code> → <code>build_kline_v2.py</code> → <code>build_kline_report_v2.py</code>。</li>
+<li><b>成分是 point-in-time 总市值</b>（当年真实股本，含增发/解禁/回购），不再用快照回推；剩下唯一的近似在沪市 ST 区间（公告推断）。</li>
+<li><b>换手极高</b>：每日等权再平衡 400 只，换手不像真实指数；这套数字只配当「微盘状态」变量（择时输入），不要当业绩。</li>
+</ul>
+</div>
+
+<footer>
+脚本：<code>wp_timing/fetch_ohlc.mjs</code> → <code>wp_timing/build_kline_v2.py</code> → <code>wp_timing/build_kline_report_v2.py</code>；
+数据：<code>wp_timing/wp_kline_v2.csv</code>（2,426 行 OHLC + MA + amount）。2026-12-28。
+</footer>
+
+</main>
+
+<script>__ECHARTS__</script>
+<script>
+const D = __DATA__;
+const n = D.dates.length;
+const UP = '#c0392b', DN = '#2e7d5b';
+let cal = true;
+
+const chart = echarts.init(document.getElementById('kl'));
+
+function candles() {
+  const out = [];
+  for (let i = 0; i < n; i++) out.push([D.o[i], D.c[i], cal ? D.lc[i] : D.lr[i], cal ? D.hc[i] : D.hr[i]]);
+  return out;
+}
+
+function fmt(ps) {
+  const i = ps[0].dataIndex;
+  const chg = D.ret[i] || 0;
+  const hi = cal ? D.hc[i] : D.hr[i], lo = cal ? D.lc[i] : D.lr[i];
+  const c = chg >= 0 ? '#ff9a8a' : '#7ee2b8';
+  return '<b>' + D.dates[i] + '</b><br/>'
+    + '开 ' + D.o[i].toFixed(0) + '　收 <b>' + D.c[i].toFixed(0) + '</b>　<span style="color:' + c + '">' + (chg * 100).toFixed(2) + '%</span><br/>'
+    + '高 ' + hi.toFixed(0) + '　低 ' + lo.toFixed(0) + '　振幅 ' + ((hi - lo) / (D.c[i] / (1 + chg)) * 100).toFixed(2) + '%<br/>'
+    + '成交额 ' + D.amt[i].toFixed(0) + ' 亿';
+}
+
+chart.setOption({
+  animation: false,
+  legend: {top: 0, left: 6, data: ['K线', 'MA5', 'MA15', 'MA60'], textStyle: {color: '#5b6b82', fontSize: 12}},
+  tooltip: {trigger: 'axis', axisPointer: {type: 'cross'}, borderWidth: 0,
+            backgroundColor: 'rgba(15,30,51,.94)', textStyle: {color: '#fff', fontSize: 12}, formatter: fmt},
+  axisPointer: {link: [{xAxisIndex: 'all'}]},
+  grid: [{left: 58, right: 18, top: 36, height: 410}, {left: 58, right: 18, top: 486, height: 96}],
+  xAxis: [
+    {type: 'category', data: D.dates, boundaryGap: true, axisTick: {show: false},
+     axisLine: {lineStyle: {color: '#d3dae6'}}, axisLabel: {color: '#7a879b', fontSize: 11}},
+    {type: 'category', gridIndex: 1, data: D.dates, axisTick: {show: false}, axisLabel: {show: false},
+     axisLine: {lineStyle: {color: '#d3dae6'}}}
+  ],
+  yAxis: [
+    {scale: true, axisTick: {show: false}, axisLine: {show: false}, axisLabel: {color: '#7a879b', fontSize: 11},
+     splitLine: {lineStyle: {color: '#eef1f6'}}},
+    {gridIndex: 1, scale: true, splitNumber: 2, axisTick: {show: false}, axisLine: {show: false},
+     axisLabel: {color: '#7a879b', fontSize: 10}, splitLine: {show: false}}
+  ],
+  dataZoom: [
+    {type: 'inside', xAxisIndex: [0, 1], startValue: D.zoom['5'], endValue: n - 1},
+    {type: 'slider', xAxisIndex: [0, 1], top: 600, height: 24, startValue: D.zoom['5'], endValue: n - 1,
+     borderColor: '#dfe5ef', fillerColor: 'rgba(37,99,235,.12)', textStyle: {color: '#7a879b', fontSize: 10}}
+  ],
+  series: [
+    {name: 'K线', type: 'candlestick', data: candles(), barMaxWidth: 8,
+     itemStyle: {color: UP, color0: DN, borderColor: UP, borderColor0: DN}},
+    {name: 'MA5', type: 'line', data: D.ma5, symbol: 'none', lineStyle: {width: 1, color: '#f59e0b'}, itemStyle: {color: '#f59e0b'}},
+    {name: 'MA15', type: 'line', data: D.ma15, symbol: 'none', lineStyle: {width: 1, color: '#2563eb'}, itemStyle: {color: '#2563eb'}},
+    {name: 'MA60', type: 'line', data: D.ma60, symbol: 'none', lineStyle: {width: 1, color: '#7c3aed', opacity: .85}, itemStyle: {color: '#7c3aed'}},
+    {name: '成交额', type: 'bar', xAxisIndex: 1, yAxisIndex: 1, data: D.amt, barWidth: '62%',
+     itemStyle: {color: function (p) { return D.c[p.dataIndex] >= D.o[p.dataIndex] ? 'rgba(192,57,43,.45)' : 'rgba(46,125,91,.45)'; }}}
+  ]
+});
+
+document.querySelectorAll('[data-r]').forEach(function (b) {
+  b.onclick = function () {
+    document.querySelectorAll('[data-r]').forEach(function (x) { x.classList.remove('on'); });
+    b.classList.add('on');
+    const k = b.dataset.r, s = k === '0' ? 0 : D.zoom[k];
+    chart.dispatchAction({type: 'dataZoom', startValue: s, endValue: n - 1});
+  };
+});
+document.querySelectorAll('[data-c]').forEach(function (b) {
+  b.onclick = function () {
+    document.querySelectorAll('[data-c]').forEach(function (x) { x.classList.remove('on'); });
+    b.classList.add('on');
+    cal = b.dataset.c === '1';
+    chart.setOption({series: [{name: 'K线', data: candles()}]});
+  };
+});
+
+const cmp = echarts.init(document.getElementById('cmp'));
+cmp.setOption({
+  animation: false,
+  legend: {top: 0, left: 6, data: ['自编微盘 400', '万得微盘股指数'], textStyle: {color: '#5b6b82', fontSize: 12}},
+  tooltip: {trigger: 'axis', valueFormatter: function (v) { return v == null ? '-' : v.toFixed(0); }},
+  grid: {left: 52, right: 18, top: 34, height: 250},
+  xAxis: {type: 'category', data: D.dates, axisTick: {show: false}, axisLine: {lineStyle: {color: '#d3dae6'}},
+          axisLabel: {color: '#7a879b', fontSize: 11}},
+  yAxis: {type: 'log', min: 60, max: 800, axisLabel: {color: '#7a879b', fontSize: 11},
+          splitLine: {lineStyle: {color: '#eef1f6'}}},
+  series: [
+    {name: '自编微盘 400', type: 'line', data: D.pn, symbol: 'none', lineStyle: {width: 1.6, color: '#2563eb'}},
+    {name: '万得微盘股指数', type: 'line', data: D.wn, symbol: 'none', lineStyle: {width: 1.3, color: '#94a3b8'}}
+  ]
+});
+
+window.addEventListener('resize', function () { chart.resize(); cmp.resize(); });
+</script>
+</body></html>
