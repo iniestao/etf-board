@@ -516,10 +516,18 @@ def fetch_microcap(snap: pd.DataFrame, d: Date) -> dict:
     sel = codes[mem[pos]]
 
     s = snap.set_index("code").reindex(sel)
-    chg = s["changepercent"].to_numpy() / 100.0
+    chg = pd.to_numeric(s["changepercent"], errors="coerce").to_numpy() / 100.0
     valid = np.isfinite(chg) & (s["trade"].to_numpy() > 0)
     eq_ret = float(np.nanmean(chg[valid]))
     amt_sum = float(np.nansum(s["amount"].to_numpy()[valid]))
+
+    # 成分 high/low 相对昨收的等权比：没有 Wind 真 OHLC 时合成 8841431 的高低价
+    hi = pd.to_numeric(s["high"], errors="coerce").to_numpy()
+    lo = pd.to_numeric(s["low"], errors="coerce").to_numpy()
+    st = pd.to_numeric(s["settlement"], errors="coerce").to_numpy()
+    okhl = valid & np.isfinite(hi) & np.isfinite(lo) & np.isfinite(st) & (st > 0)
+    hi_ratio = float(np.nanmean(hi[okhl] / st[okhl])) if okhl.any() else float("nan")
+    lo_ratio = float(np.nanmean(lo[okhl] / st[okhl])) if okhl.any() else float("nan")
 
     def sym(c):
         return ("sh" if c[0] in "65" or c.startswith("9") else "sz") + c
@@ -558,6 +566,7 @@ def fetch_microcap(snap: pd.DataFrame, d: Date) -> dict:
     diffusion = float((r20 > 0).mean())
 
     return {"n_member": int(valid.sum()), "eq_ret": eq_ret, "amt_sum": amt_sum,
+            "hi_ratio": hi_ratio, "lo_ratio": lo_ratio,
             "flow_breadth": fb, "main_net_ratio": mnr,
             "net_sum": float(net_ok.sum()) if len(net_ok) else 0.0,
             "diffusion": diffusion, "flow_valid": int(ok.sum())}
@@ -570,13 +579,12 @@ def huafu_status(d: Date, micro: dict) -> dict:
         raise SystemExit(f"huafu_factors.csv 最新只到 {f.index[-1].date()}，先更新 Wind 指数")
     row = f.iloc[-1]
     c = float(row["close"])
-    fp = pd.read_csv(HERE / "flow_proxy.csv", index_col=0, parse_dates=True)
-    prev = fp.iloc[-1]
+    # 资金流三项直接取因子表当日行（update_factors 已按 sprint 公式算好，
+    # 含今日 fb/mnr 的 2 日均值与 5 日改善，口径一致）
     fb, mnr = micro["flow_breadth"], micro["main_net_ratio"]
-    fb_2d = float(np.mean([fb, prev["fb"]]))
-    mnr_2d = float(np.mean([mnr, prev["mnr"]]))
-    prev5 = fp["fb"].iloc[-6:-1].mean()
-    fb_imp = float(fb - prev5)
+    fb_2d = float(row["fb_2d"])
+    mnr_2d = float(row["mnr_2d"])
+    fb_imp = float(row["fb_imp"])
 
     idx = fetch_indices()
     r19 = idx / idx.shift(19) - 1
@@ -585,7 +593,7 @@ def huafu_status(d: Date, micro: dict) -> dict:
     confirm_n = 3 if style_ma5 <= 0 else 5
 
     h = f["high"]
-    confirm_level = float(h.iloc[-confirm_n:].max())
+    confirm_level = float(h.iloc[-confirm_n - 1:-1].max())   # 前 N 日盘中最高（不含当日）
     max60 = float(f["close"].tail(60).max())
     crisis_dd_level = max60 * 0.65
     crisis_dev_level = float(row["ma20"]) * 0.80
@@ -603,8 +611,17 @@ def huafu_status(d: Date, micro: dict) -> dict:
     crisis_ok = (crisis_dd_level >= c) and (crisis_dev_level >= c) and (rsi7 <= 30) and (ret >= 0.05)
 
     sig = pd.read_csv(HERE / "huafu_signals.csv", parse_dates=["date"]).set_index("date")
-    trig = sig.index[sig["top_trigger"].fillna(False).to_numpy()]
-    last_top = trig[-1] if len(trig) else None
+    # 与回测一致：触发后锁 10 个交易日，锁定期内的连续触发不重置起点
+    tt = sig["top_trigger"].fillna(False).to_numpy()
+    trig = []
+    i = 0
+    while i < len(tt):
+        if tt[i]:
+            trig.append(sig.index[i])
+            i += 10
+        else:
+            i += 1
+    last_top = trig[-1] if trig else None
     lock_left, lock_until, re_eval = 0, None, None
     cal = list(f.index)
     cur = cal[-1]
@@ -699,7 +716,10 @@ def build(d: Date, review_path: str | None = None) -> dict:
             zt_top = [[x["name"], x["lbc"]] for x in review["high"]]
 
     micro = fetch_microcap(snap, d)
+    import update_factors as uf
+    fu = uf.update_daily(d, micro, idx)
     hf = huafu_status(d, micro)
+    hf["factor_update"] = fu
 
     out = {
         "date": ds,

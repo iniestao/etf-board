@@ -88,12 +88,20 @@
    - 快照源：新浪全 A（剔北交所）、新浪行业/ETF、东财涨跌停池、韭圈儿宽基指数、新浪个股资金流（400 只成分并发，7 秒）；ETF 指标复用看板缓存 `dist/etf_base.json`（T-1 位置基线，181 只同指数代表）、`dist/idx_pe.json`（关联指数 5 年 PE 分位）、`dist/shares/last.json`（T-1 份额）、`pipeline/index_map.json`（板块地图分类）
    - **板块与情绪**：取①的 `rv_payload.json`（周期定性/情绪分/炸板率/封成比/溢价/晋级率/梯队/题材）；①失败或没跑成时自动退回自己抓的涨跌停池数字、`review` 字段留空，**不阻塞日报**。`--review` 未给时依次找 `dist/daily-review/_data/`、`daily-review/_data/`（仓库下与上级目录）与 `REVIEW_PAYLOAD` 环境变量
    - **ETF 与基金**：全景（涨跌/中位/成交）＋位置诊断（250 日位置、新高新低、MA20 穿越、连阳连阴）＋今日异动（放量 ≥1.3x、突破/破位、领涨领跌）＋板块地图赛道聚合＋估值分位＋份额（T-1，降为一条线）；口径与看板「位置诊断 / 今日异动」一致
-   - 微盘择时：Wind 8841431 收盘 + 当日成分资金流 + stocks.db 历史；顶部锁定按 `huafu_signals.csv` 的触发记录推 10 个交易日
+   - 微盘择时：`report_daily.build()` 里先 `update_factors.update_daily(d, micro, idx)` 用**当日收盘快照**补因子表一行，再 `huafu_status` 读它出状态/条件/关键位。因子日更的来源（全部在当日快照里，不再依赖外部日更）：
+     - 8841431 收盘：`wind_8841431_1y.csv` 真值 > 韭圈儿真值 > 自编 400 等权当日涨跌递推（`prev_close × (1+eq_ret)`）；之前递推补的日子，等韭圈儿有真值后**只校准 Wind 1y 覆盖范围之后**的行（韭圈儿偶有缺日顺延，如 2026-06-18，不能拿来覆盖 Wind 真值）
+     - 8841431 高/低：Wind 1y 真值 > 成分 high/settlement、low/settlement 等权比 × 昨收（与历史合成口径一致）
+     - 扩散指数（成分 20 日收益>0 占比）：`fetch_microcap` 用 stocks.db 历史 + 今日快照收盘算
+     - 资金流广度/主力净流入率：`fetch_microcap` 即时抓 400 只新浪 netamount（日间取数有 ±0.2pp 抖动）
+     - 大小盘 19 日收益差：`fetch_indices` 的沪深300 − 中证2000（当日）
+     - MA15/MA20/dd60/dev20/RSI7/ret5/ATR20/汇总列：当日行补齐后整表重算（与 sprint 同一公式），同时写 `huafu_signals.csv`（add_signals）与 `flow_proxy.csv`
+   - 顶部锁定：按 `huafu_signals.csv` 的 top_trigger 推 10 个交易日，**与回测一致——锁定期内的连续触发不重置起点**（12-25 触发→锁至 1/8，12-28 虽然三条件仍全满足，仍是第 2/10 日）
+   - 确认位 `confirm_level`＝前 N 日（**不含当日**）盘中最高（12-28 修正：之前把当日 high 也算了进去）
    - ③ **静态 HTML**：`build_report_html.py` → `dist/report/YYYY-MM-DD.html`（`--no-html` 可关）
 2. WorkBuddy 读底稿，写 `text`：3 条要点 + 4 个栏目各 1–2 句（约 600 字，不写模板句）
 3. `python3 publish_report.py`：把带文字的 `dist/report/<date>.json` 复制到仓库 `reports/<date>.json`、刷新 `reports/index.json`、commit + push main；push 触发 Actions 的 `sync-report.yml`（校验 + 重算索引，幂等）。看板 `https://etf-board.iniestao.workers.dev/report` 由 Worker 的 `/api/report` 读 raw 的 `reports/`（不进 worker.js，历史全保留、每天不用重新部署 Worker）；没写文字时页面显示数字底稿并标「文字待生成」，次早补
 4. **双轨**：WorkBuddy 每日把微盘状态 append 进状态文件，次日 19:40 的 `update-wp.yml` 以复权口径回填校验，不一致在页脚标注
-5. 文件清单：`huafu_factors.csv`（因子/交易日历）、`huafu_signals.csv`（信号）、`flow_proxy.csv`（资金代理）、`run_daily.py`（一键）、`report_daily.py`、`build_report_html.py`、`publish_report.py`（发布到仓库）、`dist/report/*.json`、`dist/daily-review/`（复盘与盘前计划）、`reports/`（仓库内日报沉淀，看板 /report 读它）、`tools/sync_reports.py` + `.github/workflows/sync-report.yml`（校验与索引）
+5. 文件清单：`huafu_factors.csv`（因子/交易日历）、`huafu_signals.csv`（信号）、`flow_proxy.csv`（资金代理）、`update_factors.py`（因子日更：当日快照→当日一行）、`run_daily.py`（一键）、`report_daily.py`、`build_report_html.py`、`publish_report.py`（发布到仓库）、`dist/report/*.json`、`dist/daily-review/`（复盘与盘前计划）、`reports/`（仓库内日报沉淀，看板 /report 读它）、`tools/sync_reports.py` + `.github/workflows/sync-report.yml`（校验与索引）
 
 ---
 
