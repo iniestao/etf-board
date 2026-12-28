@@ -275,7 +275,13 @@ async function sinaCodes(codes) {
         for (const m of txt.matchAll(/CON_OP_(\d+)="([^"]*)"/g)) {
           const f = m[2].split(',');
           if (f.length < 37) continue;
-          out.set(m[1], { last: +f[2], k: +f[7], ts: (f[32] || '').trim(), ul: (f[36] || '').trim() });
+          /* f[41] 是合约当日成交量（张，单边）。2026-12-29 起深市用它当主口径：
+             东财 f5 在盘前/凌晨清算时会被清成 0，主批次被 GitHub 拖到次日 03~07 点
+             时就整批丢掉当月成交量；新浪这份快照的量和价格是同一时刻的（盘前仍
+             保留上一交易日收盘快照），逐合约汇总与深交所「交易持仓汇总」逐位一致。 */
+          const volRaw = f.length > 41 ? f[41] : '';
+          const vol = volRaw !== '' && isFinite(+volRaw) ? +volRaw : null;
+          out.set(m[1], { last: +f[2], k: +f[7], ts: (f[32] || '').trim(), ul: (f[36] || '').trim(), vol });
         }
         break;
       } catch (e) {
@@ -442,8 +448,11 @@ async function main() {
     const codes = szItems.map((x) => x.code);
     console.log('  深市当月合约 ' + codes.length + ' 条');
     const q = await sinaCodes(codes);
-    /* 当月各合约的成交量（东财 f5，按合约代码对）。拿不到就 pcr=null，
-       价格和 bp 照旧——成交量只是给将来攒 ETF 期权 pcr 用的，不影响主数据。 */
+    /* 深市当月各合约的成交量。
+       主口径是新浪快照自带的 f[41]（与价格同一条快照、同一个时间戳，盘前补昨日也
+       拿得到昨天全天的量）；东财 f5 只在新浪该合约没给量时兜底——它盘前会被清成 0，
+       2026-12-28 主批次被拖到次日凌晨，4 只深市就这样全写成 「有一边为 0」、
+       pcr 永久缺失（f5 只给当天，次日收盘后想补也补不了）。 */
     const volOf = new Map();
     for (const code of SZ) {
       try {
@@ -469,7 +478,7 @@ async function main() {
       const m = grp.get(ul);
       if (!m.has(k)) m.set(k, {});
       m.get(k)[x.side] = z.last;
-      const v = volOf.get(x.code);
+      const v = z.vol != null ? z.vol : volOf.get(x.code);
       if (v != null) {
         if (!vols.has(ul)) vols.set(ul, { C: 0, P: 0 });
         const t = vols.get(ul);
