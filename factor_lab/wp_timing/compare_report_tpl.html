@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>自编微盘 400 vs 万得微盘股 · 对比细节（2016-12-27 → 2026-12-25）</title>
+<style>
+:root{--bg:#f4f6fa;--card:#fff;--ink:#1a2332;--mut:#5b6b82;--line:#e3e8f0;--blue:#2563eb;--red:#c53030}
+*{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--ink);font-family:'Noto Sans CJK SC','Microsoft YaHei',system-ui,sans-serif;line-height:1.65}
+.wrap{max-width:1240px;margin:0 auto;padding:0 22px 60px}
+header{background:linear-gradient(135deg,#0f2b5b,#1e4e8c 55%,#2563eb);color:#fff;padding:38px 22px 32px;margin-bottom:24px}
+header .wrap{padding:0 22px} h1{margin:0 0 8px;font-size:26px}
+.sub{opacity:.88;font-size:14.5px} .kpis{display:flex;gap:14px;margin-top:20px;flex-wrap:wrap}
+.kpi{background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.22);border-radius:12px;padding:12px 18px;min-width:0;flex:1 1 168px}
+header code{background:rgba(255,255,255,.18);color:#fff}
+.kpi b{display:block;font-size:24px;line-height:1.2} .kpi span{font-size:12.5px;opacity:.86} .kpi em{display:block;font-size:11.5px;opacity:.7;font-style:normal;margin-top:2px}
+h2{font-size:21px;margin:34px 0 14px;padding-left:11px;border-left:5px solid var(--blue)}
+h3{font-size:15px;margin:18px 0 8px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px 22px;box-shadow:0 2px 8px rgba(20,40,80,.04);margin-bottom:18px}
+.quote{background:#fff8e6;border-left:4px solid #d69e2e;padding:12px 16px;border-radius:8px;margin:12px 0;font-size:14.5px}
+.good{background:#f0fdf4;border-left:4px solid #16a34a;padding:12px 16px;border-radius:8px;margin:12px 0;font-size:14.5px}
+.warn{background:#fff1f2;border-left:4px solid #e11d48;padding:12px 16px;border-radius:8px;margin:12px 0;font-size:14.5px}
+table{width:100%;border-collapse:collapse;font-size:13px;background:#fff}
+th{background:#eef3fb;color:#203a5c;text-align:left;padding:8px 9px;border-bottom:2px solid #d7e2f2;white-space:nowrap}
+td{padding:7px 9px;border-bottom:1px solid #eef1f6;vertical-align:top}
+tr:hover td{background:#f7faff}
+code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;background:#f1f5f9;padding:1px 5px;border-radius:4px}
+ul{margin:8px 0 8px 18px;padding:0} li{margin:6px 0}
+.muted{color:var(--mut);font-size:13px}
+.bad{color:var(--red);font-weight:600} .ok{color:#166534;font-weight:600}
+.scroll{overflow-x:auto} .hl{background:#f0fdf4 !important}
+.two{display:flex;gap:16px;flex-wrap:wrap} .two>div{flex:1;min-width:420px}
+footer{color:var(--mut);font-size:12.5px;margin-top:30px;padding-top:14px;border-top:1px solid var(--line)}
+</style></head><body>
+
+<header><div class="wrap">
+<h1>自编微盘 400 vs 万得微盘股（8841431.WI）· 对比细节</h1>
+<div class="sub">2016-12-27 → 2026-12-25（2,426 个交易日）· 日收益相关 0.9922 · 自编：每日收盘按回推总市值取最小 400 只、等权、次日持有 · 万得：日频等权全收益指数 · 数据 <code>wp_timing/wp_kline.csv</code>、<code>panel.csv</code></div>
+<div class="kpis">
+  <div class="kpi"><b>+479.2% / +383.6%</b><span>累计收益（自编 / 万得）</span><em>差 +95.6pp</em></div>
+  <div class="kpi"><b>19.3% / 17.2%</b><span>年化收益</span><em>差 +2.1pp</em></div>
+  <div class="kpi"><b>−44.4% / −46.7%</b><span>最大回撤</span><em>自编浅 2.4pp</em></div>
+  <div class="kpi"><b>0.9922</b><span>日收益相关</span><em>跟踪误差 3.94%/年</em></div>
+  <div class="kpi"><b>__OVERLAP__ / 400</b><span>与全市场最小 400 的成分重叠</span><em>口径缺口，不是 alpha</em></div>
+</div>
+</div></header>
+
+<main class="wrap">
+
+<div class="warn"><b>先看结论：</b>数字上自编多出 95.6pp（年化 +2.1pp）、夏普 0.79 vs 0.69、回撤还浅 2.4pp，<b>但这不是 alpha</b>。
+自编的股票池只有 4,348 只（缺 __META_S__ 只沪深股票，其中 __MISS_SMALL__ 只市值低于自编第 400 名门槛 __THR__ 亿），不剔 ST（当前 400 只里 __ST__ 只带 ST），市值还是用 2026-12-17 快照回推的；
+按 2026-12-17 的市值排，全市场最小 400 只里自编只占到 <b>__OVERLAP__ 只</b>。所以两边是「相似但不同的两个指数」，差距约等于口径差。</div>
+
+<h2>1 · 全期指标</h2>
+<div class="two">
+<div class="panel scroll"><table><thead><tr><th>指标</th><th>自编微盘 400</th><th>万得微盘股</th></tr></thead><tbody>
+__IND__
+</tbody></table></div>
+<div class="panel scroll"><table><thead><tr><th>相对关系</th><th>自编</th><th>万得</th></tr></thead><tbody>
+__REL__
+</tbody></table></div>
+</div>
+<p class="muted">自编波动低 6%（27.1% vs 28.9%）、Beta 0.93：上涨日只有 38.2% 能跑赢万得，但下跌日有 66.7% 跑赢——跌得少、涨得也少，是一条「低 Beta 版万得」。</p>
+
+<h2>2 · 净值曲线（归一到 1000，对数轴）</h2>
+<div class="panel">
+  <div id="nav" style="width:100%;height:420px"></div>
+  <p class="muted">两条线在 2019 年前几乎重合；2020–2021、2024 自编抬升，2023、2025 万得反超；2026 年 10–11 月自编又追回一些。</p>
+</div>
+
+<h2>3 · 年度分解：95.6pp 从哪里来</h2>
+<div class="panel">
+<table><thead><tr><th>年份</th><th>自编</th><th>万得</th><th>差</th><th>对数贡献</th><th>年化波动（自/万）</th><th>年内最大回撤（自/万）</th><th>日相关</th><th>跑赢月数</th></tr></thead><tbody>
+__YEAR__
+</tbody></table>
+<p class="muted">* 2026 年截至 12-25。对数贡献 = 当年两边 log 收益之差，逐年相加 = __TOTLOG__pp（复利后即 95.6pp）。</p>
+</div>
+<div class="panel">
+  <div id="ybar" style="width:100%;height:300px"></div>
+  <p class="muted">柱 = 当年累计收益差（pp），正值为自编跑赢。按对数贡献：2020 +10.4pp、2021 +6.2pp、2024 +8.3pp 合计约 +25pp；2025 −5.8pp、2023 −3.0pp、2018 −2.0pp 合计约 −11pp；其余年份都在 ±2pp 内。</p>
+</div>
+
+<h2>4 · 胜率与滚动窗口</h2>
+<div class="panel scroll"><table><thead><tr><th>维度</th><th>胜率</th><th>平均 / 中位</th><th>极值</th></tr></thead><tbody>
+__ROLL__
+</tbody></table>
+<p class="muted">月度 121 个月里只有 61 个月跑赢（50.4%，跟抛硬币一样）；最长连续跑赢 9 个月、连续跑输 4 个月。滚动 1 年超额的中位数只有 +1.4%，最差 −8.9%（2026-04）。</p>
+</div>
+<div class="panel">
+  <div id="roll" style="width:100%;height:300px"></div>
+  <p class="muted">滚动 12 个月超额（自编年收益 − 万得年收益，%）。超过 0 的窗口占 64.0%，但幅度多在 ±5% 内；2020–2021、2024 的窗口最高 +13%，2026-04 最差 −8.9%。</p>
+</div>
+
+<h2>5 · 回撤对照</h2>
+<div class="two">
+<div class="panel"><h3>自编微盘 400 · 前四大回撤</h3><table><thead><tr><th>区间</th><th>幅度</th><th>时长</th></tr></thead><tbody>
+__EPS_S__
+</tbody></table></div>
+<div class="panel"><h3>万得微盘股 · 前四大回撤</h3><table><thead><tr><th>区间</th><th>幅度</th><th>时长</th></tr></thead><tbody>
+__EPS_W__
+</tbody></table></div>
+</div>
+<div class="panel">
+  <div id="dd" style="width:100%;height:300px"></div>
+  <p class="muted">2024-01-02 → 2024-02-07 的流动性冲击：自编 −42.9%（万得 −46.7%），同一天见底；随后 2024-02-08 → 03-01 自编 +38.6%、万得 +40.4%。2017–2018 那轮二者几乎同步（−44.4% vs −45.6%）。</p>
+</div>
+
+<h2>6 · 三个关键片段</h2>
+<div class="panel">
+<h3>2024-02：崩盘里少跌、反弹里少涨</h3>
+<ul>
+<li>2024-01-02 → 02-07：自编 <b>−42.2%</b>，万得 <b>−45.8%</b>；02-08 → 03-01 反弹自编 +38.6% vs 万得 +40.4%。</li>
+<li>全月看（2024-02）：自编 0.0%、万得 −4.6%，单月差 +4.63pp，是全期最大的单月超额——但这只是「跌得少」的镜像，不是选股。</li>
+</ul>
+<h3>2025：跑输 10.3pp，12 个月只赢 3 个</h3>
+<ul>
+<li>2025-04 −2.0pp、2025-07 −2.1pp，其余 10 个月份差都在 ±1pp 内；全年自编 +71.4%、万得 +81.6%。</li>
+<li>当年万得指数口径剔 ST、且包含自编池子里缺失的那批最小票；小盘普涨时，缺小票 + 带 ST 的结构性拖累被放大。</li>
+</ul>
+<h3>2026：10–11 月追回，12 月一起跌</h3>
+<ul>
+<li>10 月自编 −12.5% vs 万得 −14.6%（+2.2pp）、11 月 −2.8% vs −4.3%（+1.5pp）、12 月（至 25 日）−5.8% vs −5.8%。</li>
+<li>自编的 2026 年高点是 02-27（回撤 −27.6%），万得高点是 05-11（回撤 −31.9%）；12-25 单日 −4.1% vs −4.9%。</li>
+</ul>
+</div>
+
+<h2>7 · 口径差异：为什么会有 95.6pp</h2>
+<div class="panel scroll">
+<table><thead><tr><th>项目</th><th>万得微盘股（8841431.WI）</th><th>自编微盘 400</th></tr></thead><tbody>
+<tr><td>样本空间</td><td>沪深全部 A 股</td><td><code>stocks.db</code> 的 4,348 只（沪深），缺 __META_S__ 只；其中 __MISS_SMALL__ 只市值低于自编第 400 名门槛 __THR__ 亿</td></tr>
+<tr><td>ST 处理</td><td>剔除 ST、*ST、退市警示</td><td><b>不剔</b>；当前 400 只里 __ST__ 只带 ST（2025-12 时 36 只、2023-11 时 22 只，按 2026-12 名称回溯）</td></tr>
+<tr><td>选样</td><td>总市值最小 400 只</td><td>回推总市值最小 400 只</td></tr>
+<tr><td>上市要求</td><td>剔除首发连板未打开</td><td>上市满 60 个交易日</td></tr>
+<tr><td>市值</td><td>当时真实总市值</td><td><code>mcap_t = mcap_2026-12-17 × close_adj_t / close_adj_last</code>（快照回推）</td></tr>
+<tr><td>加权 / 调仓</td><td>每日等权</td><td>每日等权、次日执行；日均换 __CHG__ 只（约 2.35%/日，5.7 倍/年单边）</td></tr>
+<tr><td>收益口径</td><td>全收益</td><td>后复权（含分红）</td></tr>
+</tbody></table>
+<p class="muted">万得口径来自其官方编制方案：沪深全部 A 股 → 剔除 ST/*ST/退市警示 → 总市值最小 400 → 每日等权。按 2026-12-17 的市值快照：全市场最小 400 只中位市值 16.5 亿，自编那 400 只中位 20.3 亿；万得指数 400 只平均 15.9 亿（总市值 6,378.67 亿 ÷ 400）。自编的 3 处结构性偏差（池子缺小票、不剔 ST、快照回推市值）足以解释 95.6pp，<b>不能把它们当成业绩</b>。</p>
+</div>
+
+<h2>8 · 这个对比该怎么用</h2>
+<div class="panel">
+<ul>
+<li><b>当状态变量：可以用。</b>日收益相关 0.9922、拐点和回撤同步（2024-02-07 同一天见底），做微盘择时的温度计足够；</li>
+<li><b>当业绩展示：不行。</b>多出来的是「缺最小票 + 不剔 ST + 回推市值」的口径红利，不是可交易收益；再扣掉日均 9.4 只换手的成本（0.1%/边约 1.1%/年），优势更小；</li>
+<li><b>要真对齐万得：</b>把缺的 __META_S__ 只（含 __MISS_SMALL__ 只小票）的历史日线补齐、剔 ST、换成 point-in-time 总市值，重算 400 只——工作量主要是补数与 ST 历史标记，估算后可把重叠度从 __OVERLAP__/400 提到 350+。</li>
+</ul>
+</div>
+
+<footer>
+数据：<code>wp_timing/wp_kline.csv</code>（2,426 行）、<code>wp_timing/panel.csv</code>、<code>factor_lab/stock_meta.csv</code>（2026-12-17 快照）、<code>stocks.db</code>。<br>
+计算：<code>wp_timing/build_compare_report.py</code>。万得编制口径引自 Wind 指数官网《万得微盘股日频等权指数编制方案》。生成于 2026-12-27。
+</footer>
+</main>
+
+<script>__ECHARTS__</script>
+<script>
+const D = __DATA__;
+const axis = {axisLabel:{color:'#6b7a90',fontSize:10},axisLine:{lineStyle:{color:'#cfd8e6'}},splitLine:{lineStyle:{color:'#eef1f6'}}};
+const tip = {trigger:'axis',backgroundColor:'rgba(15,30,51,.92)',borderWidth:0,textStyle:{color:'#dbe6f5',fontSize:12}};
+
+(function(){
+  const c = echarts.init(document.getElementById('nav'));
+  c.setOption({
+    tooltip: tip, legend:{top:0,textStyle:{color:'#203a5c'}},
+    grid:{left:62,right:20,top:34,bottom:40},
+    xAxis: Object.assign({type:'category',data:D.ds,axisLabel:{color:'#6b7a90',fontSize:10,interval:250}}, {}),
+    yAxis: Object.assign({type:'log',axisLabel:{color:'#6b7a90',fontSize:10}}, {name:''}),
+    series:[
+      {name:'自编微盘 400',type:'line',data:D.nav_s,showSymbol:false,lineStyle:{width:1.6,color:'#2563eb'},itemStyle:{color:'#2563eb'}},
+      {name:'万得微盘股',type:'line',data:D.nav_w,showSymbol:false,lineStyle:{width:1.6,color:'#d97706'},itemStyle:{color:'#d97706'}}
+    ]
+  });
+})();
+
+(function(){
+  const c = echarts.init(document.getElementById('ybar'));
+  c.setOption({
+    tooltip: Object.assign({}, tip, {formatter:function(p){const i=p[0].dataIndex;return D.years[i]+'<br>自编 − 万得：'+D.ydiff[i]+'pp';}}),
+    grid:{left:54,right:20,top:20,bottom:34},
+    xAxis:{type:'category',data:D.years,axisLabel:{color:'#6b7a90',fontSize:11},axisLine:{lineStyle:{color:'#cfd8e6'}}},
+    yAxis:{type:'value',axisLabel:{color:'#6b7a90',fontSize:10,formatter:'{value}pp'},splitLine:{lineStyle:{color:'#eef1f6'}}},
+    series:[{type:'bar',data:D.ydiff,barWidth:'52%',
+      itemStyle:{color:function(p){return p.value>=0?'#dc2626':'#16a34a';}},
+      label:{show:true,position:'top',fontSize:10,color:'#5b6b82',formatter:function(p){return (p.value>0?'+':'')+p.value;}}}]
+  });
+})();
+
+(function(){
+  const c = echarts.init(document.getElementById('roll'));
+  c.setOption({
+    tooltip: Object.assign({}, tip, {formatter:function(p){return p[0].axisValue+'<br>滚动 1 年超额：'+p[0].value+'%';}}),
+    grid:{left:54,right:20,top:20,bottom:34},
+    xAxis:{type:'category',data:D.roll1_d,axisLabel:{color:'#6b7a90',fontSize:10,interval:400},axisLine:{lineStyle:{color:'#cfd8e6'}}},
+    yAxis:{type:'value',axisLabel:{color:'#6b7a90',fontSize:10,formatter:'{value}%'},splitLine:{lineStyle:{color:'#eef1f6'}}},
+    series:[{type:'line',data:D.roll1_v,showSymbol:false,lineStyle:{width:1.4,color:'#2563eb'},
+      areaStyle:{color:'rgba(37,99,235,.10)'},
+      markLine:{silent:true,symbol:'none',data:[{yAxis:0,lineStyle:{color:'#94a3b8',type:'dashed'}}]}}]
+  });
+})();
+
+(function(){
+  const c = echarts.init(document.getElementById('dd'));
+  c.setOption({
+    tooltip: Object.assign({}, tip, {valueFormatter:function(v){return v+'%';}}),
+    legend:{top:0,textStyle:{color:'#203a5c'}},
+    grid:{left:54,right:20,top:34,bottom:34},
+    xAxis:{type:'category',data:D.ds,axisLabel:{color:'#6b7a90',fontSize:10,interval:250},axisLine:{lineStyle:{color:'#cfd8e6'}}},
+    yAxis:{type:'value',axisLabel:{color:'#6b7a90',fontSize:10,formatter:'{value}%'},splitLine:{lineStyle:{color:'#eef1f6'}}},
+    series:[
+      {name:'自编微盘 400',type:'line',data:D.dd_s,showSymbol:false,lineStyle:{width:1.3,color:'#2563eb'}},
+      {name:'万得微盘股',type:'line',data:D.dd_w,showSymbol:false,lineStyle:{width:1.3,color:'#d97706'}}
+    ]
+  });
+})();
+</script>
+</body></html>
