@@ -1491,7 +1491,8 @@ body.rpmode .rphd{position:sticky;top:0;z-index:5;background:var(--bg)}
 .rp-ab i{font-style:normal;color:var(--txt3);font-size:var(--fs-2xs);margin-left:3px}
 .rp-ab .it{display:inline-block;margin-right:10px}
 .rp-tbl{width:100%;border-collapse:collapse;font-size:var(--fs-xs);margin-top:10px}
-.rp-tbl th,.rp-tbl td{text-align:left;padding:5px 7px;border-bottom:1px solid var(--grid);vertical-align:top}
+.rp-tbl th,.rp-tbl td{text-align:left;padding:5px 7px;border-bottom:1px solid var(--grid);vertical-align:top;
+  white-space:normal;font-family:inherit}
 .rp-tbl th{color:var(--txt3);font-weight:600;font-size:var(--fs-cap)}
 .rp-tbl td.r,.rp-tbl th.r{text-align:right;font-variant-numeric:tabular-nums}
 .rp-pill{display:inline-block;font-size:var(--fs-cap);padding:1px 8px;border-radius:10px;
@@ -1516,6 +1517,11 @@ body.rpmode .rphd{position:sticky;top:0;z-index:5;background:var(--bg)}
   .rp-lv{grid-template-columns:repeat(2,minmax(0,1fr))}
   .rp-hero h1{font-size:24px}
   .rphd{padding:9px 12px}
+  /* 表格在窄屏里列宽按百分比摊，内容换行；不加这会撑出横向滚动（条件表的
+     长阈值字符串 min-content 有 1000px 宽） */
+  .rp-tbl{table-layout:fixed;font-size:var(--fs-2xs)}
+  .rp-tbl td,.rp-tbl th{overflow-wrap:anywhere;padding:4px 4px}
+  .rp-tbl .rp-pill{padding:1px 4px;font-size:10px;white-space:nowrap}
 }
 /* 日报浮标：在「异动」正上方（bottom 让开 .evf 的高度），点开 /report */
 .rpf{position:fixed;right:16px;bottom:58px;z-index:997;display:flex;align-items:center;gap:6px;

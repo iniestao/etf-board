@@ -7,6 +7,10 @@
   ② report_daily.py 读 rv_payload.json 填「板块与情绪」，写 dist/report/<date>.json
   ③ build_report_html.py 生成 dist/report/<date>.html（--no-html 可关）
 
+WorkBuddy 写完文字（dist/report/<date>.json 的 text）之后，再跑
+`python3 publish_report.py` 复制到 reports/ 并 push main —— 看板 /report 页
+（Worker 的 /api/report 读 raw 的 reports/）就能看到，Actions 的 sync-report.yml 维护索引。
+
 复盘失败不阻塞日报：找不到 skill / 抓取失败 / 非交易日 → 跳过复盘，
 日报自动退回自己抓的涨跌停池数字（review 字段留空）。
 
