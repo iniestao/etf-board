@@ -1,0 +1,3 @@
+# 派生的中间矩阵（可由 build_kline.py / 新浪重抓）
+ohlc_cache.npz
+member_mask.npz
