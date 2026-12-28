@@ -21,6 +21,24 @@ HERE = Path(__file__).parent
 LAB = HERE.parent
 
 
+def save_npz(path, **arrays):
+    """写 .npz（内容与 np.savez_compressed 一致），但固定 zip 时间戳：
+    否则同样的内容每次保存字节都不同，CI 会误判为「有变化」天天提交 npz。"""
+    import io
+    import zipfile
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+        for k, v in arrays.items():
+            buf = io.BytesIO()
+            arr = np.asanyarray(v)
+            if arr.dtype == object:          # pandas 字符串列 → 定长 unicode，避免 pickle
+                arr = arr.astype(str)
+            np.save(buf, arr, allow_pickle=False)
+            zi = zipfile.ZipInfo(f'{k}.npy', date_time=(1980, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = 0o600 << 16
+            z.writestr(zi, buf.getvalue())
+
+
 def build(n_pick=400, min_listed=60):
     con = sqlite3.connect(LAB / 'stocks.db')
     d = pd.read_sql("select code,date,close,close_adj,volume from daily where date>='2015-06-01'", con)
@@ -220,8 +238,8 @@ def build(n_pick=400, min_listed=60):
 
     import os as _o2
     if min_listed == 60 and not any(_o2.environ.get(k) for k in ('EVERST','FLOAT','SUPS','NOST','EVERSH','EX')):
-        np.savez_compressed(HERE / 'members_v2.npz', dates=dates.values.astype('datetime64[D]').astype(str),
-                            codes=codes.values, member=member)
+        save_npz(HERE / 'members_v2.npz', dates=dates.values.astype('datetime64[D]').astype(str),
+                 codes=codes.values, member=member)
         u = np.where(member.any(0))[0]
         pd.DataFrame({'code': codes.values[u]}).to_csv(HERE / 'member_codes_v2.txt',
                                                         index=False, header=False)
