@@ -1,9 +1,15 @@
 name: 更新自编微盘 K 线（v2）
 
 # 每个交易日晚上（北京 19:40）把自编微盘 400（v2）指数多算一天，提交到 main：
-#   stocks.db（Release 基线 + factor-data 增量）→ build_panel_v2.py
-#   （沪深全 A 5,338 只 + 每日剔 ST + point-in-time 总市值）→ panel_v2.csv / members_v2.npz / member_codes_v2.txt
+#   stocks.db（Release 基线 + factor-data 增量 + 补齐的 990 只 daily_extra.parquet）
+#   → build_panel_v2.py（沪深全 A 5,338 只 + 每日剔 ST + point-in-time 总市值）
+#   → panel_v2.csv / members_v2.npz / member_codes_v2.txt
 #   → fetch_ohlc.mjs（新浪 klc，全量成分约 2,076 只）→ build_kline_v2.py → wp_kline_v2.csv
+#
+# 注意：Release 基线 stocks.db 来自 ETF 股票池（4,348 只），直接跑 v2 会缺 990 只
+# 沪深小票（2026-12-28 第一次试跑就踩了这个坑，结果又退回 v1 的 0.9928/3.5%）。
+# 补齐的 990 只全历史日线放在 wp_timing/daily_extra.parquet，由 merge_extra_daily.py
+# 在 update_stocks.sh 之后合入（INSERT OR IGNORE，幂等）。
 #
 # 与 v1 的区别：口径换成 v2（补齐全 A 样本空间、每日剔 ST、PIT 总股本）。
 # v1 的 build_panel / build_members / build_kline 及 panel.csv / wp_kline.csv 留在仓库，不再自动更新。
@@ -72,6 +78,9 @@ jobs:
 
       - name: 合 factor-data 日线增量
         run: bash factor_lab/update_stocks.sh
+
+      - name: 合补齐的 990 只股票日线（基线只有 4,348 只 ETF 股票池）
+        run: python factor_lab/wp_timing/merge_extra_daily.py
 
       - name: 刷新万得微盘指数
         continue-on-error: true        # 接口挂了不影响自编 K 线，沿用原文件
