@@ -1,0 +1,114 @@
+name: 更新自编微盘 K 线
+
+# 每个交易日晚上（北京 19:40）把自编微盘 400 指数多算一天，提交到 main：
+#   stocks.db（Release 基线 + factor-data 增量）→ panel.csv → member_mask
+#   → fetch_ohlc（新浪 klc）→ wp_kline.csv
+#
+# 为什么单独一条流水线：要下 375MB 基线和跑 3 分钟的 build_kline，塞进
+# update-data.yml（已 45~60 分钟）会把 job 上限撞破；这条挂了只影响 K 线，
+# 不影响看盘页面。
+#
+# 依赖「每日数据备份」（backup-data.yml，16:40 北京）把当天增量推到
+# factor-data：当天没推到就停在上一交易日（产物不变、不提交），下一轮自动
+# 补齐（update_stocks.sh / 各步骤都是幂等的）。
+#
+# 不生成 HTML 报告：build_kline_report.py 的输出路径是沙箱的 /workspace，
+# GitHub runner 上没有，报告在本地按需重建。
+
+on:
+  schedule:
+    - cron: '40 11 * * 1-5'          # UTC 11:40 = 北京 19:40
+  workflow_dispatch:
+
+concurrency:
+  group: wp-kline
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: 安装依赖
+        run: pip install --quiet pandas numpy pyarrow requests
+
+      - name: 存量基线 stocks.db（Release data-2026-11-06）
+        run: |
+          curl -fsSL --retry 3 -o /tmp/stocks.db.gz \
+            "https://github.com/${{ github.repository }}/releases/download/data-2026-11-06/stocks.db.gz"
+          gunzip -c /tmp/stocks.db.gz > factor_lab/stocks.db
+          rm -f /tmp/stocks.db.gz
+          ls -lh factor_lab/stocks.db
+
+      - name: 合 factor-data 日线增量
+        run: bash factor_lab/update_stocks.sh
+
+      - name: 刷新万得微盘指数
+        continue-on-error: true        # 接口挂了不影响自编 K 线，沿用原文件
+        run: python factor_lab/wp_timing/update_wp_index.py
+
+      - name: 重算面板 / 成分掩码
+        run: |
+          python factor_lab/wp_timing/build_panel.py
+          python factor_lab/wp_timing/build_members.py
+
+      - name: 抓成分 OHLC（新浪 klc，约 40 秒）
+        run: |
+          node factor_lab/wp_timing/fetch_ohlc.mjs \
+            factor_lab/wp_timing/member_codes.txt /tmp/wp_ohlc.ndjson
+
+      - name: 合成 K 线（约 3 分钟）
+        run: python factor_lab/wp_timing/build_kline.py
+
+      - name: 提交到 main
+        run: |
+          set -e
+          git config user.name "etf-board-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add factor_lab/wp_timing/wp_index.csv factor_lab/wp_timing/panel.csv \
+                  factor_lab/wp_timing/member_codes.txt factor_lab/wp_timing/wp_kline.csv
+          if git diff --cached --quiet; then
+            echo "K 线没有变化（增量还没到，或今天休市）"
+            exit 0
+          fi
+          git commit -q -m "wp kline $(TZ=Asia/Shanghai date +%F)"
+          # 与 update-data 的「回写内联快照」可能同时写 main：被拒后 rebase 重试
+          for i in 1 2 3; do
+            if git push -q origin HEAD:main; then
+              echo "已推送 $(git rev-parse --short HEAD)"
+              exit 0
+            fi
+            git fetch -q origin main
+            git rebase -q FETCH_HEAD || { git rebase --abort || true; echo "rebase 冲突"; exit 1; }
+            sleep 10
+          done
+          echo "推送失败"
+          exit 1
+
+      - name: 摘要
+        if: always()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import pandas as pd
+          p = Path('factor_lab/wp_timing/wp_kline.csv')
+          if p.exists():
+              d = pd.read_csv(p)
+              print(f"wp_kline: {len(d)} 行，{d.date.iloc[0]} → {d.date.iloc[-1]}")
+          PY
