@@ -7,17 +7,31 @@ jobs:
       - run: |
           pip install --quiet requests
           python3 - <<'PY'
-          import requests, time, json
-          url='https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get'
-          h={'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/81.0.4044.138 Safari/537.36'}
-          for secid in ['0.000001','1.600000']:
-              p={'lmt':'0','klt':'101','secid':secid,'fields1':'f1,f2,f3,f7',
-                 'fields2':'f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65',
-                 'ut':'b2884a393a59ad64002292a3e90d46a5','_':int(time.time()*1000)}
+          import requests, time
+          ut='b2884a393a59ad64002292a3e90d46a5'
+          q=dict(lmt='0',klt='101',secid='0.000001',fields1='f1,f2,f3,f7',
+                 fields2='f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65',
+                 ut=ut,_=int(time.time()*1000))
+          hs={'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/81.0.4044.138 Safari/537.36',
+              'Referer':'https://data.eastmoney.com/'}
+          urls=[
+           'https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get',
+           'https://push2.eastmoney.com/api/qt/stock/fflow/daykline/get',
+           'https://push2his.eastmoney.com/api/qt/stock/fflow/kline/get',
+           'https://push2.eastmoney.com/api/qt/stock/fflow/kline/get',
+           'https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get?cb=jQuery1124',
+          ]
+          for u in urls:
               try:
-                  r=requests.get(url,params=p,headers=h,timeout=20)
-                  print(secid, r.status_code, len(r.text)); j=r.json(); d=j.get('data')
-                  if d:
-                      k=d['klines']; print(d.get('name'),len(k),k[0][:80],'||',k[-1][:80])
-              except Exception as e: print(secid,'ERR',type(e).__name__,str(e)[:120])
+                  r=requests.get(u,params=q,headers=hs,timeout=15)
+                  t=r.text
+                  print(u.split('//')[1].split('?')[0], r.status_code, len(t), t[:120].replace('\n',' '))
+              except Exception as e:
+                  print(u.split('//')[1].split('?')[0],'ERR',type(e).__name__,str(e)[:80])
+          # datacenter guesses
+          for rn in ['RPT_STOCK_MONEYFLOW','RPT_A_MONEYFLOW','RPT_MF_STOCK','RPT_MUTUAL_STOCK_FUNDFLOW','RPT_DMSK_MONEYFLOW']:
+              try:
+                  r=requests.get('https://datacenter-web.eastmoney.com/api/data/v1/get',params={'reportName':rn,'columns':'ALL','pageSize':3},headers=hs,timeout=15)
+                  print(rn, r.status_code, len(r.text), r.text[:120].replace('\n',' '))
+              except Exception as e: print(rn,'ERR',str(e)[:80])
           PY
