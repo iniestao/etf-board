@@ -800,6 +800,22 @@ jobs:
             --no-progress \
             --exclude "*.pyc"
 
+      # 个股日线 manifest 只在 data 分支（stk/manifest.json、stk/inc/index.json），
+      # 体检读的是本地 dist；不取回来会天天打印 "ERR 个股日线 ← 本地不存在"。
+      # 它虽是 soft 不影响结论，但一条假红字会把真正的缺失淹掉。
+      - name: 取回个股日线清单（体检用）
+        continue-on-error: true
+        run: |
+          mkdir -p dist/stk/inc
+          if git fetch -q --depth=1 origin data 2>/dev/null \
+             && git show FETCH_HEAD:stk/manifest.json > dist/stk/manifest.json 2>/dev/null \
+             && [ -s dist/stk/manifest.json ]; then
+            git show FETCH_HEAD:stk/inc/index.json > dist/stk/inc/index.json 2>/dev/null || true
+            echo "个股日线清单 $(wc -c < dist/stk/manifest.json) 字节"
+          else
+            echo "::warning::data 分支上没有 stk/manifest.json（update-stk 还没跑过）"
+          fi
+
       # ---------- 5. 时效体检：8 份产物是不是都追到了最近交易日 ----------
       # 以前每份产物各自校验，结果就是各自为政：
       #   · ETF 期权那步喊了 ::error:: 却挂着 continue-on-error，红不了就没人看见
