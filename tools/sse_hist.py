@@ -3,7 +3,7 @@
 """上交所 ETF 份额历史回补 → data/shares/sh_hist.json（与 sz_hist.json 同格式）。
 
 数据源：上交所「ETF 规模」报表（COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L）
-  http://query.sse.com.cn/commonQuery.do?sqlId=...&STAT_DATE=YYYY-MM-DD
+  https://query.sse.com.cn/commonQuery.do?sqlId=...&STAT_DATE=YYYY-MM-DD
   返回 SEC_CODE / SEC_NAME / TOT_VOL（万份），必须校验 STAT_DATE 回显等于请求日，
   该接口约 1/3 概率返回空结果，需重试。
 
@@ -24,7 +24,7 @@ import time
 import urllib.parse
 import urllib.request
 
-URL = ('http://query.sse.com.cn/commonQuery.do?sqlId=COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L'
+URL = ('https://query.sse.com.cn/commonQuery.do?sqlId=COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L'
        '&STAT_DATE={d}&pageHelp.pageSize=5000&pageHelp.pageNo=1')
 HDRS = {
     'Referer': 'http://www.sse.com.cn/',
