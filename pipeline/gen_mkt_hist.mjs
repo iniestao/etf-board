@@ -72,14 +72,27 @@ async function sinaList() {
   const seen = new Set();
   const out = [];
   for (let p = 1; p <= 70; p++) {
-    let arr;
-    try {
-      const r = await fetch(`${SINA_LIST}?page=${p}&num=100&sort=symbol&asc=1&node=hs_a`,
-        { headers: { ...UA, Referer: 'https://finance.sina.com.cn/' }, signal: AbortSignal.timeout(12000) });
-      if (!r.ok) { console.log(`  新浪清单第 ${p} 页 HTTP ${r.status}，停止翻页`); break; }
-      arr = JSON.parse(await r.text());
-    } catch (e) { console.log(`  新浪清单第 ${p} 页失败：${e.message}`); break; }
-    if (!Array.isArray(arr) || !arr.length) break;
+    let arr = null;
+    let err = '';
+    // 2026-12-30 凌晨第 51 页被截断（Unexpected end of JSON input），只拿到 4640 只。
+    // 旧代码直接 break，残缺清单照常跑完，把 250 天的宽度全冲小（3311→2886）。
+    // 现在单页重试 3 次，仍失败就带着不完整清单往上走，由下面的 5100 闸门兜底。
+    for (let t = 0; t < 3 && arr === null; t++) {
+      try {
+        const r = await fetch(`${SINA_LIST}?page=${p}&num=100&sort=symbol&asc=1&node=hs_a`,
+          { headers: { ...UA, Referer: 'https://finance.sina.com.cn/' }, signal: AbortSignal.timeout(12000) });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const txt = await r.text();
+        arr = JSON.parse(txt);
+        if (!Array.isArray(arr)) throw new Error('返回不是数组');
+      } catch (e) {
+        arr = null;
+        err = e.message;
+        await sleep(400 * (t + 1));
+      }
+    }
+    if (arr === null) { console.log(`  新浪清单第 ${p} 页重试 3 次仍失败（${err}），停止翻页`); break; }
+    if (!arr.length) break;
     for (const x of arr) {
       const s = String(x.symbol || '');
       // 北交所（bj）不进：流动性和涨跌幅规则都不同，混进来宽度会多抖 2-3 个点
@@ -87,6 +100,7 @@ async function sinaList() {
       seen.add(s);
       out.push(s);
     }
+    if (arr.length < 100) break;      // 不满一页 = 最后一页，省一次空页请求
   }
   return out;
 }
@@ -134,9 +148,13 @@ async function txKline(sym, n) {
 
 console.log('拉全 A 清单…');
 let list = await sinaList();
-if (list.length < 4000) {
+/* 正常 hs_a ≈ 5200+ 只。2026-12-30 凌晨那轮翻到第 51 页被截断只剩 4640 只，
+   旧的 4000 下限没拦住，残缺清单被当成完整清单全量重算，把 250 天的上涨家数
+   整体冲小（12-29 的 3311 变 2886、成交额 11641 亿变 10853 亿，连历史一起改）。
+   5100 才触发兜底：行业映射表 5300+ 只，退市/新股偏差可接受，总比丢掉 500 多只强。 */
+if (list.length < 5100) {
   const alt = mapList();
-  console.log(`  新浪只给了 ${list.length} 只，改用行业映射表的 ${alt.length} 只兜底`
+  console.log(`  新浪只给了 ${list.length} 只（不足 5100，判为翻页中断），改用行业映射表的 ${alt.length} 只兜底`
     + '（新股可能晚几天才进表，其余口径不变）');
   if (alt.length > list.length) list = alt;
 }

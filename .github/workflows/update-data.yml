@@ -313,6 +313,27 @@ jobs:
           assert len(m['u']) == len(m['d']) and len(m['w']) == len(m['d']), '涨跌家数与日期长度不一致'
           # 全 A 有成交的股票常年在 4500-5500 之间。低于 3000 说明上游限流捞漏了
           assert m['u'][-1] + m['w'][-1] > 3000, f"个股家数异常偏少 {m['u'][-1]}+{m['w'][-1]}"
+          # 纵向对比上一版：样本数骤降 = 清单残缺。2026-12-30 凌晨新浪翻页截断只给
+          # 4640 只，家数 5215→4631（>3000 的旧闸门没拦住），12-29 与 250 天历史一起
+          # 被冲小后照常发布。这里和上一版同日（重跑）或上一交易日比，掉 3% 就拒发。
+          try:
+              import subprocess
+              subprocess.run(['git', 'fetch', '-q', '--depth=1', 'origin', 'data'], check=True, timeout=90)
+              prev = json.loads(subprocess.check_output(['git', 'show', 'FETCH_HEAD:mkt_hist.json'], timeout=90))
+              pn = 0
+              if m['last_trade_date'] in prev.get('d', []):
+                  pi = prev['d'].index(m['last_trade_date'])
+                  pn = prev['u'][pi] + prev['w'][pi]
+              elif prev.get('d'):
+                  pn = prev['u'][-1] + prev['w'][-1]
+              n_now = m['u'][-1] + m['w'][-1]
+              if pn:
+                  print(f"全A样本 {n_now} vs 上一版 {pn}（{(n_now / pn - 1) * 100:+.1f}%）")
+                  assert n_now >= pn * 0.97, f"全A样本骤降 {n_now} vs 上一版 {pn}，疑似清单残缺，拒绝发布"
+          except AssertionError:
+              raise
+          except Exception as e:
+              print(f'::warning::对比上一版样本数跳过（{e}）')
           s = json.loads(pathlib.Path('dist/senti_hist.json').read_text())
           print(f"情绪历史 {len(s['d'])} 天，涨停池 {len(s['zpool'])} 天 / 跌停池 {len(s['dpool'])} 天，"
                 f"最新 {s['lastDay']}（涨停 {s['zt'][-1]} 曾触 {s['touch'][-1]} 跌停 {s['dt'][-1]}），"

@@ -119,12 +119,23 @@ try {
 } catch (e) {
   done(true, `时效体检跑不起来（${e.message}），保守起见跑一轮`);
 }
-if (!r.ok || r.softBad.length) {
-  const bad = [...r.hardBad, ...r.softBad];
+/* soft 项只在 07:00 那批（UTC 23:00 / 北京 07:00）允许触发整条重跑。
+ * 2026-12-30 的 21:00 批被 GitHub 拖到 04:30 才起跑，只因份额/估值落后（soft）
+ * 就把已经跑好的 12-29 整条重算，又撞上新浪清单翻页截断，当日和 250 天历史一起被
+ * 冲小（上涨家数 3311→2886、成交额 11641→10853 亿）。hard 项照旧任何批次都触发；
+ * soft 项留给 07:00 批补（那时份额 T+1 也出了，正好一次补齐）。 */
+const MORNING_CRON = '0 23 * * 0-4';
+const isMorning = process.env.GITHUB_EVENT_SCHEDULE === MORNING_CRON;
+if (r.hardBad.length || (isMorning && r.softBad.length)) {
+  const bad = isMorning ? [...r.hardBad, ...r.softBad] : r.hardBad;
   done(true, `产物落后：${bad.map((x) => `${x.name}=${x.last || '空'}`).join(' ')}（基准 ${TARGET}）`);
 }
 if (r.issues.length) {
   done(true, `产物之间对不齐：${r.issues.join('；')}`);
+}
+if (r.softBad.length) {
+  log(`soft 项落后 ${r.softBad.length} 个，非 07:00 批不因此重跑：`
+    + r.softBad.map((x) => `${x.name}=${x.last || '空'}`).join(' '));
 }
 
 done(false, `${r.rows.length} 份产物都追到 ${TARGET}，无需重跑`);

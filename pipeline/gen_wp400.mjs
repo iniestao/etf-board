@@ -80,7 +80,9 @@ async function main() {
     }
     if (empty) break;
   }
-  if (rows.length < 4000) throw new Error('新浪清单只拿到 ' + rows.length + ' 只，不足 4000，拒绝生成');
+  // 正常 hs_a ≈ 5200+ 只；2026-12-30 凌晨新浪翻页被截断只给 4640 只，4000 的旧下限
+  // 会放进残缺名单（挑出来的「最小 400 只」就漏掉丢页里的票）。5100 才拒，沿用旧版。
+  if (rows.length < 5100) throw new Error('新浪清单只拿到 ' + rows.length + ' 只，不足 5100，拒绝生成');
 
   const cand = [];
   for (const x of rows) {
