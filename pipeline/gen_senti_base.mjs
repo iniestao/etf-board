@@ -89,16 +89,43 @@ async function pool(kind, day) {
   return [];
 }
 
+/* 工作日≠交易日：东财对休市日不会返回空，而是把上一交易日的池子原样复制一份。
+   2027-01-01（周五休市）就是这么把 12-31 的副本写进历史的，days 里多出一条
+   假的 20270101，等于给 12-31 双倍权重。拿上证指数日 K 的日期当交易日历过滤；
+   日历接口失败时，下面「touch 与上一行逐格相同就丢弃」的兜底仍能拦住副本。 */
+async function tradeDays() {
+  const url = 'https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData'
+    + '?symbol=sh000001&scale=240&datalen=64';
+  const r = await fetch(url, {
+    headers: { ...UA, Referer: 'https://finance.sina.com.cn/' },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const j = await r.json();
+  if (!Array.isArray(j) || !j.length) throw new Error('empty');
+  return new Set(j.map((x) => String(x.day || '').slice(0, 10).replace(/-/g, '')).filter(Boolean));
+}
+
 const bj = new Date(Date.now() + 8 * 3600e3);
 const d0 = new Date(bj.getTime() - LOOKBACK * 86400e3);
-const days = [];
+let days = [];
 for (let t = d0.getTime(); t <= bj.getTime(); t += 86400e3) {
   const d = new Date(t);
   const wd = d.getUTCDay();
   if (wd === 0 || wd === 6) continue;
   days.push(d.toISOString().slice(0, 10).replace(/-/g, ''));
 }
-console.log(`扫 ${days.length} 个工作日（${days[0]} → ${days[days.length - 1]}）…`);
+let tradeSet = null;
+try { tradeSet = await tradeDays(); } catch (e) {
+  console.log(` 交易日历拉取失败（${e.message}），只靠同值去重兜底`);
+}
+if (tradeSet) {
+  const cal = tradeSet;
+  const cut = days.filter((d) => !cal.has(d));
+  if (cut.length) console.log(` 非交易日剔除：${cut.join(',')}`);
+  days = days.filter((d) => cal.has(d));
+}
+console.log(`扫 ${days.length} 个交易日（${days[0]} → ${days[days.length - 1]}）…`);
 
 /* 今天没收盘就不收今天。
    上游对「今天」的池子不会返回空，而是把最近一个交易日的原样给你——凌晨 3 点
@@ -135,6 +162,15 @@ for (const day of days) {
     while (lo < hi) { const m = (lo + hi) >> 1; if (seq[m] <= t) lo = m + 1; else hi = m; }
     return lo;
   });
+  /* 休市日兜底：东财把上一交易日的池子原样返回时，49 档 touch 会逐格相同。
+     连续两个真实交易日 49 格全同几乎不可能；宁可丢一天，也不写一条假的。 */
+  const prev = rows[rows.length - 1];
+  if (prev && prev.touch.length === touch.length
+      && prev.touch.every((v, i) => v === touch[i])) {
+    console.log(`  ${day} 与上一交易日 ${prev.day} 逐格相同，按休市日副本丢弃`);
+    await sleep(120);
+    continue;
+  }
   rows.push({ day, zt: zt.length, zb: zb.length, n: seq.length, touch });
   console.log(`  ${day} 涨停 ${String(zt.length).padStart(3)} + 炸板 ${String(zb.length).padStart(3)}`
     + ` = ${String(seq.length).padStart(3)}` + (seq.length !== zt.length + zb.length ? `（重 ${zt.length + zb.length - seq.length}）` : '')
