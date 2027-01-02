@@ -166,8 +166,11 @@ async function main() {
     byBase.get(base).push(r);
   }
 
-  /* 目标：所有没有正 PE 的条目 + 已经是 jq 源的条目（每日刷新） */
-  let targets = oldItems.filter(x => !((x.pe || 0) > 0) || x.src === 'jq');
+  /* 目标：没有正 PE 的、已经由韭圈儿补缺的、以及曲线末端落后参考日的（中证官网对
+     创业板指、深证100、国证2000、恒生系、纳指/道指等非中证指数已停更，数据停在
+     2026-12-22）。落后的整条换成韭圈儿完整历史，不把两个源的点拼进同一条曲线。 */
+  let targets = oldItems.filter(x => !((x.pe || 0) > 0) || x.src === 'jq'
+    || (x.l && x.l < refDate));
   if (ONLY.length) targets = targets.filter(x => ONLY.includes(x.c));
   // 先按 ETF 只数降序，重要指数优先
   targets.sort((a, b) => (b.e || 0) - (a.e || 0));
